@@ -90,16 +90,17 @@ queued and sent in order; **Stop** holds the queue until **Resume**.
 
 ## Where the code comes from
 
-The protocol engines in `src/lib/agentChat/beckwell/` (Claude Code stream-json,
-Codex app-server JSON-RPC, the common chat items, questions, sanitized Markdown,
-code copying) are vendored from Cyberneura's Beckwell (MIT) by way of
-[Astragal](https://github.com/cyberneura/astragal) (revision
-`fd0411e0b5a4738b7009b3151fbee7acf0fbb748`, `src/chat/beckwell/`), together with
-`queue.ts` and `scroll.ts`. `src-tauri/src/agent_process.rs` adapts Astragal's
-process supervision.
+The protocol engines (Claude Code stream-json, Codex app-server JSON-RPC, the
+common chat items, questions, sanitized Markdown, code copying) come from the
+shared chat engine [cyberneura/beckwell-ai-chat](https://github.com/cyberneura/beckwell-ai-chat)
+(MIT, started as Cyberneura's Beckwell), a git submodule at `vendor/beckwell-ai-chat`
+imported as `$ai-chat/...`. Run `git submodule update --init` after cloning.
+Beckwell, Astragal and Kayoiji use the same engine. `src/lib/agentChat/agents.ts`
+picks the protocol and makes Codex identify the client as Queryfolio.
+`queue.ts` and `scroll.ts` were ported from Astragal, and
+`src-tauri/src/agent_process.rs` adapts Astragal's process supervision.
 
-Local changes: comments translated to English (this repository's rule), Codex
-identifies the client as Queryfolio, and the process layer resolves the working
+Queryfolio's own parts: the process layer resolves the working
 directory and the command line in the backend from the connection (the webview
 does not pass a command line), goes through the user's login shell on every
 launch, puts each agent in its own process group, and adds the one-shot run. Astragal's DOM renderer (`pane.ts`) is
@@ -107,5 +108,6 @@ replaced by `src/lib/agentChat/conversations.svelte.ts` (state) and
 `src/lib/components/AgentChatPane.svelte`. History selection and model
 switching are not exposed.
 
-When updating the vendored files, keep these changes, run `pnpm test` and
-`pnpm check`, and exercise both providers in the app.
+Change the engine in its own repository and push it first, then bump the
+submodule here; run `pnpm test` and `pnpm check`, and exercise both providers in
+the app.

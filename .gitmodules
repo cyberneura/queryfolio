@@ -1,0 +1,3 @@
+[submodule "beckwell-ai-chat"]
+	path = vendor/beckwell-ai-chat
+	url = https://github.com/cyberneura/beckwell-ai-chat.git

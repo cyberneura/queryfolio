@@ -2,14 +2,14 @@
 /// (CYBERNEURA-DEV-1354). One conversation per connection: the agent's working directory and
 /// the context it is given belong to the connection.
 ///
-/// The protocol engines (`./beckwell`) and the rules for queueing, stopping and restarting are
+/// The protocol engines (the shared `vendor/beckwell-ai-chat`) and the rules for queueing, stopping and restarting are
 /// the ones of Astragal's agent chat (`src/chat/pane.ts`), which were ported from Beckwell; this
 /// module replaces Astragal's DOM renderer with Svelte state. See docs/agent-chat.md.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { SvelteMap } from "svelte/reactivity";
-import { createProtocol, type ChatAgent } from "./beckwell";
+import { createProtocol, type ChatAgent } from "./agents.ts";
 import type {
   ChatHost,
   ChatProtocol,
@@ -17,7 +17,7 @@ import type {
   PermissionDecision,
   PermissionItem,
   QuestionItem,
-} from "./beckwell/types";
+} from "$ai-chat/types.ts";
 import { canDispatch, createQueued, mergeUp, takeNext, type QueuedMessage } from "./queue";
 
 /// The turn started by the last dispatch, until its result arrives. Protocols report a turn

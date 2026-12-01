@@ -80,6 +80,7 @@ What this means in practice:
 ## Setup
 
 ```shell
+git submodule update --init   # the shared chat engine (vendor/beckwell-ai-chat)
 pnpm install
 pnpm tauri dev
 ```
