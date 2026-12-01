@@ -22,14 +22,14 @@
     submit,
     type Conversation,
   } from "$lib/agentChat/conversations.svelte";
-  import type { ChatAgent } from "$lib/agentChat/beckwell";
-  import type { Item, QuestionItem } from "$lib/agentChat/beckwell/types";
+  import type { ChatAgent } from "$lib/agentChat/agents.ts";
+  import type { Item, QuestionItem } from "$ai-chat/types.ts";
   import {
     isExternalLink,
     LINK_ATTRIBUTE,
     renderMarkdown,
-  } from "$lib/agentChat/beckwell/markdown";
-  import { handleCopyClick } from "$lib/agentChat/beckwell/copy";
+  } from "$ai-chat/markdown.ts";
+  import { handleCopyClick } from "$ai-chat/copy.ts";
   import { rowsFor } from "$lib/agentChat/queue";
   import { shouldFollowBottom, type ScrollMetrics } from "$lib/agentChat/scroll";
 
