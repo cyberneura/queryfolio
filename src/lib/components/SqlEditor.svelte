@@ -673,16 +673,26 @@
       fontFamily:
         "ui-monospace, SFMono-Regular, Menlo, Monaco, monospace",
     },
+    // The frame is drawn with inset box-shadows, not borders: borders take up layout space,
+    // so the text would shift by 1-2px whenever the highlighted statement changes.
+    // The top / bottom edges are layers set per line through custom properties because
+    // box-shadow does not combine across classes.
+    // Forced-colors mode (Windows high contrast) drops box-shadow; the transparent outline
+    // takes no layout space either and is repainted in a system color there.
     ".cm-active-statement": {
+      "--qf-statement-top": "0 0 transparent",
+      "--qf-statement-bottom": "0 0 transparent",
       backgroundColor: "rgba(96, 165, 250, 0.08)",
-      borderLeft: "2px solid rgba(96, 165, 250, 0.6)",
-      borderRight: "1px solid rgba(96, 165, 250, 0.25)",
+      boxShadow:
+        "inset 2px 0 0 rgba(96, 165, 250, 0.6), inset -1px 0 0 rgba(96, 165, 250, 0.25), var(--qf-statement-top), var(--qf-statement-bottom)",
+      outline: "1px solid transparent",
+      outlineOffset: "-1px",
     },
     ".cm-active-statement-first": {
-      borderTop: "1px solid rgba(96, 165, 250, 0.25)",
+      "--qf-statement-top": "inset 0 1px 0 rgba(96, 165, 250, 0.25)",
     },
     ".cm-active-statement-last": {
-      borderBottom: "1px solid rgba(96, 165, 250, 0.25)",
+      "--qf-statement-bottom": "inset 0 -1px 0 rgba(96, 165, 250, 0.25)",
     },
   });
 
