@@ -8,21 +8,6 @@
 
 [advisories]
 ignore = [
-  # rsa 0.9.10 — Marvin Attack (possible key recovery via a timing side channel)
-  #
-  # Path: sqlx > sqlx-mysql > rsa. **No fixed version exists** (RustSec's Solution is also
-  # "No fixed upgrade is available!"). It will not go away as long as sqlx is used for MySQL.
-  #
-  # **It does not reach the vulnerable operation in the first place.** What Marvin leaks is the
-  # **timing of decryption (and signing) that uses the private key**, not encryption.
-  # sqlx-mysql uses rsa in the caching_sha2_password / sha256_password handshake, and only for
-  # **one direction: encrypting the password with the server's public key**.
-  # The client has no RSA private key and does neither decryption nor signing.
-  #
-  # Condition for removal: when sqlx stops using rsa, or rsa gets a constant-time implementation.
-  # **If sqlx-mysql starts doing RSA decryption or signing, this judgment becomes invalid.**
-  "RUSTSEC-2023-0071",
-
   # rkyv 0.7.46 — out-of-bounds read due to insufficient validation of archives containing Rc/Arc
   #
   # Path: an **optional feature** of rust_decimal (`rkyv = ["dep:rkyv"]`).
@@ -75,21 +60,4 @@ ignore = [
   "RUSTSEC-2026-0545",
   "RUSTSEC-2026-0547",
   "RUSTSEC-2026-0548",
-
-  # webpki-roots 0.26.11 — bundled root certificates trust distrusted emSign intermediates (RUSTSEC-2026-0381)
-  #
-  # Path: sqlx-core 0.8.6 > webpki-roots 0.26.11. The advisory's fixed range is >= 1.0.10 only, so
-  # cargo audit keeps flagging the 0.26 line. But 0.26.11 (the last 0.26 release) is a semver trick:
-  # its only dependency is `webpki-roots = "1"` and it re-exports that crate's root store
-  # (see its lib.rs: "This crate version is a semver trick to webpki-roots v1"). The roots actually
-  # compiled in come from webpki-roots 1.0.10, which has the fix, so the app is not affected.
-  #
-  # How to verify:
-  #   cargo tree -i webpki-roots@0.26.11 --target all   (reached from sqlx-core only)
-  #   grep -A3 'name = "webpki-roots"' Cargo.lock       (the 1.x entry must be >= 1.0.10)
-  #
-  # Condition for removal: when sqlx-core depends on webpki-roots 1.x directly and 0.26.11
-  # disappears from Cargo.lock. **If webpki-roots 1.x in Cargo.lock drops below 1.0.10, this
-  # judgment becomes invalid.**
-  "RUSTSEC-2026-0381",
 ]
