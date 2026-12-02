@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
-use sqlx::Row;
+use sqlx::{AssertSqlSafe, Row};
 
 use crate::db::DbPool;
 use crate::error::AppError;
@@ -173,7 +173,7 @@ pub async fn fetch_columns(pool: &DbPool, table: &str) -> Result<Vec<ColumnInfo>
                    AND a.attnum > 0 AND NOT a.attisdropped \
                  ORDER BY a.attnum"
             );
-            sqlx::query(&sql)
+            sqlx::query(AssertSqlSafe(sql.as_str()))
                 .fetch_all(p)
                 .await?
                 .iter()
@@ -213,7 +213,7 @@ pub async fn fetch_columns(pool: &DbPool, table: &str) -> Result<Vec<ColumnInfo>
         }
         DbPool::Sqlite(p) => {
             let sql = format!("PRAGMA table_info(\"{table}\")");
-            sqlx::query(&sql)
+            sqlx::query(AssertSqlSafe(sql.as_str()))
                 .fetch_all(p)
                 .await?
                 .iter()
@@ -279,7 +279,7 @@ pub async fn fetch_primary_keys(pool: &DbPool, table: &str) -> Result<Vec<String
                  WHERE i.indrelid = '{table}'::regclass AND i.indisprimary \
                  ORDER BY a.attnum"
             );
-            sqlx::query(&sql)
+            sqlx::query(AssertSqlSafe(sql.as_str()))
                 .fetch_all(p)
                 .await?
                 .iter()
@@ -310,7 +310,7 @@ pub async fn fetch_primary_keys(pool: &DbPool, table: &str) -> Result<Vec<String
             // PRAGMA table_info: (cid, name, type, notnull, dflt_value, pk).
             // pk > 0 marks the primary key columns (the value is the 1-based order).
             let sql = format!("PRAGMA table_info(\"{table}\")");
-            let mut rows: Vec<(i64, String)> = sqlx::query(&sql)
+            let mut rows: Vec<(i64, String)> = sqlx::query(AssertSqlSafe(sql.as_str()))
                 .fetch_all(p)
                 .await?
                 .iter()
@@ -384,7 +384,7 @@ pub async fn fetch_foreign_keys(
                    AND cardinality(con.conkey) = 1 \
                  ORDER BY a.attnum, con.conname"
             );
-            sqlx::query(&sql)
+            sqlx::query(AssertSqlSafe(sql.as_str()))
                 .fetch_all(p)
                 .await?
                 .iter()
@@ -458,7 +458,7 @@ async fn fetch_sqlite_foreign_keys(
          WHERE f.id IN (SELECT id FROM {list} GROUP BY id HAVING COUNT(*) = 1) \
          ORDER BY f.id"
     );
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query(&sql)
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query(AssertSqlSafe(sql.as_str()))
         .fetch_all(p)
         .await?
         .iter()
@@ -488,13 +488,14 @@ async fn fetch_sqlite_foreign_keys(
                     Some(schema) => format!("pragma_table_info('{ref_table}', '{schema}')"),
                     None => format!("pragma_table_info('{ref_table}')"),
                 };
-                let pk: Vec<String> =
-                    sqlx::query(&format!("SELECT name FROM {info} WHERE pk > 0 ORDER BY pk"))
-                        .fetch_all(p)
-                        .await?
-                        .iter()
-                        .map(|row| row.try_get::<String, _>(0).unwrap_or_default())
-                        .collect();
+                let pk: Vec<String> = sqlx::query(AssertSqlSafe(format!(
+                    "SELECT name FROM {info} WHERE pk > 0 ORDER BY pk"
+                )))
+                .fetch_all(p)
+                .await?
+                .iter()
+                .map(|row| row.try_get::<String, _>(0).unwrap_or_default())
+                .collect();
                 match pk.as_slice() {
                     [only] => only.clone(),
                     _ => continue,

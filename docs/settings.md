@@ -415,7 +415,7 @@ Two keys control this (queryfolio extensions):
 
 `require` only prevents the plaintext fallback — **it never verifies the
 certificate**, so it does not stop a man in the middle. (libpq treats
-`require` + a root CA like `verify-ca`, but the driver used here, sqlx 0.8,
+`require` + a root CA like `verify-ca`, but the driver used here, sqlx (0.8 and 0.9),
 always accepts invalid certificates below `verify-ca`.) Because the root CA
 would be silently ignored, **setting `ssl_root_cert` together with `disable` /
 `prefer` / `require` is a configuration error** — pick `verify-ca` or

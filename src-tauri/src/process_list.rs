@@ -9,7 +9,7 @@
 //! that the busiest (non-idle, longest running) come first.
 
 use serde::Serialize;
-use sqlx::{Column, Executor, Row};
+use sqlx::{AssertSqlSafe, Column, Executor, Row};
 
 use crate::db::{mysql_value_to_json, pg_value_to_json, DbPool};
 use crate::error::AppError;
@@ -147,7 +147,7 @@ pub async fn signal_process(
             // send it as a plain text query (the same reason as SHOW FULL PROCESSLIST above)
             let mut conn = p.acquire().await?;
             (&mut *conn)
-                .execute(sqlx::raw_sql(&mysql_signal_sql(action, id)))
+                .execute(sqlx::raw_sql(AssertSqlSafe(mysql_signal_sql(action, id))))
                 .await?;
             Ok(true)
         }
@@ -618,7 +618,11 @@ mod tests {
         // A marker unique to this run, so a parallel run's probe is never picked
         let marker = unique_marker();
         let probe_sql = format!("SELECT pg_sleep(30), '{marker}'");
-        let sleeping = tokio::spawn(async move { sqlx::query(&probe_sql).execute(&sleeper).await });
+        let sleeping = tokio::spawn(async move {
+            sqlx::query(AssertSqlSafe(probe_sql.as_str()))
+                .execute(&sleeper)
+                .await
+        });
         let probe = find_probe(&db, &marker).await;
         assert!(signal_process(&db, &probe.id, ProcessAction::CancelQuery)
             .await
@@ -662,7 +666,11 @@ mod tests {
         let started = std::time::Instant::now();
         let marker = unique_marker();
         let probe_sql = format!("SELECT SLEEP(30), '{marker}'");
-        let sleeping = tokio::spawn(async move { sqlx::query(&probe_sql).execute(&sleeper).await });
+        let sleeping = tokio::spawn(async move {
+            sqlx::query(AssertSqlSafe(probe_sql.as_str()))
+                .execute(&sleeper)
+                .await
+        });
         let probe = find_probe(&db, &marker).await;
         assert!(signal_process(&db, &probe.id, ProcessAction::CancelQuery)
             .await

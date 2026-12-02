@@ -12,7 +12,10 @@ use sqlx::postgres::{
     PgConnectOptions, PgPoolOptions, PgRow, PgSslMode, PgTypeKind, PgValueFormat,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
-use sqlx::{Column, Connection as _, Executor, Row, TypeInfo, ValueRef};
+use sqlx::{
+    AssertSqlSafe, Column, Connection as _, Executor, Row, SqlSafeStr, Statement as _, TypeInfo,
+    ValueRef,
+};
 
 use crate::config::{ServerConfig, SqlSslMode};
 use crate::error::AppError;
@@ -745,7 +748,7 @@ impl DbConnection {
     /// statement opens a new transaction that the toolbar's Commit / Rollback ends (the
     /// connection is closed afterwards, so the setting does not outlive it)
     async fn begin_manual(&mut self) -> Result<Option<i64>, AppError> {
-        use sqlx::TransactionManager;
+        use sqlx_core::transaction::TransactionManager;
         let session = match self {
             DbConnection::MySql(c) => {
                 let row = sqlx::query("SELECT CONNECTION_ID()").fetch_one(&mut **c).await?;
@@ -789,7 +792,7 @@ impl DbConnection {
         use sqlx::mysql::MySqlTransactionManager as My;
         use sqlx::postgres::PgTransactionManager as Pg;
         use sqlx::sqlite::SqliteTransactionManager as Lite;
-        use sqlx::TransactionManager;
+        use sqlx_core::transaction::TransactionManager;
         if let (DbConnection::Postgres(c), true) = (&mut *self, commit) {
             if let Err(e) = (&mut **c).execute("SELECT 1").await {
                 <Pg as TransactionManager>::rollback(&mut **c).await?;
@@ -998,7 +1001,7 @@ impl CancelRegistry {
             } => {
                 // KILL cannot use placeholders, but connection_id is a number
                 // returned by the server, so embedding it directly is fine
-                sqlx::query(&format!("KILL QUERY {connection_id}"))
+                sqlx::query(AssertSqlSafe(format!("KILL QUERY {connection_id}")))
                     .execute(&pool)
                     .await?;
             }
@@ -1466,10 +1469,15 @@ async fn connect(
                 // MySQL's VerifyIdentity is equivalent to libpq's verify-full
                 SqlSslMode::VerifyFull => MySqlSslMode::VerifyIdentity,
             };
+            // sqlx 0.8 sent `SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci`; 0.9 leaves the
+            // collation to the server (utf8mb4_0900_ai_ci on MySQL 8), which changes the results
+            // of string comparisons in saved queries (e.g. trailing spaces: 'x' = 'x '). Keep
+            // the collation the app has always used.
             let mut options = MySqlConnectOptions::new()
                 .host(host)
                 .port(port)
-                .ssl_mode(ssl_mode);
+                .ssl_mode(ssl_mode)
+                .collation("utf8mb4_unicode_ci");
             if let Some(path) = ssl_root_cert_path(server)? {
                 options = options.ssl_ca(path);
             }
@@ -1783,7 +1791,7 @@ pub async fn run_query_in_transaction(
 /// stop the plain spellings; this is the part that does not depend on parsing SQL.
 /// Ok(None) = still in the transaction
 async fn ensure_still_in_transaction(conn: &mut DbConnection) -> Result<Option<String>, AppError> {
-    use sqlx::TransactionManager;
+    use sqlx_core::transaction::TransactionManager;
     const ENDED: &str = "That ended the manual transaction (uncommitted changes before it may be \
                          committed or rolled back, depending on the statement); a new \
                          transaction was started.";
@@ -1966,9 +1974,18 @@ pub(crate) fn dangerous_block_error(reason: &str) -> AppError {
 /// Runs one statement on an acquired connection and returns the affected row count (does not read the result set).
 async fn execute_statement(conn: &mut DbConnection, sql: &str) -> Result<u64, AppError> {
     Ok(match conn {
-        DbConnection::MySql(c) => (&mut **c).execute(sql).await?.rows_affected(),
-        DbConnection::Postgres(c) => (&mut **c).execute(sql).await?.rows_affected(),
-        DbConnection::Sqlite(c) => (&mut **c).execute(sql).await?.rows_affected(),
+        DbConnection::MySql(c) => (&mut **c)
+            .execute(AssertSqlSafe(sql))
+            .await?
+            .rows_affected(),
+        DbConnection::Postgres(c) => (&mut **c)
+            .execute(AssertSqlSafe(sql))
+            .await?
+            .rows_affected(),
+        DbConnection::Sqlite(c) => (&mut **c)
+            .execute(AssertSqlSafe(sql))
+            .await?
+            .rows_affected(),
     })
 }
 
@@ -2291,9 +2308,18 @@ async fn run_query_with(
 ) -> Result<QueryResult, AppError> {
     if !is_fetch_statement(sql) && !contains_returning(sql) {
         let affected = match &mut exec {
-            DbExec::MySql(c) => (&mut **c).execute(sql).await?.rows_affected(),
-            DbExec::Postgres(c) => (&mut **c).execute(sql).await?.rows_affected(),
-            DbExec::Sqlite(c) => (&mut **c).execute(sql).await?.rows_affected(),
+            DbExec::MySql(c) => (&mut **c)
+                .execute(AssertSqlSafe(sql))
+                .await?
+                .rows_affected(),
+            DbExec::Postgres(c) => (&mut **c)
+                .execute(AssertSqlSafe(sql))
+                .await?
+                .rows_affected(),
+            DbExec::Sqlite(c) => (&mut **c)
+                .execute(AssertSqlSafe(sql))
+                .await?
+                .rows_affected(),
         };
         return Ok(QueryResult {
             columns: vec![],
@@ -2309,7 +2335,7 @@ async fn run_query_with(
 
     macro_rules! fetch_rows {
         ($pool:expr, $to_json:ident) => {{
-            let mut stream = sqlx::query(sql).fetch($pool);
+            let mut stream = sqlx::query(AssertSqlSafe(sql)).fetch($pool);
             let mut columns: Vec<String> = vec![];
             let mut rows: Vec<Vec<serde_json::Value>> = vec![];
             let mut truncated = false;
@@ -2340,24 +2366,37 @@ async fn run_query_with(
         DbExec::Sqlite(c) => fetch_rows!(&mut **c, sqlite_value_to_json),
     };
 
-    // So that column headers can be shown even for 0-row results, supplement column info with describe.
+    // So that column headers can be shown even for 0-row results, supplement column info by
+    // preparing the statement (sqlx 0.9 hides `describe` behind its macros-only `offline`
+    // feature; a prepared statement carries the same column names).
+    // MySQL / SQLite: sqlx caches prepared statements with their column metadata per
+    // connection, and after DDL on the same connection (e.g. a renamed column) the cached entry
+    // would still report the old names. The old `describe` always prepared a fresh statement,
+    // so drop the connection's statement cache first. PostgreSQL's `describe` already went
+    // through the cache, so it is unchanged.
     // It can fail for statements that cannot be prepared, such as SHOW, so the error is ignored.
     if columns.is_empty() {
-        let described: Result<Vec<String>, sqlx::Error> = match &mut exec {
-            DbExec::MySql(c) => (&mut **c)
-                .describe(sql)
-                .await
-                .map(|d| d.columns().iter().map(|c| c.name().to_string()).collect()),
+        let prepared: Result<Vec<String>, sqlx::Error> = match &mut exec {
+            DbExec::MySql(c) => match c.clear_cached_statements().await {
+                Ok(()) => (&mut **c)
+                    .prepare(AssertSqlSafe(sql).into_sql_str())
+                    .await
+                    .map(|d| d.columns().iter().map(|c| c.name().to_string()).collect()),
+                Err(e) => Err(e),
+            },
             DbExec::Postgres(c) => (&mut **c)
-                .describe(sql)
+                .prepare(AssertSqlSafe(sql).into_sql_str())
                 .await
                 .map(|d| d.columns().iter().map(|c| c.name().to_string()).collect()),
-            DbExec::Sqlite(c) => (&mut **c)
-                .describe(sql)
-                .await
-                .map(|d| d.columns().iter().map(|c| c.name().to_string()).collect()),
+            DbExec::Sqlite(c) => match c.clear_cached_statements().await {
+                Ok(()) => (&mut **c)
+                    .prepare(AssertSqlSafe(sql).into_sql_str())
+                    .await
+                    .map(|d| d.columns().iter().map(|c| c.name().to_string()).collect()),
+                Err(e) => Err(e),
+            },
         };
-        if let Ok(names) = described {
+        if let Ok(names) = prepared {
             columns = names;
         }
     }
@@ -5244,7 +5283,7 @@ mod tests {
             // Use a regular sequence as the probe. **Temporary objects are
             // outside the scope of a read-only transaction** and nextval would pass,
             // so TEMP cannot be used (measured)
-            sqlx::query(&format!("CREATE SEQUENCE {probe}"))
+            sqlx::query(AssertSqlSafe(format!("CREATE SEQUENCE {probe}")))
                 .execute(&mut *conn)
                 .await
                 .unwrap();
@@ -5255,7 +5294,7 @@ mod tests {
             sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap();
             // A SELECT with side effects is rejected by the DB (the kind of statement that the
             // statement-level guard lets through because it only looks at the leading keyword)
-            let err = sqlx::query(&format!("SELECT nextval('{probe}')"))
+            let err = sqlx::query(AssertSqlSafe(format!("SELECT nextval('{probe}')")))
                 .execute(&mut *tx)
                 .await
                 .unwrap_err()
@@ -5263,11 +5302,11 @@ mod tests {
             assert!(err.contains("read-only"), "postgres: {err}");
             tx.rollback().await.unwrap();
             // After ROLLBACK, writes are possible on the same connection
-            sqlx::query(&format!("SELECT nextval('{probe}')"))
+            sqlx::query(AssertSqlSafe(format!("SELECT nextval('{probe}')")))
                 .execute(&mut *conn)
                 .await
                 .unwrap();
-            sqlx::query(&format!("DROP SEQUENCE {probe}"))
+            sqlx::query(AssertSqlSafe(format!("DROP SEQUENCE {probe}")))
                 .execute(&mut *conn)
                 .await
                 .unwrap();
@@ -5302,7 +5341,7 @@ mod tests {
             // Use a regular table as the probe. Writes to a temporary table are outside the scope
             // of a read-only transaction (same as Postgres), and DDL leaves the transaction
             // via an implicit commit — neither works as a probe (measured)
-            sqlx::query(&format!("CREATE TABLE {probe} (a INT)"))
+            sqlx::query(AssertSqlSafe(format!("CREATE TABLE {probe} (a INT)")))
                 .execute(&mut *conn)
                 .await
                 .unwrap();
@@ -5310,7 +5349,7 @@ mod tests {
             let begin = readonly_begin_sql(Engine::MySql).unwrap();
             let mut tx = conn.begin_with(begin).await.unwrap();
             sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap();
-            let err = sqlx::query(&format!("INSERT INTO {probe} VALUES (1)"))
+            let err = sqlx::query(AssertSqlSafe(format!("INSERT INTO {probe} VALUES (1)")))
                 .execute(&mut *tx)
                 .await
                 .unwrap_err()
@@ -5321,11 +5360,11 @@ mod tests {
             );
             tx.rollback().await.unwrap();
             // After ROLLBACK, writes are possible on the same connection
-            sqlx::query(&format!("INSERT INTO {probe} VALUES (1)"))
+            sqlx::query(AssertSqlSafe(format!("INSERT INTO {probe} VALUES (1)")))
                 .execute(&mut *conn)
                 .await
                 .unwrap();
-            sqlx::query(&format!("DROP TABLE {probe}"))
+            sqlx::query(AssertSqlSafe(format!("DROP TABLE {probe}")))
                 .execute(&mut *conn)
                 .await
                 .unwrap();
@@ -5375,21 +5414,23 @@ mod tests {
             .connect(&url)
             .await
             .unwrap();
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(&format!("CREATE TYPE {schema}.mood AS ENUM ('happy', 'sad')"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        let row = sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TYPE {schema}.mood AS ENUM ('happy', 'sad')"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let row = sqlx::query(AssertSqlSafe(format!(
             "SELECT 'sad'::{schema}.mood AS m, NULL::{schema}.mood AS n, \
                     ARRAY['happy', NULL, 'sad']::{schema}.mood[] AS a, \
                     '{{}}'::{schema}.mood[] AS e, \
                     '{{{{happy,sad}},{{sad,happy}}}}'::{schema}.mood[] AS nested, \
                     NULL::{schema}.mood[] AS na"
-        ))
+        )))
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -5399,7 +5440,7 @@ mod tests {
         let empty = pg_value_to_json(&row, 3);
         let nested = pg_value_to_json(&row, 4);
         let null_array = pg_value_to_json(&row, 5);
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&pool)
             .await
             .unwrap();
@@ -5973,7 +6014,12 @@ mod tests {
         );
         let exec = |sql: String| {
             let admin = admin.clone();
-            async move { sqlx::query(&sql).execute(&admin).await.unwrap() }
+            async move {
+                sqlx::query(AssertSqlSafe(sql.as_str()))
+                    .execute(&admin)
+                    .await
+                    .unwrap()
+            }
         };
         exec(format!("CREATE ROLE {role} LOGIN PASSWORD 'first-pw'")).await;
         // Advances a sequence (not rolled back), then raises the SQLSTATE of a failed login
@@ -6051,10 +6097,11 @@ mod tests {
         let err = run("pwcmd", format!("SELECT {role}_probe()")).await.unwrap_err();
         assert!(matches!(err, AppError::Db(_)), "{err:?}");
         assert_eq!(db_error_code(&err), DbErrorCode::Postgres("28P01"), "{err}");
-        let calls: i64 = sqlx::query_scalar(&format!("SELECT last_value FROM {role}_seq"))
-            .fetch_one(&admin)
-            .await
-            .unwrap();
+        let calls: i64 =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT last_value FROM {role}_seq")))
+                .fetch_one(&admin)
+                .await
+                .unwrap();
         assert_eq!(calls, 1, "the function body ran more than once");
         assert_eq!(current_user().await.unwrap(), role);
         assert_eq!(helper.runs(), 2);
@@ -6108,7 +6155,12 @@ mod tests {
         let user = format!("qf_pwcmd_{}", std::process::id());
         let exec = |sql: String| {
             let admin = admin.clone();
-            async move { sqlx::query(&sql).execute(&admin).await.unwrap() }
+            async move {
+                sqlx::query(AssertSqlSafe(sql.as_str()))
+                    .execute(&admin)
+                    .await
+                    .unwrap()
+            }
         };
         exec(format!("CREATE USER '{user}'@'%' IDENTIFIED BY 'first-pw'")).await;
         let kick = || {
@@ -6123,7 +6175,9 @@ mod tests {
                 .await
                 .unwrap();
                 for id in ids {
-                    let _ = sqlx::query(&format!("KILL {id}")).execute(&admin).await;
+                    let _ = sqlx::query(AssertSqlSafe(format!("KILL {id}")))
+                        .execute(&admin)
+                        .await;
                 }
             }
         };
@@ -6468,11 +6522,13 @@ mod tests {
         let admin = PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
         let target = PgConnectOptions::from_str(&url).unwrap();
         let table = format!("qf_tx_probe_{}", std::process::id());
-        sqlx::query(&format!("CREATE TABLE {table} (id int PRIMARY KEY, v int)"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        sqlx::query(&format!("INSERT INTO {table} VALUES (1, 1)"))
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, v int)"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} VALUES (1, 1)")))
             .execute(&admin)
             .await
             .unwrap();
@@ -6511,10 +6567,11 @@ mod tests {
             Err(AppError::Session(message)) => assert!(message.contains("Not committed")),
             other => panic!("expected not committed, got {other:?}"),
         }
-        let v: i32 = sqlx::query_scalar(&format!("SELECT v FROM {table} WHERE id = 1"))
-            .fetch_one(&admin)
-            .await
-            .unwrap();
+        let v: i32 =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT v FROM {table} WHERE id = 1")))
+                .fetch_one(&admin)
+                .await
+                .unwrap();
         assert_eq!(v, 3);
 
         // A COMMIT that slips past the keyword checks (here: a second statement with every
@@ -6541,12 +6598,16 @@ mod tests {
         }
         run(format!("UPDATE {table} SET v = 9 WHERE id = 1")).await.unwrap();
         manager.end_transaction(&server.name, id, false).await.unwrap();
-        let v: i32 = sqlx::query_scalar(&format!("SELECT v FROM {table} WHERE id = 1"))
-            .fetch_one(&admin)
+        let v: i32 =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT v FROM {table} WHERE id = 1")))
+                .fetch_one(&admin)
+                .await
+                .unwrap();
+        assert_eq!(v, 8, "the slipped COMMIT kept 8, the update after it was rolled back");
+        sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
+            .execute(&admin)
             .await
             .unwrap();
-        assert_eq!(v, 8, "the slipped COMMIT kept 8, the update after it was rolled back");
-        sqlx::query(&format!("DROP TABLE {table}")).execute(&admin).await.unwrap();
     }
 
     /// check_manual_transaction against a real MySQL. Skipped unless QUERYFOLIO_TEST_MYSQL_URL
@@ -6560,11 +6621,13 @@ mod tests {
         let admin = MySqlPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
         let target = sqlx::mysql::MySqlConnectOptions::from_str(&url).unwrap();
         let table = format!("qf_tx_probe_{}", std::process::id());
-        sqlx::query(&format!("CREATE TABLE {table} (id int PRIMARY KEY, v int) ENGINE=InnoDB"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        sqlx::query(&format!("INSERT INTO {table} VALUES (1, 1)"))
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, v int) ENGINE=InnoDB"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} VALUES (1, 1)")))
             .execute(&admin)
             .await
             .unwrap();
@@ -6579,6 +6642,9 @@ mod tests {
         let mut server: ServerConfig = serde_yaml::from_str(&yaml).unwrap();
         server.password = url_password(&url);
         check_manual_transaction(&server, &table).await;
-        sqlx::query(&format!("DROP TABLE {table}")).execute(&admin).await.unwrap();
+        sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
+            .execute(&admin)
+            .await
+            .unwrap();
     }
 }
