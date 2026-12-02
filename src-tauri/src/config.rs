@@ -400,7 +400,7 @@ pub enum SqlSslMode {
     Prefer,
     /// Require TLS. The certificate is not verified
     /// (eavesdropping on the path is prevented, but a man-in-the-middle is not).
-    /// libpq behaves like verify-ca if ssl_root_cert is given, but **sqlx 0.8 always handles
+    /// libpq behaves like verify-ca if ssl_root_cert is given, but **sqlx (0.8 and 0.9) always handles
     /// Require with accept_invalid_certs** (connection/tls.rs in sqlx-postgres), so the certificate
     /// is not verified even if a root CA is passed.
     /// To get verification you must explicitly choose verify-ca / verify-full

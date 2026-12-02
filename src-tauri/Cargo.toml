@@ -30,10 +30,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 tokio = { version = "1", features = ["full"] }
-sqlx = { version = "0.8", default-features = false, features = [
+# sqlx 0.9 made the RSA key exchange for MySQL's caching_sha2_password / sha256_password an
+# opt-in feature (`mysql-rsa`). It is needed to authenticate over a non-TLS connection (e.g. through
+# an SSH tunnel), which worked with 0.8, so keep it enabled.
+sqlx = { version = "0.9.1", default-features = false, features = [
   "runtime-tokio",
   "tls-rustls",
   "mysql",
+  "mysql-rsa",
   "postgres",
   "sqlite",
   "chrono",
@@ -41,6 +45,12 @@ sqlx = { version = "0.8", default-features = false, features = [
   "rust_decimal",
   "uuid",
 ] }
+# sqlx 0.9 no longer re-exports the `TransactionManager` trait, which the manual transactions in
+# db.rs use to BEGIN / COMMIT / ROLLBACK on a connection held outside a `Transaction` guard (so
+# that sqlx still tracks the depth). sqlx pins sqlx-core with `=`, so keep this at sqlx's version:
+# with a different version the trait would not be implemented by sqlx's connection types and
+# db.rs would stop compiling.
+sqlx-core = { version = "0.9.1", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 rust_decimal = "1"
 uuid = { version = "1", features = ["serde"] }

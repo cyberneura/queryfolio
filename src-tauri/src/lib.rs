@@ -3105,6 +3105,17 @@ fn install_cli(app: tauri::AppHandle) {
 pub fn run() {
     use tauri::Emitter;
 
+    // sqlx 0.9's `PgConnectOptions::new()` reads `PGHOSTADDR` into a separate `hostaddr` that
+    // wins over `.host()` for the TCP connection and cannot be unset (0.8 treated it as an
+    // alias of host, which db.rs overrode). A stray `PGHOSTADDR` would then send every
+    // PostgreSQL connection — the password included — to that address instead of the
+    // configured host or the SSH tunnel's local endpoint. The connection settings in the
+    // config are the only source of the target, so drop it from this process's environment.
+    // This runs first, before any thread is started (removing an environment variable while
+    // other threads read the environment is not sound). pg_dump already gets it removed
+    // (dump.rs), and child processes (the agent CLIs) no longer inherit it either.
+    std::env::remove_var("PGHOSTADDR");
+
     // The CLI `write` is written out by this process before starting Tauri
     // (the single-instance plugin) (see the documentation of apply_cli_write_route).
     // Only the startup arguments are looked at: on the path where a running instance
