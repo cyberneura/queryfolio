@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1454,39 +1453,6 @@ pub(crate) fn ssl_root_cert_path(server: &ServerConfig) -> Result<Option<PathBuf
     Ok(Some(path))
 }
 
-/// The address to pin a PostgreSQL connection to when `PGHOSTADDR` is set in the environment.
-///
-/// sqlx 0.9 (`PgConnectOptions::new`) reads `PGHOSTADDR` into a separate `hostaddr` that takes
-/// precedence over `host()` for the TCP connection, and offers no way to unset it (0.8 treated
-/// it as an alias of `host`, so the `.host()` below overrode it). Without this, a stray
-/// `PGHOSTADDR` would send every PostgreSQL connection — the password included — to that
-/// address instead of the configured host or the SSH tunnel's local endpoint. So when the
-/// variable is set (and parses, which is when sqlx uses it), the configured host is pinned as
-/// `hostaddr`: an IP literal as is, a host name resolved here. `host` stays the TLS server name.
-async fn pg_hostaddr_override(host: &str, port: u16) -> Result<Option<IpAddr>, AppError> {
-    let env_hostaddr = std::env::var("PGHOSTADDR").ok();
-    if env_hostaddr
-        .and_then(|v| v.parse::<IpAddr>().ok())
-        .is_none()
-    {
-        return Ok(None);
-    }
-    resolve_pg_host(host, port).await.map(Some)
-}
-
-async fn resolve_pg_host(host: &str, port: u16) -> Result<IpAddr, AppError> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(ip);
-    }
-    let mut addrs = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(sqlx::Error::Io)?;
-    addrs
-        .next()
-        .map(|a| a.ip())
-        .ok_or_else(|| AppError::Config(format!("Could not resolve the PostgreSQL host '{host}'")))
-}
-
 async fn connect(
     server: &ServerConfig,
     engine: Engine,
@@ -1543,9 +1509,6 @@ async fn connect(
                 .host(host)
                 .port(port)
                 .ssl_mode(ssl_mode);
-            if let Some(addr) = pg_hostaddr_override(host, port).await? {
-                options = options.hostaddr(addr);
-            }
             if let Some(path) = ssl_root_cert_path(server)? {
                 options = options.ssl_root_cert(path);
             }
@@ -3944,21 +3907,6 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(dangerous_statement_reason("bogus", "DROP TABLE t").is_err());
-    }
-
-    /// The address pinned over a stray PGHOSTADDR is the configured host itself: IP literals
-    /// (the SSH tunnel's 127.0.0.1 included) as is, host names resolved.
-    #[tokio::test]
-    async fn test_resolve_pg_host() {
-        let v4: IpAddr = "127.0.0.1".parse().unwrap();
-        let v6: IpAddr = "::1".parse().unwrap();
-        assert_eq!(resolve_pg_host("127.0.0.1", 5432).await.unwrap(), v4);
-        assert_eq!(resolve_pg_host("::1", 5432).await.unwrap(), v6);
-        assert!(resolve_pg_host("localhost", 5432)
-            .await
-            .unwrap()
-            .is_loopback());
-        assert!(resolve_pg_host("no-such-host.invalid", 5432).await.is_err());
     }
 
     /// The rollback on a failed switch is a compare-and-swap,
