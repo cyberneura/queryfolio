@@ -28,6 +28,7 @@
   import ConnectionsModal from "$lib/components/ConnectionsModal.svelte";
   import ConfigEditorModal from "$lib/components/ConfigEditorModal.svelte";
   import LicensesModal from "$lib/components/LicensesModal.svelte";
+  import AboutModal from "$lib/components/AboutModal.svelte";
   import AiAnalysisModal from "$lib/components/AiAnalysisModal.svelte";
   import DangerousConfirmModal from "$lib/components/DangerousConfirmModal.svelte";
   import BatchErrorModal from "$lib/components/BatchErrorModal.svelte";
@@ -59,6 +60,8 @@
   let showSearch = $state(false);
   /// License list opened from the Third-Party Licenses menu item
   let showLicenses = $state(false);
+  /// Version and build time opened from the About menu item (CYBERNEURA-DEV-1461)
+  let showAbout = $state(false);
   /// Settings editor. null = closed
   let configEditorMode = $state<"config" | "source" | null>(null);
   /// Whether the settings editor has unsaved changes (so a mode switch does not discard them)
@@ -88,6 +91,7 @@
     showSettings ||
     connectionsEditor !== null ||
     showLicenses ||
+    showAbout ||
     configEditorMode !== null ||
     appStore.aiAnalysis !== null ||
     appStore.aiExplanation !== null ||
@@ -717,8 +721,17 @@
       }
       showSettings = true;
     });
+    // About and Third-Party Licenses replace each other rather than stack (both are menu
+    // dialogs at the same z-index, and each closes on Escape in the capture phase)
     const unlistenLicensesPromise = listen("menu-show-licenses", () => {
+      showAbout = false;
       showLicenses = true;
+    });
+    // About menu item (app menu on macOS, Help elsewhere): our own dialog, since the standard
+    // panel cannot show the build time line
+    const unlistenAboutPromise = listen("menu-show-about", () => {
+      showLicenses = false;
+      showAbout = true;
     });
 
     // Close Tab menu item (Cmd+W / Ctrl+W). Does not close the window; closes only the active
@@ -818,6 +831,7 @@
       void unlistenEditPromise.then((unlisten) => unlisten());
       void unlistenEditSourcePromise.then((unlisten) => unlisten());
       void unlistenLicensesPromise.then((unlisten) => unlisten());
+      void unlistenAboutPromise.then((unlisten) => unlisten());
       void unlistenSettingsPromise.then((unlisten) => unlisten());
       void unlistenCloseTabPromise.then((unlisten) => unlisten());
       void unlistenOpenFilePromise.then((unlisten) => unlisten());
@@ -1229,6 +1243,14 @@
 
 <!-- Third-Party Licenses (opened from the menu). The native menu can be chosen even while a modal
      is shown, so place it after the other modals to put it on top (see also LicensesModal's z-index) -->
+{#if showAbout}
+  <AboutModal
+    onClose={() => {
+      showAbout = false;
+    }}
+  />
+{/if}
+
 {#if showLicenses}
   <LicensesModal
     onClose={() => {

@@ -559,6 +559,18 @@ export const getConfigInfo = () => invoke<ConfigInfo>("get_config_info");
 /// List of licenses of the dependency libraries bundled with the distribution (the body of THIRD-PARTY-NOTICES.txt).
 export const getThirdPartyNotices = () => invoke<string>("third_party_notices");
 
+/// Contents of the About dialog (about.rs, CYBERNEURA-DEV-1461).
+export interface AboutInfo {
+  name: string;
+  /// The release version (tauri.conf.json)
+  version: string;
+  /// The build time in seconds since 1970 (UTC); shown in local time
+  built_at: number;
+  /// The local time zone's abbreviation at built_at from the OS's tzdata (`JST`); null on Windows
+  zone: string | null;
+}
+export const getAboutInfo = () => invoke<AboutInfo>("about_info");
+
 /// Create a template if config.yml does not exist. If created, returns its path.
 export const ensureConfigFile = () =>
   invoke<string | null>("ensure_config_file");
