@@ -4379,6 +4379,7 @@ dependencies = [
  "encoding_rs",
  "futures",
  "glob",
+ "libc",
  "redis",
  "reqwest 0.12.28",
  "rust_decimal",

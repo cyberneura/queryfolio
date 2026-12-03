@@ -1,3 +1,4 @@
+mod about;
 mod agent;
 mod agent_process;
 mod ai;
@@ -2670,19 +2671,6 @@ fn third_party_notices() -> &'static str {
     third_party_notices::NOTICES
 }
 
-/// Meta information shown in the About dialog (same content as tauri's Menu::default).
-fn about_metadata(app: &tauri::AppHandle) -> tauri::menu::AboutMetadata<'_> {
-    let package_info = app.package_info();
-    let config = app.config();
-    tauri::menu::AboutMetadata {
-        name: Some(package_info.name.clone()),
-        version: Some(package_info.version.to_string()),
-        copyright: config.bundle.copyright.clone(),
-        authors: config.bundle.publisher.clone().map(|p| vec![p]),
-        ..Default::default()
-    }
-}
-
 /// Builds the app's menu bar.
 ///
 /// The macOS app menu (Queryfolio) is fixed by NSApplication with the content at the time
@@ -2713,6 +2701,12 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
     )
     .build(app)?;
     let show_source_item = config::has_config_override_command();
+    // Our own About instead of the predefined one: the standard panel shows the version on a
+    // single line and has no room for the build time (CYBERNEURA-DEV-1461, about.rs).
+    // The app menu on macOS, the Help menu elsewhere
+    let about_item =
+        MenuItemBuilder::with_id("show_about", format!("About {}", app.package_info().name))
+            .build(app)?;
     // Place it right under About (the app menu on macOS, the Help menu elsewhere)
     let licenses_item =
         MenuItemBuilder::with_id("show_licenses", "Third-Party Licenses").build(app)?;
@@ -2732,17 +2726,11 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
 
     #[cfg(target_os = "macos")]
     let app_menu = {
-        use tauri::menu::PredefinedMenuItem;
-
         let install_cli_item =
             MenuItemBuilder::with_id("install_cli", "Install Command Line Tools…").build(app)?;
         let package_info = app.package_info();
         SubmenuBuilder::new(app, package_info.name.clone())
-            .item(&PredefinedMenuItem::about(
-                app,
-                None,
-                Some(about_metadata(app)),
-            )?)
+            .item(&about_item)
             .item(&licenses_item)
             .item(&update_item)
             .item(&install_cli_item)
@@ -2795,7 +2783,7 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         let builder = SubmenuBuilder::with_id(app, tauri::menu::HELP_SUBMENU_ID, "Help");
         #[cfg(not(target_os = "macos"))]
         let builder = builder
-            .about(Some(about_metadata(app)))
+            .item(&about_item)
             .item(&licenses_item)
             .item(&update_item);
         builder.build()?
@@ -3226,6 +3214,19 @@ pub fn run() {
                     eprintln!("[menu] failed to emit close editor tab event: {e}");
                 }
             }
+            "show_about" => {
+                // The standard panel was a window of its own; this dialog lives in the main
+                // window, so bring that back first in case it is minimized or hidden
+                use tauri::Manager;
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+                if let Err(e) = app.emit("menu-show-about", ()) {
+                    eprintln!("[menu] failed to emit show about event: {e}");
+                }
+            }
             "show_licenses" => {
                 if let Err(e) = app.emit("menu-show-licenses", ()) {
                     eprintln!("[menu] failed to emit show licenses event: {e}");
@@ -3331,6 +3332,7 @@ pub fn run() {
             agent_process::agent_cancel_once,
             get_config_info,
             third_party_notices,
+            about::about_info,
             ensure_config_file,
             read_config_file,
             write_config_file,
