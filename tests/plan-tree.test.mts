@@ -331,6 +331,44 @@ test("PostgreSQL trigger timings are kept in the summary (and the AI text)", () 
   assert.match(planTreeToText(tree), /Trigger audit_orders on orders: 999\.5 ms, 3 calls/);
 });
 
+test("PostgreSQL JIT timings are kept in the summary", () => {
+  const plan = [
+    {
+      Plan: { "Node Type": "Aggregate", Strategy: "Plain", "Actual Loops": 1, "Actual Total Time": 7.3 },
+      JIT: { Functions: 3, Timing: { Generation: 1.259, Inlining: 0, Optimization: 0.797, Emission: 5.048, Total: 7.104 } },
+      "Execution Time": 7.416,
+    },
+  ];
+  const tree = parsePlanTree(pgResult(plan))!;
+  assert.deepEqual(tree.summary.at(-1), {
+    label: "JIT",
+    value: "7.104 ms 3 functions (generation 1.259 ms, inlining 0 ms, optimization 0.797 ms, emission 5.048 ms)",
+  });
+});
+
+test("streaming nodes (Unique, Materialize, sorted Aggregate) keep the Limit suppression", () => {
+  const under = (nodeType: string, strategy?: string) => [
+    {
+      Plan: {
+        "Node Type": "Limit", "Actual Loops": 1, "Actual Total Time": 1,
+        Plans: [{
+          "Node Type": nodeType, ...(strategy ? { Strategy: strategy } : {}), "Actual Loops": 1, "Actual Total Time": 1,
+          Plans: [{ "Node Type": "Index Only Scan", "Plan Rows": 100000, "Actual Rows": 10, "Actual Loops": 1, "Actual Total Time": 0.5 }],
+        }],
+      },
+    },
+  ];
+  const flagged = (nodeType: string, strategy?: string) =>
+    find(parsePlanTree(pgResult(under(nodeType, strategy)))!.root, "Index Only Scan").misestimated;
+  assert.equal(flagged("Unique"), false);
+  assert.equal(flagged("Materialize"), false);
+  assert.equal(flagged("Aggregate", "Sorted"), false);
+  assert.equal(flagged("SetOp", "Sorted"), false);
+  assert.equal(flagged("Aggregate", "Hashed"), true);
+  assert.equal(flagged("SetOp", "Hashed"), true);
+  assert.equal(flagged("Hash"), true);
+});
+
 test("temp blocks of a spilling node are shown", () => {
   const plan = [{ Plan: { "Node Type": "Sort", "Temp Read Blocks": 120, "Temp Written Blocks": 120 } }];
   const tree = parsePlanTree(pgResult(plan))!;

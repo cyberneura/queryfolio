@@ -163,9 +163,24 @@ const pgTotalTime = (plan: Json, parallel = 1): number | null => {
 /// always report 0 rows (the PostgreSQL docs say so).
 const PG_NO_ROW_COUNT = new Set(["BitmapAnd", "BitmapOr"]);
 
-/// Node types that read their whole input before returning a row. Below a Limit, a node stops
-/// early (fewer actual rows than estimated by design) unless one of these sits in between.
-const PG_BLOCKING = new Set(["Sort", "Hash", "Aggregate", "Materialize", "SetOp", "Unique"]);
+/// Whether a node reads its whole input before returning a row. Below a Limit, a node stops
+/// early (fewer actual rows than estimated by design) unless such a node sits in between.
+/// Sort and Hash always do; Aggregate and SetOp only with a hashed (or plain / mixed aggregate)
+/// strategy — a sorted one streams. Unique, Materialize, Incremental Sort and WindowAgg stream.
+const pgReadsWholeInput = (plan: Json): boolean => {
+  const nodeType = str(plan["Node Type"]);
+  const strategy = str(plan["Strategy"]);
+  if (nodeType === "Sort" || nodeType === "Hash") {
+    return true;
+  }
+  if (nodeType === "Aggregate") {
+    return strategy !== "Sorted";
+  }
+  if (nodeType === "SetOp") {
+    return strategy === "Hashed";
+  }
+  return false;
+};
 
 const pgTitle = (plan: Json): string => {
   let title = str(plan["Node Type"]) ?? "Unknown";
@@ -278,7 +293,7 @@ const postgresTree = (top: Json): PlanTree => {
   ): PlanNode => {
     count();
     const nodeType = str(plan["Node Type"]) ?? "";
-    const childLimit = nodeType === "Limit" ? true : PG_BLOCKING.has(nodeType) ? false : underLimit;
+    const childLimit = nodeType === "Limit" ? true : pgReadsWholeInput(plan) ? false : underLimit;
     const childParallel =
       nodeType === "Gather" || nodeType === "Gather Merge"
         ? (num(plan["Workers Launched"]) ?? num(plan["Workers Planned"]) ?? 0) + 1
@@ -333,6 +348,28 @@ const postgresTree = (top: Json): PlanTree => {
   const execution = num(top["Execution Time"]);
   if (execution !== null) {
     summary.push({ label: "Execution", value: formatMs(execution) });
+  }
+  // JIT compilation is reported outside the node timings and can dominate a short query
+  if (isObject(top.JIT)) {
+    const jit = top.JIT;
+    const timing = isObject(jit.Timing) ? jit.Timing : {};
+    const total = num(timing.Total);
+    const functions = num(jit.Functions);
+    const phases = (["Generation", "Inlining", "Optimization", "Emission"] as const)
+      .map((phase) => {
+        // PostgreSQL 17 reports Generation as an object with a Total
+        const value = isObject(timing[phase]) ? num((timing[phase] as Json).Total) : num(timing[phase]);
+        return value !== null ? `${phase.toLowerCase()} ${formatMs(value)}` : null;
+      })
+      .filter(Boolean);
+    const parts = [
+      total !== null ? formatMs(total) : null,
+      functions !== null ? `${formatNumber(functions)} functions` : null,
+      phases.length > 0 ? `(${phases.join(", ")})` : null,
+    ].filter(Boolean);
+    if (parts.length > 0) {
+      summary.push({ label: "JIT", value: parts.join(" ") });
+    }
   }
   // Trigger time (FK checks, AFTER triggers) is reported outside the node timings and can be
   // most of the execution time of a write, so it is kept (it also reaches the AI's Analyze).
