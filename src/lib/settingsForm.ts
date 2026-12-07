@@ -9,6 +9,10 @@ import type { Change, LocalSettings, SettingsPatch } from "./api";
 export const DEFAULT_LIMIT = 500;
 /// Largest `default_limit` accepted (settings.rs MAX_DEFAULT_LIMIT)
 export const MAX_DEFAULT_LIMIT = 1_000_000;
+/// `notify_long_query_seconds` when the key is absent (notify.rs DEFAULT_NOTIFY_SECONDS)
+export const DEFAULT_NOTIFY_SECONDS = 20;
+/// Largest `notify_long_query_seconds` accepted (notify.rs MAX_NOTIFY_SECONDS)
+export const MAX_NOTIFY_SECONDS = 86_400;
 
 /// Example of a 1Password reference for config_override_command. The item holds a whole YAML
 /// document (see OVERRIDE_YAML_TEMPLATE), not just the key.
@@ -32,6 +36,8 @@ export const REASONING_EFFORT_CHOICES: { value: string; label: string }[] = [
 /// The editable values as the form holds them. Empty text = key absent (default).
 export interface FormValues {
   defaultLimit: string;
+  /// notify_long_query_seconds (CYBERNEURA-DEV-1480)
+  notifySeconds: string;
   sqlfilesDir: string;
   overrideCommand: string;
   aiModel: string;
@@ -63,6 +69,8 @@ export const AGENT_PROVIDER_CHOICES: { value: string; label: string }[] = [
 export function initialValues(local: LocalSettings): FormValues {
   return {
     defaultLimit: local.default_limit === null ? "" : String(local.default_limit),
+    notifySeconds:
+      local.notify_long_query_seconds === null ? "" : String(local.notify_long_query_seconds),
     sqlfilesDir: local.sqlfiles_dir ?? "",
     overrideCommand: local.config_override_command ?? "",
     aiModel: local.ai.model ?? "",
@@ -112,6 +120,16 @@ export function validateDefaultLimit(text: string): string | null {
   if (!/^\d+$/.test(value)) return "Enter a whole number (0 turns the automatic LIMIT off)";
   if (Number(value) > MAX_DEFAULT_LIMIT) {
     return `Use a number up to ${MAX_DEFAULT_LIMIT} (0 turns the automatic LIMIT off)`;
+  }
+  return null;
+}
+
+export function validateNotifySeconds(text: string): string | null {
+  const value = text.trim();
+  if (value === "") return null;
+  if (!/^\d+$/.test(value)) return "Enter a whole number of seconds (0 turns the notification off)";
+  if (Number(value) > MAX_NOTIFY_SECONDS) {
+    return `Use a number of seconds up to ${MAX_NOTIFY_SECONDS} (0 turns the notification off)`;
   }
   return null;
 }
@@ -186,6 +204,11 @@ export function validate(
     validateDefaultLimit(values.defaultLimit),
   );
   add(
+    "notify_long_query_seconds",
+    changed(values.notifySeconds, initial.notifySeconds),
+    validateNotifySeconds(values.notifySeconds),
+  );
+  add(
     "sqlfiles_dir",
     changed(values.sqlfilesDir, initial.sqlfilesDir),
     validateSqlfilesDir(values.sqlfilesDir),
@@ -232,6 +255,13 @@ export function buildPatch(
     const now = values.defaultLimit.trim();
     if (now !== initial.defaultLimit.trim()) {
       patch.default_limit = now === "" ? { op: "unset" } : { op: "set", value: Number(now) };
+    }
+  }
+  if (editable("notify_long_query_seconds")) {
+    const now = values.notifySeconds.trim();
+    if (now !== initial.notifySeconds.trim()) {
+      patch.notify_long_query_seconds =
+        now === "" ? { op: "unset" } : { op: "set", value: Number(now) };
     }
   }
   if (editable("sqlfiles_dir")) {

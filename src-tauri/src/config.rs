@@ -824,6 +824,16 @@ impl AppConfig {
             .unwrap_or(crate::settings::DEFAULT_LIMIT)
     }
 
+    /// Seconds a query has to run before its end is notified while the window is in the
+    /// background (`notify_long_query_seconds`, CYBERNEURA-DEV-1480). 20 if omitted, 0 turns
+    /// the notification off. A value that is not a non-negative integer counts as omitted.
+    pub fn notify_long_query_seconds(&self) -> u64 {
+        self.doc
+            .get("notify_long_query_seconds")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(crate::notify::DEFAULT_NOTIFY_SECONDS)
+    }
+
     /// Resolves the directory for saved query files.
     ///
     /// If a relative path is written, it is **resolved against the config directory
@@ -1361,6 +1371,7 @@ pub struct GeneralSettingsView {
     pub override_error: Option<String>,
     /// Values in use right now (merged config), for the "currently" hints
     pub effective_default_limit: Option<u64>,
+    pub effective_notify_long_query_seconds: Option<u64>,
     pub effective_sqlfiles_dir: Option<String>,
     pub templates: Vec<TemplateSummary>,
     pub folders: Vec<FolderSummary>,
@@ -1464,6 +1475,7 @@ pub fn general_settings_view(
         overridden,
         override_error,
         effective_default_limit,
+        effective_notify_long_query_seconds,
         effective_sqlfiles_dir,
         templates,
         folders,
@@ -1472,6 +1484,7 @@ pub fn general_settings_view(
             config.override_keys().to_vec(),
             None,
             Some(config.default_limit()),
+            Some(config.notify_long_query_seconds()),
             config
                 .resolve_sqlfiles_dir()
                 .ok()
@@ -1482,6 +1495,7 @@ pub fn general_settings_view(
         Err(e) => (
             settings_override_keys(Err(e)),
             Some(e.to_string()),
+            None,
             None,
             None,
             Vec::new(),
@@ -1499,6 +1513,7 @@ pub fn general_settings_view(
         overridden,
         override_error,
         effective_default_limit,
+        effective_notify_long_query_seconds,
         effective_sqlfiles_dir,
         templates,
         folders,
@@ -2541,6 +2556,18 @@ servers:
         );
         let err = config.resolve_servers().unwrap_err().to_string();
         assert!(err.contains("renamed to 'servers'"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_notify_long_query_seconds() {
+        let config = config_from_yaml("servers: []\n");
+        assert_eq!(config.notify_long_query_seconds(), 20);
+        let config = config_from_yaml("servers: []\nnotify_long_query_seconds: 45\n");
+        assert_eq!(config.notify_long_query_seconds(), 45);
+        let config = config_from_yaml("servers: []\nnotify_long_query_seconds: 0\n");
+        assert_eq!(config.notify_long_query_seconds(), 0);
+        let config = config_from_yaml("servers: []\nnotify_long_query_seconds: soon\n");
+        assert_eq!(config.notify_long_query_seconds(), 20);
     }
 
     #[test]

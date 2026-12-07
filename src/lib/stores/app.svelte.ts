@@ -30,6 +30,7 @@ import {
 } from "$lib/editor/tabCycle";
 import { buildEngineHelpContext } from "$lib/help";
 import { parsePlanTree, planTreeToText } from "$lib/planTree";
+import { batchRunReport, singleRunReport, type FinishedQuery } from "$lib/queryNotify";
 
 const AUTO_SAVE_DELAY_MS = 1000;
 
@@ -2365,6 +2366,8 @@ const executeTab = async (
   // A fix suggestion for the previous error becomes stale on re-run, so discard it
   tab.fixSuggestion = null;
   tab.executedAt = Date.now();
+  // Monotonic, for the elapsed time of the notification (the wall clock can jump)
+  const startedAt = performance.now();
   activeTabId = tab.id;
   let result: QueryResult | null = null;
   let error: string | null = null;
@@ -2406,6 +2409,10 @@ const executeTab = async (
   tab.result = result;
   tab.error = error;
   tab.cancelled = cancelled;
+  reportFinishedRun(
+    tab.id,
+    singleRunReport(tab.connection, performance.now() - startedAt, result, error, cancelled),
+  );
   if (result) {
     refreshSchemaAfterStatement(tab.connection, tab.sql);
     if (transaction !== null && changesSchema(tab.sql)) {
@@ -2424,6 +2431,45 @@ const executeTab = async (
   // all editor tabs were closed, re-evaluate the disconnect at this point, when it completes.
   maybeDisconnectIfIdle(tab.connection);
   return result;
+};
+
+/// Result tab whose end was handed to the OS as a notification and that the user has not come
+/// back to yet. When the window gets the focus again it is selected (a click on the notification
+/// brings the app to the front; selecting the tab finishes the job). The plugin does not report
+/// whether the OS actually showed it (notifications may be off), so this is "requested".
+let notifiedTabId: number | null = null;
+
+/// Tell the backend that a run finished (it decides whether to show an OS notification:
+/// long enough and the window in the background; CYBERNEURA-DEV-1480). Fire and forget: a
+/// notification is a convenience, so a failure is only logged.
+const reportFinishedRun = (tabId: number, report: FinishedQuery | null) => {
+  if (!report) {
+    return;
+  }
+  api
+    .notifyQueryFinished(report)
+    .then((shown) => {
+      if (!shown) {
+        return;
+      }
+      // Already back in the window while the answer was on its way: select it now, instead of
+      // leaving it for the next time the window gets the focus (which would then be a surprise)
+      if (document.hasFocus()) {
+        selectResultTab(tabId);
+      } else {
+        notifiedTabId = tabId;
+      }
+    })
+    .catch((e) => console.warn("[notify] failed to report a finished query:", e));
+};
+
+/// Called when the window gets the focus: select the result tab of the last notification.
+const revealNotifiedTab = () => {
+  const id = notifiedTabId;
+  notifiedTabId = null;
+  if (id !== null && resultTabs.some((t) => t.id === id)) {
+    activeTabId = id;
+  }
 };
 
 /// Reflect a schema switch via `\c` into the frontend state.
@@ -2823,6 +2869,7 @@ const executeBatchInTab = async (tab: ResultTab, statements: string[]) => {
   tab.cancelled = false;
   tab.fixSuggestion = null;
   tab.executedAt = Date.now();
+  const startedAt = performance.now();
   tab.running = true;
   activeTabId = tab.id;
   publish();
@@ -2831,6 +2878,8 @@ const executeBatchInTab = async (tab: ResultTab, statements: string[]) => {
   // each of them, so stop it instead (writes do not move to a connection the user is not on)
   const writableAtStart = effectiveWritable(connection);
   let lostWritable = false;
+  // A cancel that stopped the batch between two statements leaves no "cancelled" outcome
+  let cancelRequested = false;
   let ignoreErrors = false;
   try {
     for (let i = 0; i < statements.length; i++) {
@@ -2915,6 +2964,7 @@ const executeBatchInTab = async (tab: ResultTab, statements: string[]) => {
       publish();
     }
   } finally {
+    cancelRequested = batchCancelRequests.has(tab.id);
     batchCancelRequests.delete(tab.id);
     tab.running = false;
     if (batchTransaction !== null) {
@@ -2925,6 +2975,16 @@ const executeBatchInTab = async (tab: ResultTab, statements: string[]) => {
     return;
   }
   publish();
+  reportFinishedRun(
+    tab.id,
+    batchRunReport(
+      connection,
+      performance.now() - startedAt,
+      statements.map((_, i) => outcomes[i]?.status ?? "not run"),
+      lostWritable,
+      cancelRequested,
+    ),
+  );
   maybeDisconnectIfIdle(connection);
   const failed = outcomes.filter((o) => o.status === "error").length;
   const succeeded = outcomes.filter((o) => o.status === "ok").length;
@@ -3953,6 +4013,7 @@ export default {
   rerunTab,
   submitCellEdits,
   selectResultTab,
+  revealNotifiedTab,
   closeResultTab,
   toggleResultTabPin,
   startFileWatcher,

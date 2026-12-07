@@ -129,6 +129,7 @@ tauri-plugin-clipboard-manager = "2.3.2"
 tauri-plugin-window-state = "2.4.1"
 tauri-plugin-deep-link = "2.4.9"
 tauri-plugin-single-instance = { version = "2.4.3", features = ["deep-link"] }
+tauri-plugin-notification = "2"
 
 # The About dialog reads the time zone abbreviation (`tm_zone` of `localtime_r`) from the system's
 # tzdata (about.rs). Already in the tree through tokio and others; Windows does not need it

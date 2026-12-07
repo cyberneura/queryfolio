@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { FinishedQuery } from "./queryNotify";
 
 /// SSH tunnel info (secrets excluded. Corresponds to config::SshTunnelInfo in the backend)
 export interface SshTunnelInfo {
@@ -454,6 +455,12 @@ export const agentRunOnce = (runId: string, connection: string, prompt: string) 
 export const agentCancelOnce = (runId: string) =>
   invoke<void>("agent_cancel_once", { runId });
 
+/// Report a finished run of the result-tab path (CYBERNEURA-DEV-1480). The backend shows an OS
+/// notification when it took at least `notify_long_query_seconds` and the window is in the
+/// background; resolves to whether it did. Only counts and the connection name are sent.
+export const notifyQueryFinished = (query: FinishedQuery) =>
+  invoke<boolean>("notify_query_finished", { query });
+
 /// Returns the AI settings info. configured: false if there is no `ai:` section.
 /// Rejects if the section exists but is invalid (unknown provider, etc.).
 export const getAiInfo = () => invoke<AiInfo>("get_ai_info");
@@ -702,6 +709,7 @@ export interface AgentSettings {
 /// Values of the general settings in the local config file (not the merged config).
 export interface LocalSettings {
   default_limit: number | null;
+  notify_long_query_seconds: number | null;
   sqlfiles_dir: string | null;
   config_override_command: string | null;
   ai: AiSettings;
@@ -722,6 +730,7 @@ export interface GeneralSettingsView {
   overridden: string[];
   override_error: string | null;
   effective_default_limit: number | null;
+  effective_notify_long_query_seconds: number | null;
   effective_sqlfiles_dir: string | null;
   templates: { name: string; engine: string | null }[];
   folders: { connection: string; folder: string; explicit: boolean }[];
@@ -733,6 +742,7 @@ export type Change<T> = { op: "set"; value: T } | { op: "unset" };
 
 export interface SettingsPatch {
   default_limit?: Change<number>;
+  notify_long_query_seconds?: Change<number>;
   sqlfiles_dir?: Change<string>;
   config_override_command?: Change<string>;
   ai_provider?: Change<string>;

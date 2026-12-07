@@ -23,6 +23,7 @@ in the repository root.
 - [AI features (`ai`)](#ai-features-ai)
 - [Coding agent (`agent`)](#coding-agent-agent)
 - [Auto `LIMIT` (`default_limit`)](#auto-limit-default_limit)
+- [Notification when a long query finishes (`notify_long_query_seconds`)](#notification-when-a-long-query-finishes-notify_long_query_seconds)
 - [Query file storage (`sqlfiles_dir`, `folder_name`)](#query-file-storage-sqlfiles_dir-folder_name)
 - [Environment variable override (`QUERYFOLIO_CONFIG_YAML`)](#environment-variable-override-queryfolio_config_yaml)
 - [Full example](#full-example)
@@ -52,7 +53,7 @@ You can edit the file with any text editor, or from inside the app.
 
 Menu bar **Config → Settings…** (Cmd/Ctrl+,) — also the gear button in the
 toolbar — opens a form for the settings that are not connections:
-`default_limit`, `sqlfiles_dir`, `config_override_command`, the `ai:`
+`default_limit`, `notify_long_query_seconds`, `sqlfiles_dir`, `config_override_command`, the `ai:`
 section and the `agent:` section (provider, working directory, accepting
 edits; per-connection directories are edited in the YAML). It also lists your connection templates and the query file folder of
 each connection (read-only; edit those in the YAML). Each field has a one-line
@@ -860,6 +861,25 @@ default_limit: 500   # default: 500; set 0 to disable
 ```
 
 Sub-query `LIMIT`s, `FOR UPDATE`, and similar cases are skipped conservatively.
+
+## Notification when a long query finishes (`notify_long_query_seconds`)
+
+When a query from the editor (a single statement, a selection run statement by statement, the
+Run and Log re-fetch or Explain) takes at least this many seconds and the Queryfolio window is
+**not** in front when it ends, Queryfolio shows an OS notification. Bringing the window back to
+the front (clicking the notification does that) selects the result tab of that query.
+
+```yaml
+notify_long_query_seconds: 20   # default: 20; set 0 to turn it off
+```
+
+- The notification shows the connection name, whether the query finished / failed / was
+  cancelled, the row count and the elapsed time — **never the SQL or any result value**
+  (notifications stay in the OS notification center).
+- Nothing is shown while the window has the focus, or for queries shorter than the threshold.
+  Queries the AI chat runs are not notified.
+- If notifications are turned off for Queryfolio in the OS settings (macOS: System Settings ›
+  Notifications), nothing appears.
 
 ## Query file storage (`sqlfiles_dir`, `folder_name`)
 
