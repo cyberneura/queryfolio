@@ -26,7 +26,7 @@ mod third_party_notices;
 mod tunnel;
 mod update_check;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use config::{AppConfig, ConfigInfo, ConnectionInfo, ServerConfig};
@@ -221,60 +221,32 @@ impl AppState {
     /// `cwd` is the base directory for resolving relative paths. When a running instance
     /// receives a deep link / CLI, pass the "launch origin directory" (the callback cwd of
     /// single-instance). When None, the current directory of this process is used.
-    async fn resolve_route_target(
+    async fn resolve_route_targets(
         &self,
         route: &router::Route,
         cwd: Option<PathBuf>,
-    ) -> Result<router::OpenTarget, AppError> {
+    ) -> Vec<Result<router::OpenTarget, String>> {
         match route {
-            router::Route::OpenFile { path } => {
-                // resolve_sqlfiles_dir returns a path made absolute against the config directory for
-                // relative settings, so making it absolute here is essentially a no-op. It is kept
-                // because if the base for path validation stayed relative, the strip_prefix comparison
-                // would disagree with the real I/O, so the premise "base is always absolute" is
-                // guaranteed right here (std::path::absolute is lexical absolutization that does not touch the FS).
-                let sqlfiles_dir = self.resolve_sqlfiles_dir().await?;
-                let sqlfiles_dir =
-                    std::path::absolute(&sqlfiles_dir).unwrap_or(sqlfiles_dir);
-                let folders = self.folder_connection_map().await?;
-                let home = dirs::home_dir();
+            // Each path is resolved on its own, in the given order: one bad path does not stop
+            // the others (the caller opens the good ones and reports each failure). The error
+            // names the path, since several may fail in one call.
+            router::Route::OpenFiles { paths } => {
+                // The storage directory and the folder table are read once for the whole call
+                // (reading the config can run config_override_command, which may take long).
+                let base = match self.open_path_base().await {
+                    Ok(base) => base,
+                    Err(e) => {
+                        return paths.iter().map(|p| Err(format!("{e} ({p})"))).collect();
+                    }
+                };
                 // Only the relative resolution of the raw input path is against cwd (the launch origin for a running instance).
                 let raw_cwd = cwd.or_else(|| std::env::current_dir().ok());
-                let target = router::resolve_open_target(
-                    &sqlfiles_dir,
-                    &folders,
-                    path,
-                    home.as_deref(),
-                    raw_cwd.as_deref(),
-                )
-                .map_err(|e| AppError::QueryFile(e.to_string()))?;
-                let server = self.find_server(&target.connection).await?;
-                // Verify that the extension matches the connection engine's. If it does not, "the path
-                // validated by router / verify_within_dir" and "the path query_files actually opens after
-                // re-attaching the extension" diverge, and the symlink defense no longer applies to the
-                // real I/O target (e.g. passing foo.redis to a SQL connection is validated as foo.redis,
-                // but the real I/O is foo.redis.sql).
-                let ext = engines::capabilities_for_name(&server.engine).file_extension;
-                if !target
-                    .file_name
-                    .to_ascii_lowercase()
-                    .ends_with(&format!(".{ext}"))
-                {
-                    return Err(AppError::QueryFile(format!(
-                        "The file extension does not match the connection's engine \
-                         (expected .{ext}): {}",
-                        target.file_name
-                    )));
+                let mut results = Vec::with_capacity(paths.len());
+                for path in paths {
+                    let result = self.resolve_open_path(&base, path, raw_cwd.as_deref()).await;
+                    results.push(result.map_err(|e| format!("{e} ({path})")));
                 }
-                // Defense in depth: even after passing the lexical validation (router), the connection
-                // folder or file may be a symbolic link pointing to something outside the storage area.
-                // Canonicalize the path that is actually opened (sqlfiles_dir/<folder>/<file>) and confirm
-                // it still stays under the storage directory after resolving links (guaranteeing the
-                // requirement "only queryfolio's data storage path is a target" at the entity level).
-                let folder = server.sqlfiles_folder_name();
-                let concrete = sqlfiles_dir.join(&folder).join(&target.file_name);
-                query_files::verify_within_dir(&sqlfiles_dir, &concrete)?;
-                Ok(target)
+                results
             }
             // Specified by connection name + file name (CLI `write`). **Nothing is written here** —
             // the launching process finished the write before starting Tauri
@@ -284,36 +256,118 @@ impl AppState {
                 connection,
                 file_name,
                 ..
-            } => {
-                let server = self.find_server(connection).await?;
-                let ext = engines::capabilities_for_name(&server.engine).file_extension;
-                // Go through the same normalization as the launching side's write (extension completion /
-                // name validation). Using the same function guarantees that "the validated name" and
-                // "the name actually written" always match.
-                let file_name = query_files::normalize_file_name(file_name, ext)?;
-                let sqlfiles_dir = self.resolve_sqlfiles_dir().await?;
-                let sqlfiles_dir =
-                    std::path::absolute(&sqlfiles_dir).unwrap_or(sqlfiles_dir);
-                let concrete = sqlfiles_dir
-                    .join(server.sqlfiles_folder_name())
-                    .join(&file_name);
-                // If the write failed (the file does not exist), return an easy-to-understand message
-                // instead of the generic I/O error from canonicalize.
-                if !concrete.exists() {
-                    return Err(AppError::QueryFile(format!(
-                        "File not found: {}",
-                        concrete.display()
-                    )));
-                }
-                // The same defense in depth as OpenFile (whether a symlink points
-                // outside the storage area).
-                query_files::verify_within_dir(&sqlfiles_dir, &concrete)?;
-                Ok(router::OpenTarget {
-                    connection: server.name.clone(),
-                    file_name,
-                })
-            }
+            } => vec![self
+                .resolve_write_target(connection, file_name)
+                .await
+                .map_err(|e| e.to_string())],
         }
+    }
+
+    /// The storage directory and the folder -> connection table that every path of one
+    /// `Route::OpenFiles` is validated against.
+    async fn open_path_base(&self) -> Result<OpenPathBase, AppError> {
+        // resolve_sqlfiles_dir returns a path made absolute against the config directory for
+        // relative settings, so making it absolute here is essentially a no-op. It is kept
+        // because if the base for path validation stayed relative, the strip_prefix comparison
+        // would disagree with the real I/O, so the premise "base is always absolute" is
+        // guaranteed right here (std::path::absolute is lexical absolutization that does not touch the FS).
+        let sqlfiles_dir = self.resolve_sqlfiles_dir().await?;
+        let sqlfiles_dir = std::path::absolute(&sqlfiles_dir).unwrap_or(sqlfiles_dir);
+        let folders = self.folder_connection_map().await?;
+        Ok(OpenPathBase {
+            sqlfiles_dir,
+            folders,
+        })
+    }
+
+    /// Resolves one raw path of `Route::OpenFiles` (see `resolve_route_targets`).
+    async fn resolve_open_path(
+        &self,
+        base: &OpenPathBase,
+        raw_path: &str,
+        raw_cwd: Option<&Path>,
+    ) -> Result<router::OpenTarget, AppError> {
+        let sqlfiles_dir = &base.sqlfiles_dir;
+        let home = dirs::home_dir();
+        let target = router::resolve_open_target(
+            sqlfiles_dir,
+            &base.folders,
+            raw_path,
+            home.as_deref(),
+            raw_cwd,
+        )
+        .map_err(|e| AppError::QueryFile(e.to_string()))?;
+        let server = self.find_server(&target.connection).await?;
+        // Verify that the extension matches the connection engine's. If it does not, "the path
+        // validated by router / verify_within_dir" and "the path query_files actually opens after
+        // re-attaching the extension" diverge, and the symlink defense no longer applies to the
+        // real I/O target (e.g. passing foo.redis to a SQL connection is validated as foo.redis,
+        // but the real I/O is foo.redis.sql).
+        let ext = engines::capabilities_for_name(&server.engine).file_extension;
+        if !target
+            .file_name
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{ext}"))
+        {
+            return Err(AppError::QueryFile(format!(
+                "The file extension does not match the connection's engine \
+                 (expected .{ext}): {}",
+                target.file_name
+            )));
+        }
+        // Defense in depth: even after passing the lexical validation (router), the connection
+        // folder or file may be a symbolic link pointing to something outside the storage area.
+        // Canonicalize the path that is actually opened (sqlfiles_dir/<folder>/<file>) and confirm
+        // it still stays under the storage directory after resolving links (guaranteeing the
+        // requirement "only queryfolio's data storage path is a target" at the entity level).
+        let folder = server.sqlfiles_folder_name();
+        let concrete = sqlfiles_dir.join(&folder).join(&target.file_name);
+        query_files::verify_within_dir(sqlfiles_dir, &concrete)?;
+        // Only regular files (after following links). A directory named `x.sql` would fail
+        // later with an unclear error, and reading a named pipe with no writer would block
+        // the frontend's serial open queue, so the files after it would never open either.
+        if !concrete.is_file() {
+            return Err(AppError::QueryFile(format!(
+                "Not a regular file: {}",
+                target.file_name
+            )));
+        }
+        Ok(target)
+    }
+
+    /// Resolves the file of `Route::WriteFile` (see `resolve_route_targets`).
+    async fn resolve_write_target(
+        &self,
+        connection: &str,
+        file_name: &str,
+    ) -> Result<router::OpenTarget, AppError> {
+        let server = self.find_server(connection).await?;
+        let ext = engines::capabilities_for_name(&server.engine).file_extension;
+        // Go through the same normalization as the launching side's write (extension completion /
+        // name validation). Using the same function guarantees that "the validated name" and
+        // "the name actually written" always match.
+        let file_name = query_files::normalize_file_name(file_name, ext)?;
+        let sqlfiles_dir = self.resolve_sqlfiles_dir().await?;
+        let sqlfiles_dir =
+            std::path::absolute(&sqlfiles_dir).unwrap_or(sqlfiles_dir);
+        let concrete = sqlfiles_dir
+            .join(server.sqlfiles_folder_name())
+            .join(&file_name);
+        // If the write failed (the file does not exist), return an easy-to-understand message
+        // instead of the generic I/O error from canonicalize.
+        if !concrete.exists() {
+            return Err(AppError::QueryFile(format!(
+                "File not found: {}",
+                concrete.display()
+            )));
+        }
+        // The same defense in depth as OpenFiles (whether a symlink points
+        // outside the storage area).
+        query_files::verify_within_dir(&sqlfiles_dir, &concrete)?;
+        Ok(router::OpenTarget {
+            connection: server.name.clone(),
+            file_name,
+        })
     }
 
     async fn find_server(&self, connection: &str) -> Result<ServerConfig, AppError> {
@@ -2561,6 +2615,12 @@ async fn write_export_file(
     Ok(())
 }
 
+/// See `AppState::open_path_base`.
+struct OpenPathBase {
+    sqlfiles_dir: PathBuf,
+    folders: Vec<(String, String)>,
+}
+
 /// Return value of frontend_ready. The targets to open, and the error messages for failures to resolve the startup specification.
 /// Stderr is not visible when launched as a GUI, so failures are returned to the frontend and shown in a toast.
 #[derive(serde::Serialize)]
@@ -2591,11 +2651,13 @@ async fn frontend_ready(
     //     The std Mutex is not held across an await (just take and release immediately).
     let launch = state.launch_route.lock().unwrap().take();
     if let Some(route) = launch {
-        match state.resolve_route_target(&route, None).await {
-            Ok(target) => targets.push(target),
-            // If the startup specification fails, stderr is not visible when launched as a GUI, so
-            // return it to the frontend and show it in a toast (do not swallow it). Other targets and startup are not stopped.
-            Err(e) => errors.push(e.to_string()),
+        for result in state.resolve_route_targets(&route, None).await {
+            match result {
+                Ok(target) => targets.push(target),
+                // If the startup specification fails, stderr is not visible when launched as a GUI, so
+                // return it to the frontend and show it in a toast (do not swallow it). Other targets and startup are not stopped.
+                Err(e) => errors.push(e),
+            }
         }
     }
     // (2) Set ready and drain the targets queued until then.
@@ -2623,40 +2685,36 @@ fn dispatch_route(app: &tauri::AppHandle, route: router::Route, cwd: Option<Path
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
-        match state.resolve_route_target(&route, cwd).await {
-            Ok(target) => {
-                // If the frontend listener is not registered yet (during startup), it would be missed, so
-                // if not ready, push to the queue (frontend_ready drains it). The ready check and the
-                // push are done under one lock, serialized with frontend_ready's ready setting + drain.
-                let emit_now = {
-                    let mut live = state.live.lock().unwrap();
-                    if live.ready {
-                        true
-                    } else {
-                        live.pending.push(target.clone());
-                        false
+        // All targets of one route (several paths of one `open`) are resolved first and then
+        // delivered together, in order, so the frontend receives them in the given order and
+        // the last path ends up as the active tab.
+        let results = state.resolve_route_targets(&route, cwd).await;
+        // If the frontend listener is not registered yet (during startup), events would be missed,
+        // so if not ready, push everything to the queue (frontend_ready drains it). The decision is
+        // made once for the whole route under one lock, serialized with frontend_ready's ready
+        // setting + drain: deciding per target could queue the first paths and emit the later ones,
+        // and the emitted ones would then be opened before the queued ones.
+        {
+            let mut live = state.live.lock().unwrap();
+            if !live.ready {
+                for result in results {
+                    match result {
+                        Ok(target) => live.pending.push(target),
+                        Err(message) => live.pending_errors.push(message),
                     }
-                };
-                if emit_now {
+                }
+                return;
+            }
+        }
+        // ready never goes back to false, so emitting after releasing the lock keeps the order.
+        for result in results {
+            match result {
+                Ok(target) => {
                     if let Err(e) = app.emit("open-query-file", target) {
                         eprintln!("[router] failed to emit open-query-file: {e}");
                     }
                 }
-            }
-            Err(e) => {
-                // Like successful targets, if the listener is not registered (during startup), emitting would miss it.
-                // If not ready, errors are also queued and drained by frontend_ready.
-                let message = e.to_string();
-                let emit_now = {
-                    let mut live = state.live.lock().unwrap();
-                    if live.ready {
-                        true
-                    } else {
-                        live.pending_errors.push(message.clone());
-                        false
-                    }
-                };
-                if emit_now {
+                Err(message) => {
                     if let Err(emit_err) = app.emit("open-query-file-error", message) {
                         eprintln!("[router] failed to emit open-query-file-error: {emit_err}");
                     }

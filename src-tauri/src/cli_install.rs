@@ -51,15 +51,14 @@ pub fn invoked_via_symlink() -> bool {
 pub fn relaunch_args(route: Option<&Route>, cwd: Option<&Path>) -> Vec<String> {
     match route {
         None => Vec::new(),
-        Some(Route::OpenFile { path }) => {
-            let path = match cwd {
+        Some(Route::OpenFiles { paths }) => std::iter::once("open".to_string())
+            .chain(paths.iter().map(|path| match cwd {
                 Some(cwd) if !path.starts_with('~') && Path::new(path).is_relative() => {
                     cwd.join(path).to_string_lossy().into_owned()
                 }
                 _ => path.clone(),
-            };
-            vec!["open".to_string(), path]
-        }
+            }))
+            .collect(),
         Some(Route::WriteFile {
             connection,
             file_name,
@@ -226,8 +225,8 @@ mod tests {
     #[test]
     fn relaunch_args_makes_a_relative_open_path_absolute() {
         // Arrange
-        let route = Route::OpenFile {
-            path: "reporting/monthly.sql".to_string(),
+        let route = Route::OpenFiles {
+            paths: vec!["reporting/monthly.sql".to_string()],
         };
 
         // Act
@@ -241,11 +240,11 @@ mod tests {
     fn relaunch_args_keeps_absolute_and_home_relative_open_paths() {
         // Arrange
         let cwd = Path::new("/Users/me/work");
-        let absolute = Route::OpenFile {
-            path: "/tmp/a.sql".to_string(),
+        let absolute = Route::OpenFiles {
+            paths: vec!["/tmp/a.sql".to_string()],
         };
-        let home = Route::OpenFile {
-            path: "~/q/a.sql".to_string(),
+        let home = Route::OpenFiles {
+            paths: vec!["~/q/a.sql".to_string()],
         };
 
         // Act / Assert
@@ -254,6 +253,27 @@ mod tests {
             ["open", "/tmp/a.sql"]
         );
         assert_eq!(relaunch_args(Some(&home), Some(cwd)), ["open", "~/q/a.sql"]);
+    }
+
+    #[test]
+    fn relaunch_args_keeps_every_open_path_in_order() {
+        // Arrange
+        let route = Route::OpenFiles {
+            paths: vec![
+                "prod/a.sql".to_string(),
+                "/q/reporting/b.sql".to_string(),
+                "~/q/prod/c.sql".to_string(),
+            ],
+        };
+
+        // Act
+        let args = relaunch_args(Some(&route), Some(Path::new("/q")));
+
+        // Assert
+        assert_eq!(
+            args,
+            ["open", "/q/prod/a.sql", "/q/reporting/b.sql", "~/q/prod/c.sql"]
+        );
     }
 
     #[test]

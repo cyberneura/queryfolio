@@ -134,7 +134,14 @@ queryfolio write reporting monthly.sql
 
 # open an existing file by path — note the path uses the FOLDER, not the connection name
 queryfolio open ~/.config/queryfolio/sqlfiles/db.example.com_postgres_prod_app/monthly.sql
+
+# open several files at once, across connections — each opens in its own tab, the last one active
+queryfolio open ~/.config/queryfolio/sqlfiles/prod_folder/a.sql ~/.config/queryfolio/sqlfiles/reporting/b.sql
 ```
+
+Pass every file to **one** `queryfolio open` instead of calling it once per file. Each path is
+validated on its own: the valid ones open and each rejected one is reported in the window (a
+version older than 1.19.0 opens only the first path).
 
 - The engine's extension is appended when missing, and the connection folder is created when
   it does not exist yet (with `_queryfolio.md`).
