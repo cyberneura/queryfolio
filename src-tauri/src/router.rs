@@ -17,7 +17,7 @@
 //! directly under the query file storage directory (`sqlfiles_dir`) (extensions are
 //! [`ALLOWED_EXTENSIONS`]: `.sql` / `.redis` / `.es`)"; traversal via `..` and paths
 //! outside the storage area are rejected. Whether the extension matches the connection's
-//! engine is verified additionally by lib.rs (resolve_route_target), which can resolve
+//! engine is verified additionally by lib.rs (resolve_route_targets), which can resolve
 //! the connection.
 
 use std::path::{Component, Path, PathBuf};
@@ -28,15 +28,21 @@ pub const URI_SCHEME: &str = "queryfolio";
 /// CLI subcommand that opens an existing file by path.
 const OPEN_SUBCOMMAND: &str = "open";
 
+/// Prefix of the process serial number argument old macOS versions pass to an app launched
+/// from Finder. Never a path, so it is skipped among the paths of `open`.
+const MACOS_PSN_PREFIX: &str = "-psn_";
+
 /// CLI subcommand that writes a query file into a connection folder and opens it.
 const WRITE_SUBCOMMAND: &str = "write";
 
 /// An action interpreted from a URI / CLI (holds the raw, not yet validated input).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// Open a query file by path. `path` is an unvalidated raw path
-    /// (validate with `resolve_open_target` that it is under the storage area before use).
-    OpenFile { path: String },
+    /// Open query files by path, in order (the last one ends up active). Each entry is an
+    /// unvalidated raw path (validate each with `resolve_open_target` that it is under the
+    /// storage area before use). A URI always carries exactly one path; the CLI `open`
+    /// accepts one or more. Never empty.
+    OpenFiles { paths: Vec<String> },
     /// Open a query file by specifying the connection (SQL server config) name and the file name.
     /// If `content` is present, write that content first and then open (CLI-only; see below).
     ///
@@ -147,7 +153,7 @@ pub fn parse_uri(uri: &str) -> Result<Route, RouteError> {
             if path.trim().is_empty() {
                 return Err(RouteError::EmptyPath);
             }
-            Ok(Route::OpenFile { path })
+            Ok(Route::OpenFiles { paths: vec![path] })
         }
         other => Err(RouteError::UnknownAction(other.to_string())),
     }
@@ -157,7 +163,11 @@ pub fn parse_uri(uri: &str) -> Result<Route, RouteError> {
 ///
 /// Two forms are handled:
 ///
-/// - `open <path>` — open a saved query file by path
+/// - `open <path> [<path> ...]` — open one or more saved query files by path. Every
+///   argument after `open` is a path, except `queryfolio://` URLs (see below), empty
+///   strings and the `-psn_...` argument old macOS versions add to a Finder launch. Each
+///   path is validated separately when it is resolved, so one bad path does not stop the
+///   others
 /// - `write <connection> <file-name> [content]` — write a query file into the
 ///   connection's folder and open it (if `content` is omitted the caller reads stdin;
 ///   if it cannot be read, the existing file is opened as is)
@@ -181,13 +191,19 @@ pub fn route_from_cli_args<S: AsRef<str>>(args: &[S]) -> Option<Route> {
         .position(|a| *a == OPEN_SUBCOMMAND || *a == WRITE_SUBCOMMAND)?;
     match args[pos] {
         OPEN_SUBCOMMAND => {
-            let path = args.get(pos + 1)?;
-            if path.trim().is_empty() || path.starts_with(&scheme_prefix) {
+            let paths: Vec<String> = args[pos + 1..]
+                .iter()
+                .filter(|a| {
+                    !a.trim().is_empty()
+                        && !a.starts_with(&scheme_prefix)
+                        && !a.starts_with(MACOS_PSN_PREFIX)
+                })
+                .map(|a| (*a).to_string())
+                .collect();
+            if paths.is_empty() {
                 return None;
             }
-            Some(Route::OpenFile {
-                path: (*path).to_string(),
-            })
+            Some(Route::OpenFiles { paths })
         }
         WRITE_SUBCOMMAND => {
             let connection = args.get(pos + 1)?;
@@ -389,8 +405,8 @@ mod tests {
         // An absolute path ends up with `/` doubled after the scheme
         assert_eq!(
             parse_uri("queryfolio://open//home/u/.config/queryfolio/sqlfiles/reporting/a.sql"),
-            Ok(Route::OpenFile {
-                path: "/home/u/.config/queryfolio/sqlfiles/reporting/a.sql".to_string(),
+            Ok(Route::OpenFiles {
+                paths: vec!["/home/u/.config/queryfolio/sqlfiles/reporting/a.sql".to_string()],
             })
         );
     }
@@ -399,8 +415,8 @@ mod tests {
     fn test_parse_uri_percent_decode() {
         assert_eq!(
             parse_uri("queryfolio://open//tmp/my%20query.sql"),
-            Ok(Route::OpenFile {
-                path: "/tmp/my query.sql".to_string(),
+            Ok(Route::OpenFiles {
+                paths: vec!["/tmp/my query.sql".to_string()],
             })
         );
     }
@@ -420,8 +436,8 @@ mod tests {
     fn test_route_from_cli_args() {
         assert_eq!(
             route_from_cli_args(&["open", "/tmp/a.sql"]),
-            Some(Route::OpenFile {
-                path: "/tmp/a.sql".to_string(),
+            Some(Route::OpenFiles {
+                paths: vec!["/tmp/a.sql".to_string()],
             })
         );
         // Ignore the queryfolio:// URL argument (deep-link handles it)
@@ -441,10 +457,49 @@ mod tests {
         // Can be picked up even if argv[0] (the program path) is mixed in
         assert_eq!(
             route_from_cli_args(&["/Applications/Queryfolio.app/queryfolio", "open", "/tmp/a.sql"]),
-            Some(Route::OpenFile {
-                path: "/tmp/a.sql".to_string(),
+            Some(Route::OpenFiles {
+                paths: vec!["/tmp/a.sql".to_string()],
             })
         );
+    }
+
+    #[test]
+    fn test_route_from_cli_args_open_multiple() {
+        // Several paths (across connection folders) are kept in the given order
+        assert_eq!(
+            route_from_cli_args(&[
+                "/Applications/Queryfolio.app/queryfolio",
+                "open",
+                "/q/prod/a.sql",
+                "reporting/b.sql",
+                "~/q/prod/c.sql",
+            ]),
+            Some(Route::OpenFiles {
+                paths: vec![
+                    "/q/prod/a.sql".to_string(),
+                    "reporting/b.sql".to_string(),
+                    "~/q/prod/c.sql".to_string(),
+                ],
+            })
+        );
+        // URL arguments, empty strings and the macOS -psn_ argument are skipped. A file name
+        // starting with `-` is still a path (validated like any other)
+        assert_eq!(
+            route_from_cli_args(&[
+                "open",
+                "/q/a.sql",
+                "queryfolio://open//q/x.sql",
+                "",
+                "  ",
+                "-psn_0_12345",
+                "-draft.sql",
+            ]),
+            Some(Route::OpenFiles {
+                paths: vec!["/q/a.sql".to_string(), "-draft.sql".to_string()],
+            })
+        );
+        // None if nothing usable remains after open
+        assert_eq!(route_from_cli_args(&["open", "", "-psn_0_1"]), None);
     }
 
     #[test]
@@ -505,10 +560,12 @@ mod tests {
                 content: Some("open /etc/passwd".to_string()),
             })
         );
+        // After `open`, every argument is a path (including the word "write"; it is
+        // rejected later by the path validation, like any other bad path)
         assert_eq!(
             route_from_cli_args(&["open", "/tmp/a.sql", "write"]),
-            Some(Route::OpenFile {
-                path: "/tmp/a.sql".to_string(),
+            Some(Route::OpenFiles {
+                paths: vec!["/tmp/a.sql".to_string(), "write".to_string()],
             })
         );
     }

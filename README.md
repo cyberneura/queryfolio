@@ -73,7 +73,7 @@ What this means in practice:
 - Filter the CONNECTIONS and FILES panes: click the magnifier in the pane header and type. Connections match by name, description, group, or engine; files by name. Space-separated words must all match (case-insensitive). Enter opens the first match, Esc closes the filter
 - Resizable panes: drag the dividers between the sidebars, editor, and results; sizes are persisted across restarts
 - Window size / position restored across restarts
-- Open a saved query file by path from a `queryfolio://open/<path>` URL or the `queryfolio open <path>` CLI subcommand (restricted to files under the query files directory; reuses the running window)
+- Open a saved query file by path from a `queryfolio://open/<path>` URL or the `queryfolio open <path> [<path> ...]` CLI subcommand (several files at once, each in its own tab) (restricted to files under the query files directory; reuses the running window)
 - Write and open a query file from the CLI with `queryfolio write <connection> <file-name> [content]` (content can also be piped in on stdin) — for AI agents that prepare a query for review
 - Inspect the configuration without launching the app: `queryfolio --help`, `queryfolio --version`, `queryfolio --list-servers` (`queryfolio --license` prints the third-party licenses)
 
@@ -141,9 +141,16 @@ open "queryfolio://open//Users/me/.config/queryfolio/sqlfiles/reporting/monthly.
 
 # CLI subcommand
 queryfolio open /Users/me/.config/queryfolio/sqlfiles/reporting/monthly.sql
+
+# several files in one call (they may belong to different connections)
+queryfolio open /Users/me/.config/queryfolio/sqlfiles/prod/a.sql \
+  /Users/me/.config/queryfolio/sqlfiles/prod/b.sql \
+  /Users/me/.config/queryfolio/sqlfiles/reporting/c.sql
 ```
 
-Only files directly under a connection folder inside the query files directory (`sqlfiles_dir`) can be opened. Paths outside that directory, unknown folders, non-`.sql` files, and `..` traversal are rejected. The connection that owns the folder is selected automatically and the file is opened in a new editor tab.
+`queryfolio open` takes any number of paths. They open as tabs in the given order and the last one becomes the active tab. Each path is validated on its own: the valid ones open, and each rejected one is reported with a toast that names the path (one bad path does not stop the rest).
+
+Only files directly under a connection folder inside the query files directory (`sqlfiles_dir`) can be opened. Paths outside that directory, unknown folders, files without the connection engine's query file extension (`.sql`, or `.redis` / `.es` for those engines), anything that is not a regular file, and `..` traversal are rejected. The connection that owns the folder is selected automatically and the file is opened in a new editor tab.
 
 ### Installing the `queryfolio` command (macOS)
 

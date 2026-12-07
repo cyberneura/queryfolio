@@ -96,7 +96,7 @@ pub fn help_text() -> String {
 
 USAGE:
     queryfolio                                       Launch the app
-    queryfolio open <path>                           Open a saved query file by path
+    queryfolio open <path> [<path> ...]              Open saved query files by path
     queryfolio write <connection> <file> [content]   Write a query file and open it
     queryfolio --list-servers                        List the configured connections
     queryfolio --stats [--weeks N]                   Weekly usage numbers from the query history
@@ -105,8 +105,11 @@ USAGE:
     queryfolio --license                             Show the licenses of the bundled libraries
 
 OPEN
-    <path> has to be a query file directly under a connection folder in the
-    query files directory. Paths outside it are rejected.
+    Each <path> has to be a query file directly under a connection folder in the
+    query files directory. Paths outside it are rejected. Several paths open as
+    tabs in the given order (they may belong to different connections), and the
+    last one ends up active. Each path is checked on its own: the valid ones are
+    opened and every rejected one is reported in the window.
 
 WRITE
     <connection> is the connection name in the config, not a folder name.
@@ -578,7 +581,7 @@ mod tests {
     fn test_help_text_lists_every_entry_point() {
         let help = help_text();
         for expected in [
-            "queryfolio open <path>",
+            "queryfolio open <path> [<path> ...]",
             "queryfolio write <connection> <file> [content]",
             "--list-servers",
             "--stats [--weeks N]",
