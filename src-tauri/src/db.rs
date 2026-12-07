@@ -2856,8 +2856,10 @@ pub fn build_explain_sql(engine: &str, sql: &str) -> Result<String, AppError> {
         ));
     }
     let prefix = match engine {
-        // ANALYZE gets measured time, and BUFFERS also gets buffer access statistics
-        Engine::Postgres => "EXPLAIN (ANALYZE, BUFFERS)",
+        // ANALYZE gets measured time, and BUFFERS also gets buffer access statistics.
+        // FORMAT JSON lets the results pane draw the plan as a tree (src/lib/planTree.ts);
+        // the statement that runs is the same ANALYZE as with the text format
+        Engine::Postgres => "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)",
         Engine::MySql => "EXPLAIN FORMAT=JSON",
         Engine::Sqlite => "EXPLAIN QUERY PLAN",
         // DuckDB's EXPLAIN ANALYZE actually executes the target statement, so it is not used
@@ -4162,7 +4164,7 @@ mod tests {
         // Per-engine prefix
         assert_eq!(
             build_explain_sql("postgres", "SELECT * FROM t").unwrap(),
-            "EXPLAIN (ANALYZE, BUFFERS)\nSELECT * FROM t"
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)\nSELECT * FROM t"
         );
         assert_eq!(
             build_explain_sql("mysql", "SELECT * FROM t").unwrap(),
