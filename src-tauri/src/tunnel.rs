@@ -314,6 +314,8 @@ fn establish_session(config: &SshTunnelConfig) -> Result<Session, AppError> {
     let mut session = Session::new()
         .map_err(|e| AppError::SshTunnel(format!("Failed to create the SSH session: {e}")))?;
     session.set_timeout(SSH_TIMEOUT_MS);
+    #[cfg(unix)]
+    recv_guard::install(&session);
     session.set_tcp_stream(tcp);
     session
         .handshake()
@@ -479,6 +481,8 @@ fn authenticate_with_agent(
     user: &str,
     socket: Option<&Path>,
 ) -> Result<(), AppError> {
+    #[cfg(unix)]
+    let _deadline = recv_guard::agent_deadline(recv_guard::AGENT_REPLY_TIMEOUT);
     let mut agent = session
         .agent()
         .map_err(|e| AppError::SshTunnel(format!("Failed to initialize the ssh-agent: {e}")))?;
@@ -955,6 +959,140 @@ fn write_all_nonblocking_channel_eof(
     }
 }
 
+/// Replaces libssh2's receive callback for a session.
+///
+/// libssh2 1.11's agent client reads replies with `_recv_all`, which loops
+/// `while(finished < length)` and treats a `recv()` of 0 as "0 more bytes": when
+/// the agent closes its socket mid-request (1Password does when an approval is
+/// dismissed or times out), the thread spins at 100% CPU forever while holding
+/// the connection lock, and every query on that connection hangs. EOF is
+/// reported as `-ECONNRESET` instead (the transport already treats 0 and an
+/// error alike as a disconnect).
+///
+/// The agent socket is blocking and libssh2 has no timeout for it, so replies
+/// are also waited for at most `AGENT_REPLY_TIMEOUT` (below sshd's default
+/// LoginGraceTime of 120 s, after which the server drops the login anyway).
+/// Inside `agent_deadline` the limit covers the whole agent authentication
+/// (every identity tried, every partial read); outside it, each read.
+/// The SSH socket itself is non-blocking and passes straight through.
+#[cfg(unix)]
+mod recv_guard {
+    use std::cell::Cell;
+    use std::ffi::{c_int, c_void};
+    use std::time::{Duration, Instant};
+
+    use ssh2::Session;
+
+    pub const AGENT_REPLY_TIMEOUT: Duration = Duration::from_secs(90);
+
+    const LIBSSH2_CALLBACK_RECV: c_int = 6;
+
+    thread_local! {
+        // libssh2 calls the callback on the thread running the blocking call.
+        static AGENT_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    pub struct AgentDeadline(Option<Instant>);
+
+    impl Drop for AgentDeadline {
+        fn drop(&mut self) {
+            AGENT_DEADLINE.with(|d| d.set(self.0));
+        }
+    }
+
+    /// Shares one deadline among the agent reads on this thread until dropped.
+    pub fn agent_deadline(timeout: Duration) -> AgentDeadline {
+        let deadline = Instant::now() + timeout;
+        AgentDeadline(AGENT_DEADLINE.with(|d| d.replace(Some(deadline))))
+    }
+
+    pub fn current_deadline() -> Instant {
+        AGENT_DEADLINE
+            .with(Cell::get)
+            .unwrap_or_else(|| Instant::now() + AGENT_REPLY_TIMEOUT)
+    }
+
+    extern "C" {
+        // The deprecated variant is used because it exists in every libssh2
+        // version, including a system library picked up through pkg-config.
+        fn libssh2_session_callback_set(
+            session: *mut c_void,
+            cbtype: c_int,
+            callback: *mut c_void,
+        ) -> *mut c_void;
+    }
+
+    pub fn install(session: &Session) {
+        let mut raw = session.raw();
+        let ptr = &mut *raw as *mut _ as *mut c_void;
+        unsafe {
+            libssh2_session_callback_set(ptr, LIBSSH2_CALLBACK_RECV, recv_callback as *mut c_void);
+        }
+    }
+
+    unsafe extern "C" fn recv_callback(
+        socket: c_int,
+        buffer: *mut c_void,
+        length: usize,
+        flags: c_int,
+        _abstract: *mut *mut c_void,
+    ) -> isize {
+        guarded_recv(socket, buffer, length, flags, current_deadline())
+    }
+
+    /// Same contract as libssh2's `_libssh2_recv` (`-errno` on failure,
+    /// `-EAGAIN` for retryable errors), except for EOF and the timeout.
+    pub unsafe fn guarded_recv(
+        socket: c_int,
+        buffer: *mut c_void,
+        length: usize,
+        flags: c_int,
+        deadline: Instant,
+    ) -> isize {
+        let blocking = libc::fcntl(socket, libc::F_GETFL) & libc::O_NONBLOCK == 0;
+        if blocking {
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return -(libc::ETIMEDOUT as isize);
+                }
+                let mut fd = libc::pollfd {
+                    fd: socket,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let millis = remaining.as_millis().clamp(1, c_int::MAX as u128) as c_int;
+                let ready = libc::poll(&mut fd, 1, millis);
+                if ready > 0 {
+                    break;
+                }
+                if ready < 0 {
+                    let err = errno();
+                    if err != libc::EINTR {
+                        return -(err as isize);
+                    }
+                }
+            }
+        }
+        let rc = libc::recv(socket, buffer, length, flags);
+        if rc < 0 {
+            let err = errno();
+            if err == libc::EINTR || err == libc::EAGAIN || err == libc::ENOENT {
+                return -(libc::EAGAIN as isize);
+            }
+            return -(err as isize);
+        }
+        if rc == 0 && length > 0 {
+            return -(libc::ECONNRESET as isize);
+        }
+        rc
+    }
+
+    fn errno() -> c_int {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1338,5 +1476,122 @@ mod tests {
             SshTunnel::start(&cfg, "localhost", 5432),
             Err(AppError::Config(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_recv_reports_eof_as_connection_reset() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        let mut buf = [0u8; 4];
+        let rc = unsafe {
+            recv_guard::guarded_recv(
+                ours.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                Instant::now() + Duration::from_secs(5),
+            )
+        };
+        assert_eq!(rc, -(libc::ECONNRESET as isize));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_recv_times_out_on_a_silent_blocking_socket() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let mut buf = [0u8; 4];
+        let started = Instant::now();
+        let rc = unsafe {
+            recv_guard::guarded_recv(
+                ours.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                Instant::now() + Duration::from_millis(200),
+            )
+        };
+        assert_eq!(rc, -(libc::ETIMEDOUT as isize));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_recv_passes_data_and_nonblocking_wouldblock_through() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 4];
+        let recv = |buf: &mut [u8; 4]| unsafe {
+            recv_guard::guarded_recv(
+                ours.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                Instant::now() + Duration::from_secs(5),
+            )
+        };
+        assert_eq!(recv(&mut buf), -(libc::EAGAIN as isize));
+        theirs.write_all(b"ok").unwrap();
+        assert_eq!(recv(&mut buf), 2);
+        assert_eq!(&buf[..2], b"ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_deadline_is_shared_until_the_scope_ends() {
+        // Arrange
+        let outer = recv_guard::agent_deadline(Duration::from_secs(1));
+        let shared = recv_guard::current_deadline();
+
+        // Act
+        std::thread::sleep(Duration::from_millis(20));
+        let later = recv_guard::current_deadline();
+        drop(outer);
+        let after_scope = recv_guard::current_deadline();
+
+        // Assert: one deadline for every read inside the scope, the per-read default after it
+        assert_eq!(later, shared);
+        assert!(after_scope > shared + Duration::from_secs(60));
+    }
+
+    /// An agent that reads the request and hangs up used to spin libssh2's
+    /// `_recv_all` forever; with the guard the agent call fails instead.
+    #[cfg(unix)]
+    #[test]
+    fn agent_hanging_up_mid_request_fails_instead_of_spinning() {
+        use std::os::unix::net::UnixListener;
+        let dir = unique_temp("agent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("agent.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 5];
+                let _ = stream.read_exact(&mut request);
+            }
+        });
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let path = socket_path.clone();
+        std::thread::spawn(move || {
+            let session = Session::new().unwrap();
+            recv_guard::install(&session);
+            let mut agent = session.agent().unwrap();
+            agent.set_identity_path(&path).unwrap();
+            agent.connect().unwrap();
+            let _ = done_tx.send(agent.list_identities().is_err());
+        });
+
+        let failed = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("libssh2 kept reading the closed agent socket");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failed);
     }
 }
