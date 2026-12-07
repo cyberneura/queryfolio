@@ -318,6 +318,19 @@ test("times inside a Gather are divided by the processes running side by side", 
   assert.equal(scan.heaviest, true);
 });
 
+test("PostgreSQL trigger timings are kept in the summary (and the AI text)", () => {
+  const plan = [
+    {
+      Plan: { "Node Type": "ModifyTable", Operation: "Insert", "Relation Name": "orders", "Actual Loops": 1, "Actual Total Time": 1 },
+      Triggers: [{ "Trigger Name": "audit_orders", Relation: "orders", Time: 999.5, Calls: 3 }],
+      "Execution Time": 1000.6,
+    },
+  ];
+  const tree = parsePlanTree(pgResult(plan))!;
+  assert.deepEqual(tree.summary.at(-1), { label: "Trigger audit_orders on orders", value: "999.5 ms, 3 calls" });
+  assert.match(planTreeToText(tree), /Trigger audit_orders on orders: 999\.5 ms, 3 calls/);
+});
+
 test("temp blocks of a spilling node are shown", () => {
   const plan = [{ Plan: { "Node Type": "Sort", "Temp Read Blocks": 120, "Temp Written Blocks": 120 } }];
   const tree = parsePlanTree(pgResult(plan))!;

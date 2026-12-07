@@ -73,7 +73,7 @@
         </div>
         {#if node.details.length > 0}
           <div class="flex flex-wrap gap-x-3 text-zinc-400">
-            {#each node.details as detail (detail.label)}
+            {#each node.details as detail, i (i)}
               <span class="break-all"
                 ><span class="text-zinc-500">{detail.label}:</span> {detail.value}</span
               >
@@ -94,7 +94,7 @@
 
 <div class="px-3 py-2 font-mono text-xs" data-annotate="plan-tree">
   <div class="mb-1 flex flex-wrap items-center gap-3 text-zinc-400">
-    {#each tree.summary as item (item.label)}
+    {#each tree.summary as item, i (i)}
       <span><span class="text-zinc-500">{item.label}:</span> {item.value}</span>
     {/each}
     <span class="flex gap-1">
