@@ -1820,8 +1820,7 @@ async fn run_setting_command(
 
     let output = tokio::time::timeout(
         timeout,
-        tokio::process::Command::new(&argv[0])
-            .args(&argv[1..])
+        crate::exec_disclaimed::setting_command(&argv[0], &argv[1..])
             // The PATH of a GUI launched from Finder / Dock is minimal (/usr/bin:/bin etc.) and
             // Homebrew's op / aws etc. would not be found, so add the usual paths
             .env("PATH", supplemented_path())

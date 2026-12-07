@@ -10,6 +10,7 @@ mod connections;
 mod db;
 mod dump;
 mod engines;
+pub mod exec_disclaimed;
 mod history;
 mod history_stats;
 mod meta_commands;
