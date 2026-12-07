@@ -40,6 +40,8 @@
   import CellInspector from "./CellInspector.svelte";
   import RowDetailPanel from "./RowDetailPanel.svelte";
   import AiAnalysisModal from "./AiAnalysisModal.svelte";
+  import PlanTreeView from "./PlanTreeView.svelte";
+  import { parsePlanTree } from "$lib/planTree";
 
   interface Props {
     /// Open the process list pane for the given connection
@@ -164,6 +166,11 @@
   const openFilter = () => {
     const tab = activeTab;
     if (!tab?.result || tab.result.columns.length === 0) {
+      return;
+    }
+    // A plan result is one JSON cell: a row filter has nothing to narrow, and in the Tree view
+    // it would hide the row from Copy / Export while the tree still shows it
+    if (activePlanTree) {
       return;
     }
     if (activeFilter) {
@@ -301,6 +308,39 @@
       isExplainSql(activeTab.sql) &&
       (appStore.aiInfo?.configured ?? false),
   );
+
+  /// The execution plan tree of the active tab, when its result is a JSON plan
+  /// (PostgreSQL `EXPLAIN (... FORMAT JSON)` / MySQL `EXPLAIN FORMAT=JSON`, CYBERNEURA-DEV-1479).
+  /// Only for EXPLAIN tabs, and detected by the shape of the result, so a hand-typed EXPLAIN in
+  /// JSON gets the tree too, a text plan keeps the table, and ordinary JSON data is never taken
+  /// for a plan. Only the result is read; the parse is cheap for anything else
+  /// (parsePlanTree gives up unless the result is one cell holding a JSON object / array).
+  const activePlanTree = $derived(
+    activeTab !== null &&
+      activeTab.result !== null &&
+      activeTab.batch === null &&
+      isExplainSql(activeTab.sql)
+      ? parsePlanTree(activeTab.result)
+      : null,
+  );
+
+  /// Tree / Table choice per result tab (Tree unless the user switched to Table).
+  let planViews = $state<Record<number, "tree" | "table">>({});
+  const planView = $derived(
+    activeTab !== null ? (planViews[activeTab.id] ?? "tree") : "tree",
+  );
+  const showPlanTree = $derived(activePlanTree !== null && planView === "tree");
+
+  // Forget the choice of closed tabs (ids are not reused, so this only keeps the record small)
+  $effect(() => {
+    const open = new Set(appStore.resultTabs.map((t) => t.id));
+    const stale = Object.keys(planViews).filter((id) => !open.has(Number(id)));
+    if (stale.length > 0) {
+      planViews = Object.fromEntries(
+        Object.entries(planViews).filter(([id]) => open.has(Number(id))),
+      );
+    }
+  });
 
   // The cell shown in the inspector. We remember which tab's cell it is via tabId,
   // so that we do not keep showing another tab's cell after a tab switch / tab close
@@ -2062,6 +2102,26 @@
             <i class="bi bi-activity" aria-hidden="true"></i> Processes
           </button>
         {/if}
+        {#if activePlanTree}
+          <!-- Execution plan view: the folding tree or the raw result table -->
+          <span
+            class="inline-flex overflow-hidden rounded border border-zinc-700"
+            data-annotate="toggle-plan-view"
+          >
+            {#each ["tree", "table"] as const as view (view)}
+              <button
+                class="px-1.5 py-0.5 {planView === view
+                  ? 'bg-zinc-700 text-zinc-100'
+                  : 'hover:bg-zinc-800 hover:text-zinc-200'}"
+                aria-pressed={planView === view}
+                data-annotate="button-plan-view-{view}"
+                onclick={() => (planViews = { ...planViews, [activeTab.id]: view })}
+              >
+                {view === "tree" ? "Tree" : "Table"}
+              </button>
+            {/each}
+          </span>
+        {/if}
         {#if canAnalyzePlan}
           <!-- Have AI explain the EXPLAIN plan (only for tabs where AI is configured) -->
           <button
@@ -2083,7 +2143,7 @@
             {/if}
           </button>
         {/if}
-        {#if activeTab.result && activeTab.result.columns.length > 0}
+        {#if activeTab.result && activeTab.result.columns.length > 0 && !activePlanTree}
           <!-- Filter the fetched rows (nothing is sent to the database) -->
           {#if activeFilter}
             <span class="relative inline-flex items-center">
@@ -2380,6 +2440,10 @@
         >
           Query cancelled
         </p>
+      {:else if activeTab && activePlanTree && showPlanTree}
+        {#key `${activeTab.id}:${activeTab.executedAt}`}
+          <PlanTreeView tree={activePlanTree} />
+        {/key}
       {:else if activeTab?.result && activeTab.result.columns.length > 0}
         {@const result = activeTab.result}
         <table

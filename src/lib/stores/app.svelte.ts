@@ -29,6 +29,7 @@ import {
   touchMru,
 } from "$lib/editor/tabCycle";
 import { buildEngineHelpContext } from "$lib/help";
+import { parsePlanTree, planTreeToText } from "$lib/planTree";
 
 const AUTO_SAVE_DELAY_MS = 1000;
 
@@ -3031,9 +3032,16 @@ const explainQuery = async (sql: string) => {
   await runQuery(explainStatement);
 };
 
-/// Format the EXPLAIN result into text to hand to the AI (header + tab-separated rows).
+/// Format the EXPLAIN result into text to hand to the AI. A JSON plan (PostgreSQL / MySQL) goes
+/// as the indented text of its plan tree, which carries the same figures in a fraction of the
+/// tokens of the JSON; anything else as header + tab-separated rows.
 /// Only the execution plan text is passed (it is EXPLAIN output, not result data)
 const formatPlanText = (result: QueryResult): string => {
+  // Only called for EXPLAIN tabs (canAnalyzePlan), like the tree view
+  const tree = parsePlanTree(result);
+  if (tree) {
+    return planTreeToText(tree);
+  }
   const cellText = (value: unknown): string =>
     value === null || value === undefined
       ? "NULL"
