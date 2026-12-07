@@ -4,6 +4,7 @@
   import * as api from "$lib/api";
   import appStore from "$lib/stores/app.svelte";
   import { mysqlKillMayDamageTable, targetChangedReason } from "$lib/processSignal";
+  import { liveElapsedSecs } from "$lib/processElapsed";
 
   interface Props {
     /// The connection whose server processes are listed (null = none selected)
@@ -38,6 +39,11 @@
   let loading = $state(false);
   let error = $state<string | null>(null);
   let fetchedAt = $state<Date | null>(null);
+  /// Monotonic clock (performance.now) for the live elapsed time: when the list was fetched, and
+  /// now. Ticks every second while a list is shown, so the elapsed column counts up between
+  /// fetches (CYBERNEURA-DEV-1506). Monotonic so a system clock change does not move it back
+  let fetchedAtMono = $state<number | null>(null);
+  let nowMono = $state(performance.now());
   /// Id of the process whose details are shown. Kept across refreshes
   let selectedId = $state<string | null>(null);
   let showIdle = $state(loadFlag(SHOW_IDLE_KEY));
@@ -88,6 +94,9 @@
     connection: string;
     process: api.ProcessInfo;
     action: api.ProcessAction;
+    /// The elapsed time shown on the row when the dialog opened (the live value, not the
+    /// fetched one, so the dialog does not show less than the row did)
+    elapsedSecs: number | null;
   } | null>(null);
   let signalBusy = $state(false);
   let signalNotice = $state<string | null>(null);
@@ -108,7 +117,7 @@
   function askSignal(process: api.ProcessInfo, action: api.ProcessAction) {
     rowMenu = null;
     if (connection === null || readonlyConnection || !writableHere) return;
-    pendingSignal = { connection, process, action };
+    pendingSignal = { connection, process, action, elapsedSecs: elapsedSecs(process) };
   }
 
   async function confirmSignal() {
@@ -195,6 +204,7 @@
       processes = result;
       error = null;
       fetchedAt = new Date();
+      fetchedAtMono = performance.now();
     } catch (e) {
       if (gen !== generation) return;
       error = String(e);
@@ -220,9 +230,25 @@
     rowMenu = null;
     pendingSignal = null;
     fetchedAt = null;
+    fetchedAtMono = null;
     loading = false;
     void refresh();
   });
+
+  // One-second ticker for the live elapsed time. Runs only while there is a fetched list
+  $effect(() => {
+    if (fetchedAtMono === null) return;
+    nowMono = performance.now();
+    const id = setInterval(() => {
+      nowMono = performance.now();
+    }, 1000);
+    return () => clearInterval(id);
+  });
+
+  /// Elapsed seconds to show: the server's value plus the seconds since the fetch
+  function elapsedSecs(p: api.ProcessInfo): number | null {
+    return liveElapsedSecs(p.time_secs, fetchedAtMono, nowMono);
+  }
 
   // Auto refresh. setTimeout after each response (rather than setInterval) so that ticks do
   // not pile up on a slow server; refresh() joins a fetch that is already in flight
@@ -259,9 +285,10 @@
 
   /// Long-running active processes are highlighted so the heavy ones stand out
   function timeClass(p: api.ProcessInfo): string {
-    if (p.idle || p.time_secs === null) return "text-zinc-500";
-    if (p.time_secs >= 60) return "text-red-400";
-    if (p.time_secs >= 10) return "text-amber-400";
+    const secs = elapsedSecs(p);
+    if (p.idle || secs === null) return "text-zinc-500";
+    if (secs >= 60) return "text-red-400";
+    if (secs >= 10) return "text-amber-400";
     return "text-zinc-300";
   }
 
@@ -419,7 +446,7 @@
         >
           <span class="flex items-center gap-2">
             <span class="w-14 shrink-0 truncate text-right {timeClass(process)}">
-              {formatDuration(process.time_secs)}
+              {formatDuration(elapsedSecs(process))}
             </span>
             <span class="shrink-0 text-zinc-500">#{process.id}</span>
             <span class="truncate text-zinc-300">{process.command ?? "-"}</span>
@@ -642,7 +669,7 @@
           <tr><th class="py-0.5 text-left font-normal text-zinc-500">User</th><td class="break-all text-zinc-300">{target.process.user ?? "-"}</td></tr>
           <tr><th class="py-0.5 text-left font-normal text-zinc-500">Host</th><td class="break-all text-zinc-300">{target.process.host ?? "-"}</td></tr>
           <tr><th class="py-0.5 text-left font-normal text-zinc-500">Database</th><td class="break-all text-zinc-300">{target.process.db ?? "-"}</td></tr>
-          <tr><th class="py-0.5 text-left font-normal text-zinc-500">Elapsed</th><td class="text-zinc-300">{formatDuration(target.process.time_secs)}</td></tr>
+          <tr><th class="py-0.5 text-left font-normal text-zinc-500">Elapsed</th><td class="text-zinc-300">{formatDuration(target.elapsedSecs)}</td></tr>
           <tr class="align-top"><th class="py-0.5 text-left font-normal text-zinc-500">Statement</th><td class="break-all text-zinc-300">{statementHead(target.process.info)}</td></tr>
         </tbody>
       </table>
