@@ -17,6 +17,7 @@
   } from "$lib/api";
   import {
     DEFAULT_LIMIT,
+    DEFAULT_NOTIFY_SECONDS,
     OP_COMMAND_EXAMPLE,
     OVERRIDE_YAML_TEMPLATE,
     REASONING_EFFORT_CHOICES,
@@ -324,6 +325,43 @@
             )}
           </div>
           {@render fieldNotes("default_limit")}
+        </section>
+
+        <!-- Long query notification (CYBERNEURA-DEV-1480) -->
+        <section class="flex flex-col gap-1.5">
+          <h3 class="font-semibold text-zinc-300">
+            Notify when a long query finishes (notify_long_query_seconds)
+          </h3>
+          <p class="text-zinc-500">
+            Seconds a query has to run before its end is shown as an OS notification, only while
+            the Queryfolio window is in the background. The notification shows the connection
+            name, the outcome, the row count and the time — never the SQL or result values. 0
+            turns it off. Default: {DEFAULT_NOTIFY_SECONDS}.
+          </p>
+          <div class="flex items-center gap-2">
+            <input
+              class={`${inputClass} max-w-40`}
+              inputmode="numeric"
+              placeholder={String(DEFAULT_NOTIFY_SECONDS)}
+              data-annotate="input-notify-long-query-seconds"
+              disabled={locked("notify_long_query_seconds")}
+              value={isOverridden(overridden, "notify_long_query_seconds")
+                ? String(view.effective_notify_long_query_seconds ?? "")
+                : values.notifySeconds}
+              oninput={(e) => {
+                if (values) values.notifySeconds = e.currentTarget.value;
+              }}
+            />
+            <span class="text-zinc-500">seconds</span>
+            {@render resetButton(
+              "notify_long_query_seconds",
+              () => {
+                if (values) values.notifySeconds = "";
+              },
+              values.notifySeconds === "",
+            )}
+          </div>
+          {@render fieldNotes("notify_long_query_seconds")}
         </section>
 
         <!-- Query files -->

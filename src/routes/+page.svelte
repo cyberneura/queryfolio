@@ -844,6 +844,7 @@
   onkeydown={handleGlobalKeydown}
   onkeyup={handleGlobalKeyup}
   onblur={handleWindowBlur}
+  onfocus={() => appStore.revealNotifiedTab()}
 />
 
 <!-- overflow-hidden: even if an inner pane overflows, do not let it extend beyond the app frame

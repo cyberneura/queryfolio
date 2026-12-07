@@ -14,6 +14,7 @@ pub mod exec_disclaimed;
 mod history;
 mod history_stats;
 mod meta_commands;
+mod notify;
 mod process_list;
 mod error;
 mod folder_meta;
@@ -1756,6 +1757,39 @@ async fn get_ai_info(state: tauri::State<'_, AppState>) -> Result<ai::AiInfo, Ap
     })
 }
 
+/// Reports a finished run of the result-tab path (CYBERNEURA-DEV-1480). Shows an OS
+/// notification when the run took at least `notify_long_query_seconds` and the main window does
+/// not have the focus; does nothing otherwise. The text carries only the connection name, the
+/// outcome, the row count and the elapsed time (never the SQL or result values; see notify.rs).
+/// Failures to show it are only logged: a notification is a convenience, not a result.
+/// Returns whether a notification was handed to the OS (the frontend then selects that result
+/// tab when the window comes back to the front). The plugin does not tell whether the OS showed
+/// it (notifications can be turned off for the app).
+#[tauri::command]
+async fn notify_query_finished(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    query: notify::FinishedQuery,
+) -> Result<bool, AppError> {
+    use tauri::Manager;
+    use tauri_plugin_notification::NotificationExt;
+    let threshold = state.resolve_config().await?.notify_long_query_seconds();
+    // Minimized or behind another app's window both count as "not focused"
+    let focused = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
+    if !notify::should_notify(threshold, query.elapsed_ms, focused) {
+        return Ok(false);
+    }
+    let (title, body) = notify::notification_text(&query);
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        eprintln!("[notify] failed to show the notification: {e}");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Generates SQL from a natural language instruction and returns it. It does not execute
 /// it, and leaves inserting it into the editor to the frontend (the user confirms before running).
 /// What is sent to the LLM is only the schema information (table and column names), the
@@ -3231,6 +3265,8 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        // OS notification when a long query finishes in the background (notify_query_finished)
+        .plugin(tauri_plugin_notification::init())
         // Used to open the native save dialog in the result table's Export
         .plugin(tauri_plugin_dialog::init())
         // Save the window size and position on exit and restore them at startup
@@ -3345,6 +3381,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_connections,
             reset_connections,
+            notify_query_finished,
             run_query,
             cancel_query,
             list_query_history,

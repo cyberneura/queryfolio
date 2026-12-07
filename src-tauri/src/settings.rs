@@ -45,7 +45,13 @@ pub const MAX_DEFAULT_LIMIT: u64 = 1_000_000;
 /// setting except the command itself. Which keys the override provides is unknown then, and
 /// letting the user "change" a value that the override replaces would only look like it
 /// worked. The command stays editable so the user can fix it.
-pub const OVERRIDE_UNKNOWN_KEYS: [&str; 4] = ["default_limit", "sqlfiles_dir", "ai", "agent"];
+pub const OVERRIDE_UNKNOWN_KEYS: [&str; 5] = [
+    "default_limit",
+    "notify_long_query_seconds",
+    "sqlfiles_dir",
+    "ai",
+    "agent",
+];
 
 /// The only AI provider supported today (see ai.rs).
 pub const AI_PROVIDER_OPENAI: &str = "openai";
@@ -88,6 +94,8 @@ pub struct AgentSettings {
 #[derive(Debug, Default, Serialize, PartialEq)]
 pub struct LocalSettings {
     pub default_limit: Option<u64>,
+    /// `notify_long_query_seconds` (CYBERNEURA-DEV-1480; see notify.rs)
+    pub notify_long_query_seconds: Option<u64>,
     pub sqlfiles_dir: Option<String>,
     pub config_override_command: Option<String>,
     pub ai: AiSettings,
@@ -119,6 +127,7 @@ pub enum Change<T> {
 #[serde(default)]
 pub struct SettingsPatch {
     pub default_limit: Option<Change<u64>>,
+    pub notify_long_query_seconds: Option<Change<u64>>,
     pub sqlfiles_dir: Option<Change<String>>,
     pub config_override_command: Option<Change<String>>,
     pub ai_provider: Option<Change<String>>,
@@ -157,6 +166,19 @@ pub fn read_local_settings(doc: &Mapping) -> LocalSettings {
             None => out.invalid.push(FieldMessage {
                 field: "default_limit".into(),
                 message: "default_limit in the file is not a non-negative integer, so the default (500) is used".into(),
+            }),
+        },
+    }
+    match doc.get("notify_long_query_seconds") {
+        None | Some(Value::Null) => {}
+        Some(value) => match value.as_u64() {
+            Some(n) => out.notify_long_query_seconds = Some(n),
+            None => out.invalid.push(FieldMessage {
+                field: "notify_long_query_seconds".into(),
+                message: format!(
+                    "notify_long_query_seconds in the file is not a non-negative integer, so the default ({}) is used",
+                    crate::notify::DEFAULT_NOTIFY_SECONDS
+                ),
             }),
         },
     }
@@ -353,6 +375,14 @@ pub fn apply_patch(
         },
     );
     check(
+        "notify_long_query_seconds",
+        patch.notify_long_query_seconds.is_some(),
+        match &patch.notify_long_query_seconds {
+            Some(Change::Set(n)) => validate_notify_seconds(*n),
+            _ => Ok(()),
+        },
+    );
+    check(
         "sqlfiles_dir",
         patch.sqlfiles_dir.is_some(),
         validate_set(&patch.sqlfiles_dir, validate_sqlfiles_dir),
@@ -442,6 +472,14 @@ pub fn apply_patch(
         "default_limit",
         patch
             .default_limit
+            .as_ref()
+            .map(|c| map_change(c, |n| Value::from(*n))),
+    );
+    apply_top(
+        doc,
+        "notify_long_query_seconds",
+        patch
+            .notify_long_query_seconds
             .as_ref()
             .map(|c| map_change(c, |n| Value::from(*n))),
     );
@@ -580,6 +618,16 @@ pub fn validate_default_limit(n: u64) -> Result<(), String> {
     if n > MAX_DEFAULT_LIMIT {
         return Err(format!(
             "Use a number up to {MAX_DEFAULT_LIMIT} (0 turns the automatic LIMIT off)"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_notify_seconds(n: u64) -> Result<(), String> {
+    if n > crate::notify::MAX_NOTIFY_SECONDS {
+        return Err(format!(
+            "Use a number of seconds up to {} (0 turns the notification off)",
+            crate::notify::MAX_NOTIFY_SECONDS
         ));
     }
     Ok(())
@@ -959,6 +1007,49 @@ mod tests {
     }
 
     #[test]
+    fn notify_long_query_seconds_is_read_set_and_validated() {
+        let local = read_local_settings(&yaml("notify_long_query_seconds: 45\n"));
+        assert_eq!(local.notify_long_query_seconds, Some(45));
+        let local = read_local_settings(&yaml("notify_long_query_seconds: soon\n"));
+        assert_eq!(local.notify_long_query_seconds, None);
+        assert_eq!(local.invalid[0].field, "notify_long_query_seconds");
+
+        let mut doc = yaml("servers: []\n");
+        let patch = SettingsPatch {
+            notify_long_query_seconds: set(0),
+            ..Default::default()
+        };
+        apply_patch(&mut doc, &patch, &[]).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&doc).unwrap(),
+            "servers: []\nnotify_long_query_seconds: 0\n"
+        );
+        let patch = SettingsPatch {
+            notify_long_query_seconds: Some(Change::Unset),
+            ..Default::default()
+        };
+        apply_patch(&mut doc, &patch, &[]).unwrap();
+        assert_eq!(serde_yaml::to_string(&doc).unwrap(), "servers: []\n");
+
+        let patch = SettingsPatch {
+            notify_long_query_seconds: set(crate::notify::MAX_NOTIFY_SECONDS + 1),
+            ..Default::default()
+        };
+        let errors = apply_patch(&mut doc, &patch, &[]).unwrap_err();
+        assert_eq!(errors[0].field, "notify_long_query_seconds");
+        let errors = apply_patch(
+            &mut doc,
+            &SettingsPatch {
+                notify_long_query_seconds: set(30),
+                ..Default::default()
+            },
+            &["notify_long_query_seconds".into()],
+        )
+        .unwrap_err();
+        assert_eq!(errors[0].field, "notify_long_query_seconds");
+    }
+
+    #[test]
     fn patch_rejects_overridden_keys() {
         let mut doc = yaml("servers: []\n");
         let before = doc.clone();
@@ -988,9 +1079,10 @@ mod tests {
             agent_provider: set("gemini".into()),
             agent_directory: set("relative/dir".into()),
             agent_auto_accept_edits: None,
+            notify_long_query_seconds: set(crate::notify::MAX_NOTIFY_SECONDS + 1),
         };
         let errors = apply_patch(&mut doc, &patch, &[]).unwrap_err();
-        assert_eq!(errors.len(), 10, "{errors:?}");
+        assert_eq!(errors.len(), 11, "{errors:?}");
     }
 
     #[test]

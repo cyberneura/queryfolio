@@ -9,11 +9,13 @@ import {
   validateBaseUrl,
   validateCommand,
   validateDefaultLimit,
+  validateNotifySeconds,
 } from "../src/lib/settingsForm.ts";
 import type { LocalSettings } from "../src/lib/api.ts";
 
 const local = (over: Partial<LocalSettings> = {}): LocalSettings => ({
   default_limit: null,
+  notify_long_query_seconds: null,
   sqlfiles_dir: null,
   config_override_command: null,
   ai: {
@@ -27,6 +29,30 @@ const local = (over: Partial<LocalSettings> = {}): LocalSettings => ({
   agent: { provider: null, directory: null, auto_accept_edits: null, directories: 0 },
   invalid: [],
   ...over,
+});
+
+test("notify_long_query_seconds is validated and saved like default_limit", () => {
+  assert.equal(validateNotifySeconds(""), null);
+  assert.equal(validateNotifySeconds("0"), null);
+  assert.equal(validateNotifySeconds("86400"), null);
+  assert.match(validateNotifySeconds("86401") ?? "", /up to 86400/);
+  assert.match(validateNotifySeconds("1.5") ?? "", /whole number/);
+  const initial = initialValues(local({ notify_long_query_seconds: 45 }));
+  assert.equal(initial.notifySeconds, "45");
+  assert.deepEqual(buildPatch({ ...initial, notifySeconds: "0" }, initial, []), {
+    notify_long_query_seconds: { op: "set", value: 0 },
+  });
+  assert.deepEqual(buildPatch({ ...initial, notifySeconds: "" }, initial, []), {
+    notify_long_query_seconds: { op: "unset" },
+  });
+  // Overridden: never sent
+  assert.deepEqual(
+    buildPatch({ ...initial, notifySeconds: "5" }, initial, ["notify_long_query_seconds"]),
+    {},
+  );
+  assert.deepEqual(Object.keys(validate({ ...initial, notifySeconds: "x" }, initial, [])), [
+    "notify_long_query_seconds",
+  ]);
 });
 
 test("an untouched form saves nothing", () => {
