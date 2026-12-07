@@ -334,6 +334,23 @@ const postgresTree = (top: Json): PlanTree => {
   if (execution !== null) {
     summary.push({ label: "Execution", value: formatMs(execution) });
   }
+  // Trigger time (FK checks, AFTER triggers) is reported outside the node timings and can be
+  // most of the execution time of a write, so it is kept (it also reaches the AI's Analyze).
+  if (Array.isArray(top.Triggers)) {
+    for (const trigger of top.Triggers.filter(isObject).slice(0, 50)) {
+      const name = str(trigger["Trigger Name"]) ?? "trigger";
+      const relation = str(trigger["Relation"]);
+      const time = num(trigger["Time"]);
+      const calls = num(trigger["Calls"]);
+      const parts = [time !== null ? formatMs(time) : null, calls !== null ? `${formatNumber(calls)} calls` : null]
+        .filter(Boolean)
+        .join(", ");
+      summary.push({
+        label: `Trigger ${name}${relation ? ` on ${relation}` : ""}`,
+        value: parts || "-",
+      });
+    }
+  }
   return { engine: "postgres", root, summary };
 };
 
