@@ -40,6 +40,7 @@
           class="mt-px w-4 shrink-0 text-zinc-500 hover:text-zinc-200"
           aria-label={collapsed.has(node.id) ? "Expand" : "Collapse"}
           aria-expanded={!collapsed.has(node.id)}
+          data-annotate="button-plan-toggle-{node.id}"
           onclick={() => toggle(node.id)}
         >
           <i
