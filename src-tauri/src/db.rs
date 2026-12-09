@@ -76,6 +76,14 @@ pub struct QueryResult {
     /// parsed as bytea input syntax) or copy it into an INSERT as text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub binary_columns: Vec<usize>,
+    /// Indexes of the columns whose shown value cannot name a row through a literal in a
+    /// WHERE (a superset of the binary columns). Decided by an allowlist of types whose
+    /// value round-trips exactly (integers, exact numerics, text, UUID, dates and times,
+    /// booleans, enums); anything else is reported — JSON / JSONB (`'"123"'` and `'123'`
+    /// are shown alike), arrays, floats, user-defined and undecodable types. The grid does
+    /// not delete or edit a row whose primary key is in one of these columns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_unsafe_columns: Vec<usize>,
 }
 
 /// Manager that holds the pool and SSH tunnel for each connection name.
@@ -2437,6 +2445,7 @@ async fn run_query_with(
         };
         return Ok(QueryResult {
             binary_columns: Vec::new(),
+            key_unsafe_columns: Vec::new(),
             columns: vec![],
             rows: vec![],
             row_count: 0,
@@ -2449,12 +2458,13 @@ async fn run_query_with(
     }
 
     macro_rules! fetch_rows {
-        ($pool:expr, $to_json:ident, $is_blob:expr) => {{
+        ($pool:expr, $to_json:ident, $is_blob:expr, $is_key_unsafe:expr) => {{
             let mut stream = sqlx::query(AssertSqlSafe(sql)).fetch($pool);
             let mut columns: Vec<String> = vec![];
             let mut rows: Vec<Vec<serde_json::Value>> = vec![];
             let mut truncated = false;
             let mut binary_columns: Vec<usize> = vec![];
+            let mut key_unsafe_columns: Vec<usize> = vec![];
             while let Some(row) = stream.try_next().await? {
                 if columns.is_empty() {
                     columns = row
@@ -2472,20 +2482,45 @@ async fn run_query_with(
                         if !binary_columns.contains(&i) && ($is_blob)(&row, i) {
                             binary_columns.push(i);
                         }
+                        if !key_unsafe_columns.contains(&i) && ($is_key_unsafe)(&row, i) {
+                            key_unsafe_columns.push(i);
+                        }
                         $to_json(&row, i)
                     })
                     .collect();
                 rows.push(values);
             }
             binary_columns.sort_unstable();
-            (columns, rows, truncated, binary_columns)
+            // Every binary column is key-unsafe as well
+            for &i in &binary_columns {
+                if !key_unsafe_columns.contains(&i) {
+                    key_unsafe_columns.push(i);
+                }
+            }
+            key_unsafe_columns.sort_unstable();
+            (columns, rows, truncated, binary_columns, key_unsafe_columns)
         }};
     }
 
-    let (mut columns, rows, truncated, binary_columns) = match &mut exec {
-        DbExec::MySql(c) => fetch_rows!(&mut **c, mysql_value_to_json, mysql_column_is_binary),
-        DbExec::Postgres(c) => fetch_rows!(&mut **c, pg_value_to_json, pg_column_is_binary),
-        DbExec::Sqlite(c) => fetch_rows!(&mut **c, sqlite_value_to_json, sqlite_value_is_blob),
+    let (mut columns, rows, truncated, binary_columns, key_unsafe_columns) = match &mut exec {
+        DbExec::MySql(c) => fetch_rows!(
+            &mut **c,
+            mysql_value_to_json,
+            mysql_column_is_binary,
+            mysql_column_is_key_unsafe
+        ),
+        DbExec::Postgres(c) => fetch_rows!(
+            &mut **c,
+            pg_value_to_json,
+            pg_column_is_binary,
+            pg_column_is_key_unsafe
+        ),
+        DbExec::Sqlite(c) => fetch_rows!(
+            &mut **c,
+            sqlite_value_to_json,
+            sqlite_value_is_blob,
+            sqlite_value_is_key_unsafe
+        ),
     };
 
     // So that column headers can be shown even for 0-row results, supplement column info by
@@ -2525,6 +2560,7 @@ async fn run_query_with(
 
     Ok(QueryResult {
         binary_columns,
+        key_unsafe_columns,
         row_count: rows.len(),
         columns,
         rows,
@@ -3633,6 +3669,70 @@ pub(crate) fn pg_value_to_json(row: &PgRow, i: usize) -> serde_json::Value {
 /// syntax (`'\\x4142'` is the two bytes `AB`), so such a key must not name a row.
 fn pg_column_is_binary(row: &PgRow, i: usize) -> bool {
     row.column(i).type_info().name().starts_with("BYTEA")
+}
+
+/// Whether a PostgreSQL column's shown value may fail to name its row through a literal
+/// (see `QueryResult.key_unsafe_columns`). Enums (not enum arrays) are labels and safe.
+fn pg_column_is_key_unsafe(row: &PgRow, i: usize) -> bool {
+    let info = row.column(i).type_info();
+    if matches!(info.kind(), PgTypeKind::Enum(_)) {
+        return false;
+    }
+    !matches!(
+        info.name(),
+        "BOOL"
+            | "INT2"
+            | "INT4"
+            | "INT8"
+            | "NUMERIC"
+            | "UUID"
+            | "DATE"
+            | "TIME"
+            | "TIMESTAMP"
+            | "TIMESTAMPTZ"
+            | "TEXT"
+            | "VARCHAR"
+            | "BPCHAR"
+            | "CHAR"
+            | "NAME"
+    )
+}
+
+/// Whether a MySQL column's shown value may fail to name its row through a literal
+/// (see `QueryResult.key_unsafe_columns`).
+fn mysql_column_is_key_unsafe(row: &MySqlRow, i: usize) -> bool {
+    let name = row.column(i).type_info().name();
+    let name = name.strip_suffix(" UNSIGNED").unwrap_or(name);
+    !matches!(
+        name,
+        "BOOLEAN"
+            | "TINYINT"
+            | "SMALLINT"
+            | "MEDIUMINT"
+            | "INT"
+            | "BIGINT"
+            | "DECIMAL"
+            | "YEAR"
+            | "DATE"
+            | "DATETIME"
+            | "TIMESTAMP"
+            | "CHAR"
+            | "VARCHAR"
+            | "TINYTEXT"
+            | "TEXT"
+            | "MEDIUMTEXT"
+            | "LONGTEXT"
+            | "ENUM"
+    )
+}
+
+/// Whether a SQLite value may fail to name its row through a literal: SQLite types each
+/// value, so only INTEGER and TEXT values (and NULL, which is never a usable key) are safe.
+fn sqlite_value_is_key_unsafe(row: &SqliteRow, i: usize) -> bool {
+    use sqlx::{Row as _, TypeInfo as _, ValueRef as _};
+    row.try_get_raw(i)
+        .map(|v| !v.is_null() && !matches!(v.type_info().name(), "INTEGER" | "TEXT"))
+        .unwrap_or(true)
 }
 
 /// Whether a MySQL column has a binary string type (shown as text when valid UTF-8).
@@ -5357,6 +5457,14 @@ mod tests {
             .unwrap();
         assert!(text_only.binary_columns.is_empty());
         assert!(serde_json::to_value(&text_only).unwrap().get("binary_columns").is_none());
+        assert!(text_only.key_unsafe_columns.is_empty());
+        assert_eq!(result.key_unsafe_columns, vec![0]);
+        // A REAL value cannot name its row exactly either
+        let real = run_query(&pool, "SELECT 1.5 AS r, 1 AS i, 'x' AS t", 10, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(real.key_unsafe_columns, vec![0]);
+        assert!(real.binary_columns.is_empty());
     }
 
     /// A DELETE that removes more than one row rolls the whole group back
@@ -5602,7 +5710,9 @@ mod tests {
         let pool = DbPool::Postgres(raw);
         let result = run_query(
             &pool,
-            "SELECT 1 AS n, '\\x5c7834313432'::bytea AS b, 'x'::text AS t",
+            "SELECT 1 AS n, '\\x5c7834313432'::bytea AS b, 'x'::text AS t, \
+             '\"123\"'::jsonb AS j, ARRAY[1] AS a, 1.5::float8 AS f, \
+             gen_random_uuid() AS u, now() AS ts, 1.5::numeric AS d",
             10,
             None,
             false,
@@ -5612,6 +5722,8 @@ mod tests {
         .unwrap();
         assert_eq!(result.rows[0][1], serde_json::json!("\\x4142"));
         assert_eq!(result.binary_columns, vec![1]);
+        // JSONB (shown like a plain value), arrays, floats and binary cannot name a row
+        assert_eq!(result.key_unsafe_columns, vec![1, 3, 4, 5]);
     }
 
     /// A side-effecting function that the statement-level guard cannot see

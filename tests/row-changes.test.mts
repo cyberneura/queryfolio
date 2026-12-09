@@ -243,6 +243,15 @@ test("rows whose primary key is an array or a binary value are not deleted or up
     binaryColumns: new Set(["id"]),
   });
   assert.equal(binaryKey.ok, false);
+  // JSONB: '"123"' and '123' both look like 123 / "123"
+  const jsonKey = buildPendingStatements({
+    ...base,
+    rows: [["123", "a"]],
+    edits: [],
+    deleted: new Set([0]),
+    keyUnsafeColumns: new Set(["id"]),
+  });
+  assert.equal(jsonKey.ok, false);
   const plain = buildPendingStatements({
     ...base,
     rows: [[1, "a"]],

@@ -188,18 +188,27 @@ export interface PendingChanges {
   added: readonly AddedRow[];
   /// Binary columns (QueryResult.binary_columns: BYTEA, MySQL binary types, SQLite BLOB)
   binaryColumns?: ReadonlySet<string>;
+  /// Columns whose shown value cannot name a row (QueryResult.key_unsafe_columns)
+  keyUnsafeColumns?: ReadonlySet<string>;
 }
 
 /// A primary key value that cannot name its row in a WHERE: an array / object (PostgreSQL
 /// arrays, including enum arrays, come as JS arrays and would be stringified, so `{foo}` and
-/// `foo` could name the same row) or a value of a binary column (shown as text).
+/// `foo` could name the same row) or a value of a column the backend reports as binary or
+/// key-unsafe (JSONB `"123"` and `123` are shown alike, floats, unknown types).
 function unusableKeyColumn(
   p: PendingChanges,
   row: readonly unknown[] | undefined,
 ): string | null {
   for (const pk of p.pkColumns) {
     const v = row?.[p.columns.indexOf(pk)];
-    if ((v !== null && typeof v === "object") || p.binaryColumns?.has(pk)) return pk;
+    if (
+      (v !== null && typeof v === "object") ||
+      p.binaryColumns?.has(pk) ||
+      p.keyUnsafeColumns?.has(pk)
+    ) {
+      return pk;
+    }
   }
   return null;
 }
@@ -214,7 +223,7 @@ export function buildPendingStatements(p: PendingChanges): BuiltStatements {
     if (pk !== null) {
       return {
         ok: false,
-        reason: `The primary key column "${pk}" holds an array or binary value, so the row cannot be identified safely.`,
+        reason: `The primary key column "${pk}" has a type whose value cannot identify the row safely (JSON, array, binary, float, ...).`,
       };
     }
   }

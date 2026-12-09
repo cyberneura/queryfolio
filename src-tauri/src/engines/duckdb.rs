@@ -295,6 +295,7 @@ fn execute_statement_blocking(
         let affected = conn.execute(sql, [])? as u64;
         return Ok(QueryResult {
             binary_columns: Vec::new(),
+            key_unsafe_columns: Vec::new(),
             columns: vec![],
             rows: vec![],
             row_count: 0,
@@ -332,6 +333,7 @@ fn execute_statement_blocking(
 
     Ok(QueryResult {
         binary_columns: Vec::new(),
+        key_unsafe_columns: Vec::new(),
         row_count: out.len(),
         columns,
         rows: out,

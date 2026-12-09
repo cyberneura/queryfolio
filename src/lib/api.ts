@@ -86,6 +86,9 @@ export interface QueryResult {
   switched_schema: string | null;
   /** SQLite only: indexes of the columns where some cell was a BLOB (absent when none). */
   binary_columns?: number[];
+  /// Columns whose shown value cannot name a row through a literal (JSON, arrays, floats,
+  /// binary, ...; QueryResult.key_unsafe_columns). A key in one of them is not usable.
+  key_unsafe_columns?: number[];
 }
 
 /// One entry of the query execution history (corresponds to history::HistoryEntry in the backend)

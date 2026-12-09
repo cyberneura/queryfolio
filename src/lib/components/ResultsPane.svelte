@@ -1603,11 +1603,14 @@
     if (!ctx || !result) return false;
     // A binary key shown as `base64:` text would name a different value in the WHERE
     // (on SQLite even a TEXT key with that spelling), so such a row is not editable either.
-    // Binary with valid UTF-8 bytes (PostgreSQL BYTEA, MySQL binary types, SQLite BLOB) looks
-    // like a plain string, so a key column the backend reports in binary_columns makes the
-    // whole result's keys unusable: the string literal would not compare as the bytes (on
-    // SQLite it could even name a TEXT row with the same spelling).
-    const binaryColumns = result.binary_columns ?? [];
+    // A key column the backend reports in key_unsafe_columns (JSON / JSONB, arrays, floats,
+    // binary, unknown types; binary_columns too) makes the whole result's keys unusable: its
+    // shown value does not round-trip through a literal (JSONB `"123"` and `123` look alike,
+    // binary with valid UTF-8 bytes looks like a string, on SQLite even matching a TEXT row).
+    const unsafeColumns = [
+      ...(result.binary_columns ?? []),
+      ...(result.key_unsafe_columns ?? []),
+    ];
     return ctx.pkColumns.every((pk) => {
       const ci = result.columns.indexOf(pk);
       const v = result.rows[rowIndex]?.[ci];
@@ -1618,7 +1621,7 @@
         v != null &&
         typeof v !== "object" &&
         !isBinaryDisplayValue(v) &&
-        !binaryColumns.includes(ci)
+        !unsafeColumns.includes(ci)
       );
     });
   };
@@ -1932,6 +1935,9 @@
       added: activeAdded,
       binaryColumns: new Set(
         (tab.result.binary_columns ?? []).map((i) => tab.result!.columns[i]),
+      ),
+      keyUnsafeColumns: new Set(
+        (tab.result.key_unsafe_columns ?? []).map((i) => tab.result!.columns[i]),
       ),
     });
   };
