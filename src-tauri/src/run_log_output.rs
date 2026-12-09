@@ -84,11 +84,13 @@ fn guarded_header(header: &str) -> String {
     }
 }
 
-/// export.ts's sanitizeTsv: tabs and newlines would break the row / column structure
+/// export.ts's sanitizeTsv: tabs and newlines (CRLF / LF / a lone CR) would break the row /
+/// column structure. A lone CR matters too: some paste targets read it as a row break, and the
+/// text after it would become a cell that the formula guard never looked at.
 fn tsv_field(text: &str) -> String {
     text.replace('\t', " ")
         .replace("\r\n", " ")
-        .replace('\n', " ")
+        .replace(['\n', '\r'], " ")
 }
 
 /// export.ts's escapeCsvField
@@ -177,6 +179,11 @@ pub fn serialize(rows: &RunLogRows, file_name: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tsv_field_replaces_a_lone_cr_too() {
+        assert_eq!(tsv_field("a\r=1\r\nb\nc\td"), "a =1 b c d");
+    }
 
     fn rows(columns: &[&str], rows: Vec<Vec<Value>>) -> RunLogRows {
         RunLogRows {

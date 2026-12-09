@@ -453,7 +453,7 @@ const SIMPLE_LOWER_IDENTIFIER = /^[a-z_][a-z0-9_$]*$/;
 
 /// Names that are keywords in every supported dialect and cannot be written bare as a column or
 /// table name. Not exhaustive: it covers the words that actually get used as column names
-const RESERVED_WORDS = new Set(
+export const RESERVED_WORDS = new Set(
   (
     "all alter and any as asc between by case check column constraint create default delete " +
     "desc distinct drop else end exists foreign from grant group having in index insert into " +

@@ -87,8 +87,10 @@ export const toCsvRange = (
   return lines.join("\n");
 };
 
+// A lone CR is a row separator for some paste targets (and would start a new cell that
+// escapeFormulaInjection never saw), so CRLF / CR / LF all become a space.
 const sanitizeTsv = (field: string) =>
-  field.replace(/\t/g, " ").replace(/\r?\n/g, " ");
+  field.replace(/\t/g, " ").replace(/\r\n|\r|\n/g, " ");
 
 // Convert only the selected range to TSV (for Cmd+C copy). withHeaders includes the header row.
 // The range is assumed to be already clamped to the result size by the caller.
