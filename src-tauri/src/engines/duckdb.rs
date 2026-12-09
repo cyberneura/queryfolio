@@ -211,8 +211,10 @@ pub async fn run_query_cancellable(
     // spawn_blocking is not stopped by dropping the future, but on cancel the
     // CancelRegistry issues an interrupt that ends the running statement with an error,
     // so this await never stays pending indefinitely.
-    // The agent path is wrapped in a read-only transaction (enforced at the DB level)
-    let readonly_tx = readonly == ReadonlyGuard::Agent;
+    // Every read-only guard runs in a read-only transaction, not only the agent
+    // (CYBERNEURA-DEV-1519: the statement-level check cannot see `SELECT nextval(...)` or a
+    // table function that writes)
+    let readonly_tx = readonly != ReadonlyGuard::Off;
     let result = tokio::task::spawn_blocking(move || {
         execute_blocking(&conn, &sql_owned, max_rows, fetch, readonly_tx, &cancelled)
     })
@@ -248,7 +250,7 @@ fn is_duckdb_readonly_statement(sql: &str) -> bool {
 /// Executes one statement on a blocking thread.
 /// fetch = a statement that returns rows (SELECT family / with RETURNING). Anything else uses
 /// execute and only gets the affected row count.
-/// readonly_tx = wrap in a read-only transaction (agent path).
+/// readonly_tx = wrap in a read-only transaction (any read-only guard).
 /// DuckDB's `BEGIN TRANSACTION READ ONLY` rejects all writes, including `SELECT nextval(...)`.
 /// Because it runs synchronously while holding the connection Mutex, everything up to ROLLBACK
 /// always completes inside this function (even when interrupted by a cancel, what gets aborted
