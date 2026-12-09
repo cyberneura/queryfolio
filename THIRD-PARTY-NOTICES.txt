@@ -782,7 +782,7 @@ THE SOFTWARE.
 License: (MPL-2.0 OR Apache-2.0)
 
 Used by:
-  dompurify 3.4.18 (git://github.com/cure53/DOMPurify.git)
+  dompurify 3.5.0 (git://github.com/cure53/DOMPurify.git)
 
 --- LICENSE ---
 
@@ -8582,7 +8582,7 @@ Used by:
   serde_core 1.0.229 (https://github.com/serde-rs/serde)
   serde_derive 1.0.229 (https://github.com/serde-rs/serde)
   serde_derive_internals 0.29.1 (https://github.com/serde-rs/serde)
-  serde_json 1.0.151 (https://github.com/serde-rs/json)
+  serde_json 1.0.157 (https://github.com/serde-rs/json)
   serde_repr 0.1.21 (https://github.com/dtolnay/serde-repr)
   serde_yaml 0.9.34+deprecated (https://github.com/dtolnay/serde-yaml)
   servo_arc 0.4.3 (https://github.com/servo/stylo)
