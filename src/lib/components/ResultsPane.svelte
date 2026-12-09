@@ -19,7 +19,6 @@
   } from "$lib/export";
   import {
     singleTableSelectTable,
-    buildUpdateStatements,
     literalFromValue,
     normalizeEngine,
     normalizeTableName,
@@ -37,6 +36,15 @@
   import { stepRow } from "$lib/rowDetail";
   import { insertTarget, toInsertStatements } from "$lib/insertStatements";
   import { foreignKeyLookupTable, referencedRowSql } from "$lib/foreignKeys";
+  import {
+    addedCellText,
+    buildPendingStatements,
+    duplicateRow,
+    isBinaryDisplayValue,
+    MAX_ADDED_ROWS,
+    type AddedRow,
+    type BuiltStatements,
+  } from "$lib/rowChanges";
   import CellInspector from "./CellInspector.svelte";
   import RowDetailPanel from "./RowDetailPanel.svelte";
   import AiAnalysisModal from "./AiAnalysisModal.svelte";
@@ -807,6 +815,9 @@
     if (handleRowDetailKeydown(e)) {
       return;
     }
+    if (handleRowChangeKeydown(e)) {
+      return;
+    }
     if (e.key === "Escape") {
       // Esc on the grid closes the filter (Esc in the filter input is handled by the input).
       // Something else that already handled the key (a modal, the cell editor) wins
@@ -1036,7 +1047,7 @@
     e.preventDefault();
     // Keep the menu inside the window (a row at the bottom / right edge)
     const MENU_WIDTH = 180;
-    const MENU_HEIGHT = 40;
+    const MENU_HEIGHT = 110;
     contextMenu = {
       x: Math.max(0, Math.min(e.clientX, window.innerWidth - MENU_WIDTH)),
       y: Math.max(0, Math.min(e.clientY, window.innerHeight - MENU_HEIGHT)),
@@ -1431,6 +1442,11 @@
   let editContexts = $state(new Map<number, EditContext | null>());
   // tabId -> (`${rowIndex}:${column}` -> edit content)
   let pendingEdits = $state(new Map<number, Map<string, CellEdit>>());
+  // tabId -> original row indexes marked for deletion (CYBERNEURA-DEV-1478)
+  let deletedRows = $state(new Map<number, Set<number>>());
+  // tabId -> rows added by Duplicate row, shown after the fetched rows
+  let addedRows = $state(new Map<number, AddedRow[]>());
+  let nextAddedRowId = 1;
   // The cell being edited inline (one). readonly = true means a non-editable cell is
   // opened in a read-only input (for selecting/copying the full text; nothing is written)
   let editingCell = $state<{
@@ -1440,7 +1456,7 @@
     readonly: boolean;
   } | null>(null);
   let editingValue = $state("");
-  // UPDATE statements shown in the Preview modal (null while hidden)
+  // Statements (DELETE / UPDATE / INSERT) shown in the Preview modal (null while hidden)
   let previewStatements = $state<string[] | null>(null);
   // Record for discarding the edit state of a tab whose result was refetched (executedAt changed)
   const seenExecutedAt = new Map<number, number>();
@@ -1477,7 +1493,19 @@
   const activePending = $derived(
     activeTab ? (pendingEdits.get(activeTab.id) ?? null) : null,
   );
-  const pendingCount = $derived(activePending ? activePending.size : 0);
+  const activeDeleted = $derived(
+    activeTab ? (deletedRows.get(activeTab.id) ?? null) : null,
+  );
+  const activeAdded = $derived(
+    activeTab ? (addedRows.get(activeTab.id) ?? []) : [],
+  );
+  // Cell edits of a row marked for deletion are dropped when the row is marked, so the three
+  // counts do not overlap
+  const pendingCount = $derived(
+    (activePending ? activePending.size : 0) +
+      (activeDeleted ? activeDeleted.size : 0) +
+      activeAdded.length,
+  );
   // Disable Submit while applying (or while a query is running on the same connection) to prevent
   // double Submit and parallel execution (a double defense with the isConnectionRunning guard on the submitCellEdits side).
   const submitDisabled = $derived(
@@ -1495,6 +1523,11 @@
         pendingEdits.delete(tab.id);
         pendingEdits = new Map(pendingEdits);
       }
+      dropRowChanges(tab.id);
+      // A row selection of the previous result would point at other rows of the new one,
+      // and Delete / Cmd+D act on the selection
+      if (selection?.tabId === tab.id) selection = null;
+      contextMenu = null;
       if (editContexts.has(tab.id)) {
         editContexts.delete(tab.id);
         editContexts = new Map(editContexts);
@@ -1568,16 +1601,24 @@
     const ctx = activeEditContext;
     const result = activeTab?.result;
     if (!ctx || !result) return false;
+    // A binary key shown as `base64:` text would name a different value in the WHERE
+    // (on SQLite even a TEXT key with that spelling), so such a row is not editable either
     return ctx.pkColumns.every((pk) => {
       const ci = result.columns.indexOf(pk);
-      return ci >= 0 && result.rows[rowIndex]?.[ci] != null;
+      const v = result.rows[rowIndex]?.[ci];
+      return ci >= 0 && v != null && !isBinaryDisplayValue(v);
     });
   };
 
-  // Object (JSON / blob) cells are excluded from inline editing
+  const isRowDeleted = (rowIndex: number): boolean =>
+    activeDeleted?.has(rowIndex) ?? false;
+
+  // Object (JSON / blob) cells are excluded from inline editing. A row marked for deletion
+  // is not editable (the deletion wins)
   const isCellEditable = (rowIndex: number, colIndex: number): boolean => {
     if (!isColumnEditable(colIndex)) return false;
     if (!rowPkComplete(rowIndex)) return false;
+    if (isRowDeleted(rowIndex)) return false;
     const v = activeTab?.result?.rows[rowIndex]?.[colIndex];
     return typeof v !== "object" || v === null;
   };
@@ -1623,8 +1664,9 @@
     }
     const col = tab.result.columns[ec.colIndex];
     const row = tab.result.rows[ec.rowIndex];
-    // If the result was replaced and the row is gone, do not commit (avoids out-of-range access)
-    if (!row || col === undefined) {
+    // If the result was replaced and the row is gone, do not commit (avoids out-of-range access).
+    // A row marked for deletion while its cell was open keeps only the deletion
+    if (!row || col === undefined || deletedRows.get(tab.id)?.has(ec.rowIndex)) {
       editingCell = null;
       return;
     }
@@ -1684,36 +1726,212 @@
     }
   };
 
-  const clearPending = () => {
-    const tab = activeTab;
-    if (!tab) return;
-    if (pendingEdits.has(tab.id)) {
-      pendingEdits.delete(tab.id);
-      pendingEdits = new Map(pendingEdits);
+  const dropRowChanges = (tabId: number) => {
+    if (deletedRows.has(tabId)) {
+      deletedRows.delete(tabId);
+      deletedRows = new Map(deletedRows);
     }
-    editingCell = null;
+    if (addedRows.has(tabId)) {
+      addedRows.delete(tabId);
+      addedRows = new Map(addedRows);
+    }
   };
 
-  const buildActiveStatements = (): string[] => {
+  /// Drops every pending change of a tab (the active one by default). Submit passes the tab it
+  /// submitted: another tab may be active by the time the re-run finishes
+  const clearPending = (tabId: number | undefined = activeTab?.id) => {
+    if (tabId === undefined) return;
+    if (pendingEdits.has(tabId)) {
+      pendingEdits.delete(tabId);
+      pendingEdits = new Map(pendingEdits);
+    }
+    dropRowChanges(tabId);
+    if (editingCell?.tabId === tabId) editingCell = null;
+  };
+
+  // Forget the row changes of closed tabs (they hold copies of row values)
+  $effect(() => {
+    const open = new Set(appStore.resultTabs.map((t) => t.id));
+    untrack(() => {
+      for (const id of [...deletedRows.keys(), ...addedRows.keys()]) {
+        if (!open.has(id)) dropRowChanges(id);
+      }
+    });
+  });
+
+  // ------- Row deletions and duplicated rows (CYBERNEURA-DEV-1478) -------
+  // Pending like the cell edits: marked rows / added rows are turned into DELETE / INSERT
+  // only by Preview / Edit / Submit. Offered where cell editing is (the same edit context).
+
+  const rowChangesAllowed = $derived(
+    canEditActiveConnection && activeEditContext !== null,
+  );
+
+  /// The rows an action applies to (original indexes): the rows of the selection when it
+  /// covers `rowIndex` (or no row is given), otherwise just `rowIndex`. A whole-column
+  /// selection is not a row selection, so it never selects every row for an action.
+  const actionRows = (rowIndex?: number): number[] => {
+    const tab = activeTab;
+    if (!tab) return [];
+    const range = selection?.mode !== "col" ? selectedRange : null;
+    const fromRange = range
+      ? rowOrder.slice(range.rowStart, range.rowEnd + 1)
+      : [];
+    if (rowIndex === undefined) {
+      if (fromRange.length > 0) return fromRange;
+      return selectedCell && selectedCell.tabId === tab.id
+        ? [selectedCell.rowIndex]
+        : [];
+    }
+    return fromRange.includes(rowIndex) ? fromRange : [rowIndex];
+  };
+
+  /// Marks the rows for deletion, or restores them when every one is already marked.
+  /// Rows whose primary key is incomplete cannot be named by a WHERE and are skipped.
+  const toggleDeleteRows = (rows: number[]) => {
+    const tab = activeTab;
+    if (!tab || !rowChangesAllowed) return;
+    const targets = rows.filter((r) => rowPkComplete(r));
+    if (targets.length === 0) {
+      if (rows.length > 0) {
+        toast.warning("These rows have no complete primary key and cannot be deleted from the grid.");
+      }
+      return;
+    }
+    const set = new Set(deletedRows.get(tab.id) ?? []);
+    if (targets.every((r) => set.has(r))) {
+      for (const r of targets) set.delete(r);
+    } else {
+      for (const r of targets) set.add(r);
+      // The deletion wins over cell edits of the same row
+      const edits = pendingEdits.get(tab.id);
+      if (edits) {
+        const kept = new Map(
+          [...edits].filter(([, e]) => !set.has(e.rowIndex)),
+        );
+        if (kept.size > 0) pendingEdits.set(tab.id, kept);
+        else pendingEdits.delete(tab.id);
+        pendingEdits = new Map(pendingEdits);
+      }
+      if (editingCell?.tabId === tab.id && set.has(editingCell.rowIndex)) {
+        editingCell = null;
+      }
+    }
+    if (set.size > 0) deletedRows.set(tab.id, set);
+    else deletedRows.delete(tab.id);
+    deletedRows = new Map(deletedRows);
+  };
+
+  const duplicateRows = (rows: number[]) => {
+    const tab = activeTab;
+    const result = tab?.result;
+    if (!tab || !result || !rowChangesAllowed || rows.length === 0) return;
+    const list = [...(addedRows.get(tab.id) ?? [])];
+    if (list.length + rows.length > MAX_ADDED_ROWS) {
+      toast.warning(
+        `Up to ${MAX_ADDED_ROWS} new rows can be pending at once. Submit or cancel the ones you have first.`,
+      );
+      return;
+    }
+    for (const r of rows) {
+      const source = result.rows[r];
+      if (source) list.push(duplicateRow(nextAddedRowId++, source));
+    }
+    addedRows.set(tab.id, list);
+    addedRows = new Map(addedRows);
+    // Show the new rows (they follow the fetched rows)
+    requestAnimationFrame(() => {
+      if (gridEl) gridEl.scrollTop = gridEl.scrollHeight;
+    });
+  };
+
+  const setAddedCell = (id: number, column: string, input: string) => {
+    const tab = activeTab;
+    if (!tab) return;
+    const list = addedRows.get(tab.id);
+    if (!list) return;
+    addedRows.set(
+      tab.id,
+      list.map((row) => {
+        if (row.id !== id) return row;
+        const inputs = new Map(row.inputs);
+        inputs.set(column, input);
+        return { ...row, inputs };
+      }),
+    );
+    addedRows = new Map(addedRows);
+  };
+
+  const removeAddedRow = (id: number) => {
+    const tab = activeTab;
+    if (!tab) return;
+    const list = (addedRows.get(tab.id) ?? []).filter((r) => r.id !== id);
+    if (list.length > 0) addedRows.set(tab.id, list);
+    else addedRows.delete(tab.id);
+    addedRows = new Map(addedRows);
+  };
+
+  /// Delete / Backspace marks the selected rows for deletion (again: restores them), Cmd+D
+  /// (Ctrl+D) duplicates them. Only while the grid has the focus.
+  const handleRowChangeKeydown = (e: KeyboardEvent): boolean => {
+    if (e.defaultPrevented || e.isComposing || !rowChangesAllowed || !isGridKeyTarget()) {
+      return false;
+    }
+    const plain = !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey;
+    if ((e.key === "Delete" || e.key === "Backspace") && plain) {
+      const rows = actionRows();
+      if (rows.length === 0) return false;
+      e.preventDefault();
+      toggleDeleteRows(rows);
+      return true;
+    }
+    if (
+      (e.metaKey || e.ctrlKey) &&
+      !e.altKey &&
+      !e.shiftKey &&
+      e.key.toLowerCase() === "d"
+    ) {
+      const rows = actionRows();
+      if (rows.length === 0) return false;
+      e.preventDefault();
+      duplicateRows(rows);
+      return true;
+    }
+    return false;
+  };
+
+  const buildActiveStatements = (): BuiltStatements => {
     const tab = activeTab;
     const ctx = activeEditContext;
     const eng = activeEngine;
-    const pending = activePending;
-    if (!tab?.result || !ctx || !eng || !pending || pending.size === 0) {
+    if (!tab?.result || !ctx || !eng || pendingCount === 0) {
+      return { ok: true, statements: [] };
+    }
+    return buildPendingStatements({
+      engine: eng,
+      table: ctx.table,
+      pkColumns: ctx.pkColumns,
+      editableColumns: ctx.editableColumns,
+      columns: tab.result.columns,
+      rows: tab.result.rows,
+      edits: activePending?.values() ?? [],
+      deleted: activeDeleted ?? new Set(),
+      added: activeAdded,
+    });
+  };
+
+  /// The statements, or [] after telling why they cannot be built
+  const activeStatementsOrWarn = (): string[] => {
+    const built = buildActiveStatements();
+    if (!built.ok) {
+      toast.warning(built.reason);
       return [];
     }
-    return buildUpdateStatements(
-      eng,
-      ctx.table,
-      ctx.pkColumns,
-      tab.result.columns,
-      tab.result.rows,
-      [...pending.values()],
-    );
+    return built.statements;
   };
 
   const openPreview = () => {
-    const stmts = buildActiveStatements();
+    const stmts = activeStatementsOrWarn();
     if (stmts.length > 0) previewStatements = stmts;
   };
 
@@ -1739,7 +1957,7 @@
       );
       return;
     }
-    const stmts = buildActiveStatements();
+    const stmts = activeStatementsOrWarn();
     if (stmts.length === 0) return;
     const text = stmts.map((s) => `${s};`).join("\n");
     if (appStore.insertSqlSnippet(text)) {
@@ -1750,12 +1968,12 @@
 
   const submitEdits = async () => {
     const tab = activeTab;
-    const stmts = buildActiveStatements();
+    const stmts = activeStatementsOrWarn();
     if (!tab || stmts.length === 0) return;
     const ok = await appStore.submitCellEdits(tab.id, stmts);
     if (ok) {
       // On success, re-execution replaces the result and the effect discards the pending edits, but clear them explicitly too
-      clearPending();
+      clearPending(tab.id);
       previewStatements = null;
     }
   };
@@ -2307,12 +2525,12 @@
       data-annotate="bar-pending-edits"
     >
       <span class="font-semibold">
-        {pendingCount} pending edit{pendingCount === 1 ? "" : "s"}
+        {pendingCount} pending change{pendingCount === 1 ? "" : "s"}
       </span>
       <span class="ml-auto flex items-center gap-1">
         <button
           class="rounded border border-amber-600/60 px-1.5 py-0.5 hover:bg-amber-800/50"
-          title="Preview the UPDATE statements"
+          title="Preview the statements (DELETE / UPDATE / INSERT)"
           data-annotate="button-edits-preview"
           onclick={openPreview}
         >
@@ -2320,7 +2538,7 @@
         </button>
         <button
           class="rounded border border-amber-600/60 px-1.5 py-0.5 hover:bg-amber-800/50"
-          title="Paste the UPDATE statements into the editor (does not run them)"
+          title="Paste the statements into the editor (does not run them)"
           data-annotate="button-edits-edit"
           onclick={editInEditor}
         >
@@ -2328,7 +2546,7 @@
         </button>
         <button
           class="rounded border border-emerald-600/60 bg-emerald-900/40 px-1.5 py-0.5 text-emerald-200 hover:bg-emerald-800/50 disabled:cursor-default disabled:opacity-40 disabled:hover:bg-emerald-900/40"
-          title="Run the UPDATE statements in one transaction"
+          title="Run the statements in one transaction"
           data-annotate="button-edits-submit"
           disabled={submitDisabled}
           onclick={submitEdits}
@@ -2337,7 +2555,7 @@
         </button>
         <button
           class="rounded border border-zinc-600 px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-700"
-          title="Discard all pending edits"
+          title="Discard all pending changes"
           data-annotate="button-edits-cancel"
           onclick={cancelAllEdits}
         >
@@ -2556,7 +2774,14 @@
             {#each rowOrder.slice(rowWindow.start, rowWindow.end) as rowIndex, windowIndex (rowIndex)}
               {@const displayIndex = rowWindow.start + windowIndex}
               {@const row = result.rows[rowIndex]}
-              <tr class="hover:bg-zinc-800/60" data-row-index={displayIndex}>
+              {@const deleted = isRowDeleted(rowIndex)}
+              <tr
+                class={deleted
+                  ? "bg-red-950/50"
+                  : "hover:bg-zinc-800/60"}
+                data-row-index={displayIndex}
+                data-annotate={deleted ? `row-result-deleted-${displayIndex}` : undefined}
+              >
                 <!-- Clicking a row number selects that row. Dragging extends it to multiple rows -->
                 <td
                   class="border-b border-r border-zinc-800 p-0 text-right {isRowHeaderSelected(
@@ -2587,7 +2812,9 @@
                     class="relative border-b border-r border-zinc-800 p-0 {pending !==
                     null
                       ? 'bg-amber-900/40'
-                      : cellBgClass(rowIndex, displayIndex, colIndex)}"
+                      : deleted
+                        ? ''
+                        : cellBgClass(rowIndex, displayIndex, colIndex)}"
                   >
                     {#if isEditingCell(rowIndex, colIndex)}
                       {#if editingCell?.readonly}
@@ -2624,9 +2851,11 @@
                           ? 'cursor-cell'
                           : 'cursor-pointer'} {pending !== null
                           ? 'text-amber-200'
-                          : value === null
-                            ? 'italic text-zinc-600'
-                            : 'text-zinc-200'}"
+                          : deleted
+                            ? 'text-red-300/80 line-through'
+                            : value === null
+                              ? 'italic text-zinc-600'
+                              : 'text-zinc-200'}"
                         title={editable
                           ? "Double-click to edit"
                           : cellText(value)}
@@ -2704,6 +2933,48 @@
                 ></td>
               </tr>
             {/if}
+            <!-- Rows added by Duplicate row (pending INSERTs). Not part of the fetched rows,
+                 so outside the virtualized window, sort and filter -->
+            {#each activeAdded as added, addedIndex (added.id)}
+              <tr class="bg-emerald-950/50" data-annotate="row-result-added-{addedIndex}">
+                <td class="border-b border-r border-zinc-800 p-0 text-right">
+                  <button
+                    class="block w-full px-2 py-0.5 text-right text-emerald-400 hover:text-red-300"
+                    title="Remove this new row"
+                    aria-label="Remove this new row"
+                    data-annotate="button-remove-added-row-{addedIndex}"
+                    onclick={() => removeAddedRow(added.id)}
+                  >
+                    <i class="bi bi-plus-lg" aria-hidden="true"></i>
+                  </button>
+                </td>
+                {#each result.columns as column, colIndex (colIndex)}
+                  {@const isPk = activeEditContext?.pkColumns.includes(column) ?? false}
+                  {@const insertable =
+                    isPk || (activeEditContext?.editableColumns.has(column) ?? false)}
+                  <td class="border-b border-r border-zinc-800 p-0">
+                    {#if insertable}
+                      <input
+                        class="block w-full bg-transparent px-2 py-0.5 font-mono text-xs text-emerald-100 outline-none placeholder:text-emerald-700 focus:bg-zinc-950 focus:ring-1 focus:ring-emerald-500"
+                        value={addedCellText(added, column, colIndex, activeEditContext?.pkColumns ?? [])}
+                        placeholder={isPk ? "(default)" : ""}
+                        title={isPk
+                          ? "Primary key: leave empty to let the database fill it (auto-increment / default)"
+                          : "Value of the new row"}
+                        data-annotate="input-added-cell-{addedIndex}-{colIndex}"
+                        oninput={(e) => setAddedCell(added.id, column, e.currentTarget.value)}
+                      />
+                    {:else}
+                      <span
+                        class="block truncate px-2 py-0.5 text-zinc-500"
+                        title="Not a column of the table: not inserted"
+                      >—</span>
+                    {/if}
+                  </td>
+                {/each}
+                <td class="border-b border-zinc-800"></td>
+              </tr>
+            {/each}
           </tbody>
         </table>
         {#if filterActive && rowOrder.length === 0}
@@ -2792,6 +3063,38 @@
     >
       Show row <span class="ml-2 text-zinc-500">Space</span>
     </button>
+    {#if rowChangesAllowed}
+      {@const menuRows = actionRows(contextMenu.rowIndex)}
+      {@const allDeleted =
+        menuRows.length > 0 && menuRows.every((r) => isRowDeleted(r))}
+      {@const plural = menuRows.length > 1 ? `${menuRows.length} rows` : "row"}
+      <div class="my-1 border-t border-zinc-700"></div>
+      <button
+        class="block w-full px-3 py-1 text-left hover:bg-zinc-700 hover:text-zinc-100"
+        role="menuitem"
+        data-annotate="menu-result-delete-rows"
+        onclick={() => {
+          contextMenu = null;
+          toggleDeleteRows(menuRows);
+          gridEl?.focus({ preventScroll: true });
+        }}
+      >
+        {allDeleted ? "Restore" : "Delete"} {plural}
+        <span class="ml-2 text-zinc-500">Delete</span>
+      </button>
+      <button
+        class="block w-full px-3 py-1 text-left hover:bg-zinc-700 hover:text-zinc-100"
+        role="menuitem"
+        data-annotate="menu-result-duplicate-rows"
+        onclick={() => {
+          contextMenu = null;
+          duplicateRows(menuRows);
+          gridEl?.focus({ preventScroll: true });
+        }}
+      >
+        Duplicate {plural} <span class="ml-2 text-zinc-500">⌘D</span>
+      </button>
+    {/if}
   </div>
 {/if}
 

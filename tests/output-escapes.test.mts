@@ -39,7 +39,9 @@ test("PostgreSQL literals with a backslash use E'…' so standard_conforming_str
   assert.equal(literalFromValue("postgres", "plain 'q'"), "'plain ''q'''");
   assert.equal(literalFromValue("postgres", "a\\' OR 1=1 --"), "E'a\\\\'' OR 1=1 --'");
   assert.equal(literalFromValue("sqlite", "a\\b"), "'a\\b'");
-  assert.equal(literalFromValue("mysql", "a\\b"), "'a\\\\b'");
+  // MySQL: hex, so NO_BACKSLASH_ESCAPES does not change the value (CYBERNEURA-DEV-1478)
+  assert.equal(literalFromValue("mysql", "a\\b"), "CONVERT(X'615c62' USING utf8mb4)");
+  assert.equal(literalFromValue("mysql", "it's"), "'it''s'");
   const [sql] = buildUpdateStatements(
     "postgres", "t", ["id"], ["id", "name"], [["k\\' OR '1'='1", "x"]],
     [{ rowIndex: 0, column: "name", original: "x", input: "y" }],

@@ -7,6 +7,8 @@
 /// - Value quoting is per engine. Ambiguous cases can be fixed by hand with the Edit button (pastes the SQL into the editor),
 ///   so only a straightforward guess is made here.
 
+import { utf8Hex } from "./queryParams.ts";
+
 export type NormalizedEngine = "mysql" | "postgres" | "sqlite";
 
 /// Normalizes variant spellings of ConnectionInfo.engine (mariadb / postgresql / sqlite3 etc.).
@@ -204,9 +206,12 @@ export function quoteQualified(engine: NormalizedEngine, table: string): string 
 
 /// Turns a string into an SQL literal per engine.
 function quoteString(engine: NormalizedEngine, s: string): string {
-  if (engine === "mysql") {
-    // MySQL treats backslash as the escape character by default, so double it
-    return "'" + s.replace(/\\/g, "\\\\").replace(/'/g, "''") + "'";
+  if (engine === "mysql" && s.includes("\\")) {
+    // A backslash is an escape in MySQL's default mode but a plain character under
+    // NO_BACKSLASH_ESCAPES, so neither '…' spelling reads the same in both (a doubled backslash
+    // would change an UPDATE / DELETE's WHERE). The UTF-8 bytes in hex read the same in every
+    // mode (queryParams.ts does the same). Values without a backslash keep the plain form
+    return `CONVERT(X'${utf8Hex(s)}' USING utf8mb4)`;
   }
   if (engine === "postgres" && s.includes("\\")) {
     // With standard_conforming_strings = off, a backslash in a plain '…' is an escape and can
@@ -263,6 +268,23 @@ export function literalFromInput(
   return quoteString(engine, input);
 }
 
+/// WHERE clause naming one row by its primary key (UPDATE of cell edits, DELETE of row deletions).
+export function primaryKeyWhere(
+  engine: NormalizedEngine,
+  pkColumns: readonly string[],
+  columns: readonly string[],
+  row: readonly unknown[],
+): string {
+  return pkColumns
+    .map((pk) => {
+      const lit = literalFromValue(engine, row[columns.indexOf(pk)]);
+      return lit === "NULL"
+        ? `${quoteIdent(engine, pk)} IS NULL`
+        : `${quoteIdent(engine, pk)} = ${lit}`;
+    })
+    .join(" AND ");
+}
+
 /// An edit of one cell.
 export interface CellEdit {
   rowIndex: number;
@@ -281,7 +303,6 @@ export function buildUpdateStatements(
   rows: unknown[][],
   edits: CellEdit[],
 ): string[] {
-  const pkIndexes = pkColumns.map((pk) => columns.indexOf(pk));
   // Group the edits by row number
   const byRow = new Map<number, CellEdit[]>();
   for (const e of edits) {
@@ -300,15 +321,7 @@ export function buildUpdateStatements(
           `${quoteIdent(engine, e.column)} = ${literalFromInput(engine, e.original, e.input)}`,
       )
       .join(", ");
-    const whereClause = pkColumns
-      .map((pk, i) => {
-        const value = row[pkIndexes[i]];
-        const lit = literalFromValue(engine, value);
-        return lit === "NULL"
-          ? `${quoteIdent(engine, pk)} IS NULL`
-          : `${quoteIdent(engine, pk)} = ${lit}`;
-      })
-      .join(" AND ");
+    const whereClause = primaryKeyWhere(engine, pkColumns, columns, row);
     statements.push(
       `UPDATE ${qualifiedTable} SET ${setClause} WHERE ${whereClause}`,
     );
