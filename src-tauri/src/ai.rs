@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::db::Engine;
 use crate::error::AppError;
 
 /// Default OpenAI model used when `model` is omitted.
@@ -571,25 +572,47 @@ pub fn chat_tools_spec() -> serde_json::Value {
     ])
 }
 
+/// Whether the chat assistant may run SQL (`run_sql`) on this engine.
+/// DuckDB is excluded (CYBERNEURA-DEV-1518): its table functions and replacement scans read any
+/// local file the user can read (`read_text('~/.ssh/id_ed25519')`, `read_csv`, `glob`,
+/// `SELECT * FROM 'x.csv'`), the read-only transaction does not stop them, and the rows would be
+/// sent to the AI endpoint. `enable_external_access` is per database instance and cannot be
+/// turned back on, so it cannot be set on the user's connection, and a second instance on the
+/// same file is not an option either: DuckDB locks the file with process-wide `fcntl(F_SETLK)`
+/// locks, so closing that instance would drop the user's write lock (and Windows refuses the
+/// second open). The assistant still answers from the schema in the prompt.
+pub(crate) fn chat_tools_allowed(engine: Engine) -> bool {
+    !matches!(engine, Engine::DuckDb)
+}
+
 /// Build the system prompt for chat.
 /// What is sent to the LLM is only the schema information (table / column names), the
 /// dialect, and the active schema name. Connection information (host and credentials) must
 /// never be included. Query result data is sent only as the return value of a tool execution that the user requested.
+/// `tools_allowed` = whether `run_sql` is offered (see `chat_tools_allowed`).
 pub fn build_chat_system_prompt(
     engine: &str,
     active_schema: Option<&str>,
     schema_map: &BTreeMap<String, Vec<String>>,
+    tools_allowed: bool,
 ) -> String {
     let dialect = dialect_name(engine);
+    let data_access = if tools_allowed {
+        "You can call the `run_sql` tool to look at the actual data. It is \
+         **read-only**: write statements are rejected by the client, so never \
+         try to modify data — if the user asks for a change, reply with the SQL \
+         they can run themselves instead.\n\
+         Keep queries small (add LIMIT), and prefer one focused query at a time. "
+    } else {
+        "You cannot run queries on this connection: answer from the schema \
+         below, and when the user needs data, reply with the SQL they can run \
+         themselves. "
+    };
     let mut prompt = format!(
         "You are a database assistant embedded in a SQL client, working with a \
          {dialect} database. Answer the user's questions about their data and \
          their queries.\n\
-         You can call the `run_sql` tool to look at the actual data. It is \
-         **read-only**: write statements are rejected by the client, so never \
-         try to modify data — if the user asks for a change, reply with the SQL \
-         they can run themselves instead.\n\
-         Keep queries small (add LIMIT), and prefer one focused query at a time. \
+         {data_access}\
          Answer in the language the user writes in. Reply in Markdown and put \
          SQL in fenced code blocks so the user can copy it.\n"
     );
@@ -999,11 +1022,32 @@ mod tests {
         assert!(truncated.chars().count() < long.chars().count());
     }
 
+    /// DuckDB gets no `run_sql` tool (its table functions read local files), and its prompt
+    /// does not offer one; every other SQL engine keeps the tool.
+    #[test]
+    fn test_chat_tools_not_offered_for_duckdb() {
+        assert!(!chat_tools_allowed(Engine::DuckDb));
+        for engine in [
+            Engine::Postgres,
+            Engine::MySql,
+            Engine::Sqlite,
+            Engine::MsSql,
+        ] {
+            assert!(chat_tools_allowed(engine));
+        }
+        let schema_map = BTreeMap::new();
+        let prompt = build_chat_system_prompt("duckdb", None, &schema_map, false);
+        assert!(!prompt.contains("run_sql"), "{prompt}");
+        assert!(prompt.contains("cannot run queries"), "{prompt}");
+        let prompt = build_chat_system_prompt("postgres", None, &schema_map, true);
+        assert!(prompt.contains("run_sql"), "{prompt}");
+    }
+
     #[test]
     fn test_build_chat_system_prompt_includes_schema() {
         let mut schema_map = BTreeMap::new();
         schema_map.insert("books".to_string(), vec!["id".to_string(), "title".to_string()]);
-        let prompt = build_chat_system_prompt("postgres", Some("shop"), &schema_map);
+        let prompt = build_chat_system_prompt("postgres", Some("shop"), &schema_map, true);
         assert!(prompt.contains("PostgreSQL"));
         assert!(prompt.contains("read-only"));
         assert!(prompt.contains("'shop'"));
