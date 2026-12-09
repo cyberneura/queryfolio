@@ -3728,11 +3728,25 @@ fn mysql_column_is_key_unsafe(row: &MySqlRow, i: usize) -> bool {
 
 /// Whether a SQLite value may fail to name its row through a literal: SQLite types each
 /// value, so only INTEGER and TEXT values (and NULL, which is never a usable key) are safe.
+/// An INTEGER beyond JavaScript's safe range is shown as a string and would be written as a
+/// TEXT literal, which can name a TEXT row with the same digits in a column without affinity.
 fn sqlite_value_is_key_unsafe(row: &SqliteRow, i: usize) -> bool {
     use sqlx::{Row as _, TypeInfo as _, ValueRef as _};
-    row.try_get_raw(i)
-        .map(|v| !v.is_null() && !matches!(v.type_info().name(), "INTEGER" | "TEXT"))
-        .unwrap_or(true)
+    const MAX_SAFE: i64 = (1 << 53) - 1;
+    let Ok(raw) = row.try_get_raw(i) else {
+        return true;
+    };
+    if raw.is_null() {
+        return false;
+    }
+    match raw.type_info().name() {
+        "TEXT" => false,
+        "INTEGER" => !matches!(
+            row.try_get_unchecked::<i64, _>(i),
+            Ok(v) if (-MAX_SAFE..=MAX_SAFE).contains(&v)
+        ),
+        _ => true,
+    }
 }
 
 /// Whether a MySQL column has a binary string type (shown as text when valid UTF-8).
@@ -5465,6 +5479,18 @@ mod tests {
             .unwrap();
         assert_eq!(real.key_unsafe_columns, vec![0]);
         assert!(real.binary_columns.is_empty());
+        // An integer beyond 2^53 is shown as a string, like a TEXT value with the same digits
+        let big = run_query(
+            &pool,
+            "SELECT 9007199254740992 AS big, 9007199254740991 AS max, -9007199254740992 AS neg",
+            10,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(big.key_unsafe_columns, vec![0, 2]);
     }
 
     /// A DELETE that removes more than one row rolls the whole group back
