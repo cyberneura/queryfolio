@@ -210,3 +210,44 @@ test("a SQLite BLOB column is not copied into a duplicated row unless typed", ()
   );
   assert.deepEqual(typed, { ok: true, statements: [`INSERT OR ABORT INTO "t" ("data") VALUES ('xyz')`] });
 });
+
+test("rows whose primary key is an array or a binary value are not deleted or updated", () => {
+  const base = {
+    engine: "postgres" as const,
+    table: "t",
+    pkColumns: ["id"],
+    editableColumns: new Set(["name"]),
+    columns: ["id", "name"],
+    added: [],
+  };
+  // PostgreSQL enum arrays come as JS arrays: ARRAY['{foo}'] would be written as '{foo}'
+  const arrayKey = buildPendingStatements({
+    ...base,
+    rows: [[["{foo}"], "a"]],
+    edits: [],
+    deleted: new Set([0]),
+  });
+  assert.equal(arrayKey.ok, false);
+  const arrayKeyEdit = buildPendingStatements({
+    ...base,
+    rows: [[["foo"], "a"]],
+    edits: [{ rowIndex: 0, column: "name", original: "a", input: "b" }],
+    deleted: new Set(),
+  });
+  assert.equal(arrayKeyEdit.ok, false);
+  const binaryKey = buildPendingStatements({
+    ...base,
+    rows: [["abc", "a"]],
+    edits: [],
+    deleted: new Set([0]),
+    binaryColumns: new Set(["id"]),
+  });
+  assert.equal(binaryKey.ok, false);
+  const plain = buildPendingStatements({
+    ...base,
+    rows: [[1, "a"]],
+    edits: [],
+    deleted: new Set([0]),
+  });
+  assert.deepEqual(plain, { ok: true, statements: ['DELETE FROM "t" WHERE "id" = 1'] });
+});

@@ -190,8 +190,34 @@ export interface PendingChanges {
   binaryColumns?: ReadonlySet<string>;
 }
 
+/// A primary key value that cannot name its row in a WHERE: an array / object (PostgreSQL
+/// arrays, including enum arrays, come as JS arrays and would be stringified, so `{foo}` and
+/// `foo` could name the same row) or a value of a binary column (shown as text).
+function unusableKeyColumn(
+  p: PendingChanges,
+  row: readonly unknown[] | undefined,
+): string | null {
+  for (const pk of p.pkColumns) {
+    const v = row?.[p.columns.indexOf(pk)];
+    if ((v !== null && typeof v === "object") || p.binaryColumns?.has(pk)) return pk;
+  }
+  return null;
+}
+
 /// Every pending change of a result as statements, in the order DELETE → UPDATE → INSERT.
 export function buildPendingStatements(p: PendingChanges): BuiltStatements {
+  const edits = [...p.edits];
+  const keyedRows = new Set<number>(p.deleted);
+  for (const e of edits) keyedRows.add(e.rowIndex);
+  for (const i of keyedRows) {
+    const pk = unusableKeyColumn(p, p.rows[i]);
+    if (pk !== null) {
+      return {
+        ok: false,
+        reason: `The primary key column "${pk}" holds an array or binary value, so the row cannot be identified safely.`,
+      };
+    }
+  }
   const deletes = buildDeleteStatements(
     p.engine,
     p.table,
@@ -206,7 +232,7 @@ export function buildPendingStatements(p: PendingChanges): BuiltStatements {
     [...p.pkColumns],
     [...p.columns],
     p.rows as unknown[][],
-    editsOutsideDeletedRows(p.edits, p.deleted),
+    editsOutsideDeletedRows(edits, p.deleted),
   );
   const inserts = buildInsertStatements(
     p.engine,

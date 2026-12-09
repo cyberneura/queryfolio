@@ -1611,7 +1611,15 @@
     return ctx.pkColumns.every((pk) => {
       const ci = result.columns.indexOf(pk);
       const v = result.rows[rowIndex]?.[ci];
-      return ci >= 0 && v != null && !isBinaryDisplayValue(v) && !binaryColumns.includes(ci);
+      // Arrays / objects (PostgreSQL arrays, including enum arrays) would be stringified
+      // into the WHERE, where `{foo}` and `foo` can name the same row
+      return (
+        ci >= 0 &&
+        v != null &&
+        typeof v !== "object" &&
+        !isBinaryDisplayValue(v) &&
+        !binaryColumns.includes(ci)
+      );
     });
   };
 
