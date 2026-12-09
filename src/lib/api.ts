@@ -85,7 +85,7 @@ export interface QueryResult {
   /// The switch target when the active schema was switched with `\c` (null otherwise)
   switched_schema: string | null;
   /** SQLite only: indexes of the columns where some cell was a BLOB (absent when none). */
-  blob_columns?: number[];
+  binary_columns?: number[];
 }
 
 /// One entry of the query execution history (corresponds to history::HistoryEntry in the backend)

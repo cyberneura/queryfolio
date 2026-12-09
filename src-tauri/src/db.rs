@@ -68,12 +68,14 @@ pub struct QueryResult {
     /// Returned so that the frontend display, schema browser and completion follow along.
     #[serde(default)]
     pub switched_schema: Option<String>,
-    /// Indexes of the columns where at least one cell was a SQLite BLOB (only SQLite fills
-    /// this). SQLite types each value, so a BLOB key whose bytes are valid UTF-8 is shown
-    /// as the same string as a TEXT key; the grid must not name such a row by that string
-    /// in a WHERE (it could match the TEXT row) or copy it into an INSERT as text.
+    /// Indexes of the columns holding binary data (PostgreSQL BYTEA, MySQL binary string
+    /// types, and SQLite columns where some cell was a BLOB, since SQLite types each
+    /// value). Filled for the sqlx engines only. Bytes that are valid UTF-8 are shown as a
+    /// plain string, so the grid must not name such a row by that string in a WHERE (on
+    /// SQLite it can match a TEXT row with the same spelling; on PostgreSQL the literal is
+    /// parsed as bytea input syntax) or copy it into an INSERT as text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blob_columns: Vec<usize>,
+    pub binary_columns: Vec<usize>,
 }
 
 /// Manager that holds the pool and SSH tunnel for each connection name.
@@ -2434,7 +2436,7 @@ async fn run_query_with(
                 .rows_affected(),
         };
         return Ok(QueryResult {
-            blob_columns: Vec::new(),
+            binary_columns: Vec::new(),
             columns: vec![],
             rows: vec![],
             row_count: 0,
@@ -2452,7 +2454,7 @@ async fn run_query_with(
             let mut columns: Vec<String> = vec![];
             let mut rows: Vec<Vec<serde_json::Value>> = vec![];
             let mut truncated = false;
-            let mut blob_columns: Vec<usize> = vec![];
+            let mut binary_columns: Vec<usize> = vec![];
             while let Some(row) = stream.try_next().await? {
                 if columns.is_empty() {
                     columns = row
@@ -2467,22 +2469,22 @@ async fn run_query_with(
                 }
                 let values = (0..row.columns().len())
                     .map(|i| {
-                        if !blob_columns.contains(&i) && ($is_blob)(&row, i) {
-                            blob_columns.push(i);
+                        if !binary_columns.contains(&i) && ($is_blob)(&row, i) {
+                            binary_columns.push(i);
                         }
                         $to_json(&row, i)
                     })
                     .collect();
                 rows.push(values);
             }
-            blob_columns.sort_unstable();
-            (columns, rows, truncated, blob_columns)
+            binary_columns.sort_unstable();
+            (columns, rows, truncated, binary_columns)
         }};
     }
 
-    let (mut columns, rows, truncated, blob_columns) = match &mut exec {
-        DbExec::MySql(c) => fetch_rows!(&mut **c, mysql_value_to_json, |_: &_, _| false),
-        DbExec::Postgres(c) => fetch_rows!(&mut **c, pg_value_to_json, |_: &_, _| false),
+    let (mut columns, rows, truncated, binary_columns) = match &mut exec {
+        DbExec::MySql(c) => fetch_rows!(&mut **c, mysql_value_to_json, mysql_column_is_binary),
+        DbExec::Postgres(c) => fetch_rows!(&mut **c, pg_value_to_json, pg_column_is_binary),
         DbExec::Sqlite(c) => fetch_rows!(&mut **c, sqlite_value_to_json, sqlite_value_is_blob),
     };
 
@@ -2522,7 +2524,7 @@ async fn run_query_with(
     }
 
     Ok(QueryResult {
-        blob_columns,
+        binary_columns,
         row_count: rows.len(),
         columns,
         rows,
@@ -3624,6 +3626,21 @@ pub(crate) fn pg_value_to_json(row: &PgRow, i: usize) -> serde_json::Value {
         _ => {}
     }
     decode_fallback!(row, i)
+}
+
+/// Whether a PostgreSQL column is BYTEA. Its bytes come back as a string when they are
+/// valid UTF-8, and a string literal of that text is read back through bytea's input
+/// syntax (`'\\x4142'` is the two bytes `AB`), so such a key must not name a row.
+fn pg_column_is_binary(row: &PgRow, i: usize) -> bool {
+    row.column(i).type_info().name().starts_with("BYTEA")
+}
+
+/// Whether a MySQL column has a binary string type (shown as text when valid UTF-8).
+fn mysql_column_is_binary(row: &MySqlRow, i: usize) -> bool {
+    matches!(
+        row.column(i).type_info().name(),
+        "BINARY" | "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB"
+    )
 }
 
 /// Whether the value itself (not the declared column type) is a BLOB.
@@ -5320,7 +5337,7 @@ mod tests {
     /// SQLite reports the columns that held a BLOB value, even when the bytes are valid
     /// UTF-8 and the cell looks like the TEXT value with the same spelling
     #[tokio::test]
-    async fn test_sqlite_blob_columns_are_reported() {
+    async fn test_sqlite_binary_columns_are_reported() {
         let pool = sqlite_mem_pool().await;
         run_query(&pool, "CREATE TABLE t (id BLOB PRIMARY KEY, n INTEGER)", 10, None, false, false)
             .await
@@ -5333,13 +5350,13 @@ mod tests {
             .unwrap();
         assert_eq!(result.rows[0][0], serde_json::json!("abc"));
         assert_eq!(result.rows[1][0], serde_json::json!("abc"));
-        assert_eq!(result.blob_columns, vec![0]);
+        assert_eq!(result.binary_columns, vec![0]);
         // Without a BLOB value the list stays empty (and is left out of the JSON)
         let text_only = run_query(&pool, "SELECT id, n FROM t WHERE n = 2", 10, None, false, false)
             .await
             .unwrap();
-        assert!(text_only.blob_columns.is_empty());
-        assert!(serde_json::to_value(&text_only).unwrap().get("blob_columns").is_none());
+        assert!(text_only.binary_columns.is_empty());
+        assert!(serde_json::to_value(&text_only).unwrap().get("binary_columns").is_none());
     }
 
     /// A DELETE that removes more than one row rolls the whole group back
@@ -5572,6 +5589,29 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    /// PostgreSQL reports BYTEA columns as binary (a string literal of their text would be
+    /// read through bytea's input syntax). Runs only with QUERYFOLIO_TEST_PG_URL.
+    #[tokio::test]
+    async fn test_pg_bytea_columns_are_reported() {
+        let Ok(url) = std::env::var("QUERYFOLIO_TEST_PG_URL") else {
+            return;
+        };
+        let raw = PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+        let pool = DbPool::Postgres(raw);
+        let result = run_query(
+            &pool,
+            "SELECT 1 AS n, '\\x5c7834313432'::bytea AS b, 'x'::text AS t",
+            10,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.rows[0][1], serde_json::json!("\\x4142"));
+        assert_eq!(result.binary_columns, vec![1]);
     }
 
     /// A side-effecting function that the statement-level guard cannot see

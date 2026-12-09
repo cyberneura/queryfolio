@@ -103,9 +103,9 @@ export function buildInsertStatements(
   insertableColumns: ReadonlySet<string>,
   columns: readonly string[],
   added: readonly AddedRow[],
-  /// Columns that held a SQLite BLOB (QueryResult.blob_columns): their copied values are
+  /// Binary columns (QueryResult.binary_columns: BYTEA, MySQL binary types, SQLite BLOB): their copied values are
   /// text that only looks like the bytes, so they are not inserted unless typed
-  blobColumns: ReadonlySet<string> = new Set(),
+  binaryColumns: ReadonlySet<string> = new Set(),
 ): BuiltStatements {
   const qualifiedTable = quoteQualified(engine, table);
   const statements: string[] = [];
@@ -131,7 +131,7 @@ export function buildInsertStatements(
           reason: `The duplicated row cannot be inserted: the column "${column}" holds an array, which cannot be told apart from JSON on PostgreSQL. Type the value into that cell of the new row`,
         };
       }
-      if (typed === undefined && value != null && blobColumns.has(column)) {
+      if (typed === undefined && value != null && binaryColumns.has(column)) {
         return {
           ok: false,
           reason: `The duplicated row cannot be inserted: the column "${column}" holds binary data, which would be inserted as text. Type the value into that cell of the new row`,
@@ -186,8 +186,8 @@ export interface PendingChanges {
   edits: Iterable<CellEdit>;
   deleted: ReadonlySet<number>;
   added: readonly AddedRow[];
-  /// Columns that held a SQLite BLOB (QueryResult.blob_columns)
-  blobColumns?: ReadonlySet<string>;
+  /// Binary columns (QueryResult.binary_columns: BYTEA, MySQL binary types, SQLite BLOB)
+  binaryColumns?: ReadonlySet<string>;
 }
 
 /// Every pending change of a result as statements, in the order DELETE → UPDATE → INSERT.
@@ -215,7 +215,7 @@ export function buildPendingStatements(p: PendingChanges): BuiltStatements {
     new Set([...p.pkColumns, ...p.editableColumns]),
     p.columns,
     p.added,
-    p.blobColumns,
+    p.binaryColumns,
   );
   if (!inserts.ok) return inserts;
   return { ok: true, statements: [...deletes, ...updates, ...inserts.statements] };

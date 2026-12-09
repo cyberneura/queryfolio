@@ -1603,14 +1603,15 @@
     if (!ctx || !result) return false;
     // A binary key shown as `base64:` text would name a different value in the WHERE
     // (on SQLite even a TEXT key with that spelling), so such a row is not editable either.
-    // On SQLite a BLOB key with valid UTF-8 bytes looks like a plain string, so a key column
-    // that held any BLOB (blob_columns) makes the whole result's keys unusable: the string
-    // could name a TEXT row with the same spelling.
-    const blobColumns = result.blob_columns ?? [];
+    // Binary with valid UTF-8 bytes (PostgreSQL BYTEA, MySQL binary types, SQLite BLOB) looks
+    // like a plain string, so a key column the backend reports in binary_columns makes the
+    // whole result's keys unusable: the string literal would not compare as the bytes (on
+    // SQLite it could even name a TEXT row with the same spelling).
+    const binaryColumns = result.binary_columns ?? [];
     return ctx.pkColumns.every((pk) => {
       const ci = result.columns.indexOf(pk);
       const v = result.rows[rowIndex]?.[ci];
-      return ci >= 0 && v != null && !isBinaryDisplayValue(v) && !blobColumns.includes(ci);
+      return ci >= 0 && v != null && !isBinaryDisplayValue(v) && !binaryColumns.includes(ci);
     });
   };
 
@@ -1921,8 +1922,8 @@
       edits: activePending?.values() ?? [],
       deleted: activeDeleted ?? new Set(),
       added: activeAdded,
-      blobColumns: new Set(
-        (tab.result.blob_columns ?? []).map((i) => tab.result!.columns[i]),
+      binaryColumns: new Set(
+        (tab.result.binary_columns ?? []).map((i) => tab.result!.columns[i]),
       ),
     });
   };
