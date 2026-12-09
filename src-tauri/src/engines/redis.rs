@@ -637,6 +637,8 @@ fn shape_result(
     truncated: bool,
 ) -> QueryResult {
     QueryResult {
+        binary_columns: Vec::new(),
+        key_unsafe_columns: Vec::new(),
         row_count: rows.len(),
         columns,
         rows,

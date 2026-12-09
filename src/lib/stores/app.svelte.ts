@@ -3411,7 +3411,7 @@ const rerunTab = async (id: number) => {
   await executeTab(tab);
 };
 
-/// Apply the result grid's cell edits (a batch of UPDATEs) in one transaction.
+/// Apply the result grid's pending changes (DELETE / UPDATE / INSERT) in one transaction.
 /// Applied only when "the active connection and Writable ON" (also suppressed in the UI, but guarded here too to
 /// prevent mistaken application on another connection's tab and wasted round trips). On success,
 /// re-run to align the displayed values with the actual DB state, and return true.

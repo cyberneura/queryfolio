@@ -68,6 +68,22 @@ pub struct QueryResult {
     /// Returned so that the frontend display, schema browser and completion follow along.
     #[serde(default)]
     pub switched_schema: Option<String>,
+    /// Indexes of the columns holding binary data (PostgreSQL BYTEA, MySQL binary string
+    /// types, and SQLite columns where some cell was a BLOB, since SQLite types each
+    /// value). Filled for the sqlx engines only. Bytes that are valid UTF-8 are shown as a
+    /// plain string, so the grid must not name such a row by that string in a WHERE (on
+    /// SQLite it can match a TEXT row with the same spelling; on PostgreSQL the literal is
+    /// parsed as bytea input syntax) or copy it into an INSERT as text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binary_columns: Vec<usize>,
+    /// Indexes of the columns whose shown value cannot name a row through a literal in a
+    /// WHERE (a superset of the binary columns). Decided by an allowlist of types whose
+    /// value round-trips exactly (integers, exact numerics, text, UUID, dates and times,
+    /// booleans, enums); anything else is reported — JSON / JSONB (`'"123"'` and `'123'`
+    /// are shown alike), arrays, floats, user-defined and undecodable types. The grid does
+    /// not delete or edit a row whose primary key is in one of these columns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_unsafe_columns: Vec<usize>,
 }
 
 /// Manager that holds the pool and SSH tunnel for each connection name.
@@ -2009,11 +2025,13 @@ async fn execute_statement(conn: &mut DbConnection, sql: &str) -> Result<u64, Ap
     })
 }
 
-/// Applies cell edits from the result grid as a set of UPDATEs in one transaction.
+/// Applies the pending changes of the result grid (cell edits = UPDATE, rows marked for
+/// deletion = DELETE, duplicated rows = INSERT) in one transaction.
 /// COMMIT if all statements succeed; if one fails, ROLLBACK and return the first error
-/// (all-or-nothing). So that this path does not become a back door for general
-/// multi-statement execution, every statement is required to be an UPDATE, and the
-/// readonly / dangerous-statement guards apply just as in run_query.
+/// (all-or-nothing; MySQL tables without transactions, such as MyISAM, keep what ran).
+/// So that this path does not become a back door for general execution, every entry must
+/// be a single UPDATE / DELETE / INSERT, the readonly / dangerous-statement guards apply
+/// just as in run_query, and a DELETE that removes more than one row fails the group.
 /// Returns the total affected row count.
 pub async fn run_statements(
     pool: &DbPool,
@@ -2044,19 +2062,26 @@ pub async fn run_statements(
     // Validate all statements before writing anything (to avoid only some being applied).
     for sql in statements {
         let sql = sql.trim();
-        // Cell edits only apply UPDATE. Other statements are rejected on this path.
-        if leading_keyword(sql) != "update" {
+        // The grid's pending changes are UPDATE (cell edits), DELETE (rows marked for deletion)
+        // and INSERT (duplicated rows). Other statements are rejected on this path.
+        if !matches!(leading_keyword(sql).as_str(), "update" | "delete" | "insert") {
             return Err(AppError::Config(
-                "Only UPDATE statements can be applied from the results grid.".into(),
+                "Only UPDATE, DELETE and INSERT statements can be applied from the results grid."
+                    .into(),
             ));
         }
-        // Multiple statements slip past the guards, so reject them if a guard is enabled
-        // (same reason as run_query_on. `UPDATE ... WHERE ...; DROP TABLE t;` starts
-        // with update and has a where, so it would pass both guards)
-        if (readonly != ReadonlyGuard::Off || !allow_dangerous)
-            && contains_multiple_statements(sql, engine)
-        {
-            return Err(multi_statement_block_error());
+        // One statement per entry, whatever the guards: `UPDATE ... WHERE ...; DROP TABLE t;`
+        // starts with update and has a where, so it would pass both guards, and the
+        // statement-type check and the DELETE row count only see the first statement
+        if contains_multiple_statements(sql, engine) {
+            return Err(if readonly != ReadonlyGuard::Off || !allow_dangerous {
+                multi_statement_block_error()
+            } else {
+                AppError::Config(
+                    "Each change applied from the results grid must be a single statement."
+                        .into(),
+                )
+            });
         }
         if readonly != ReadonlyGuard::Off && !is_readonly_allowed(sql, engine) {
             return Err(readonly_block_error(readonly));
@@ -2075,13 +2100,26 @@ pub async fn run_statements(
         set_sqlite_query_only(c, false).await?;
     }
 
-    // Apply all statements in one transaction. DDL is not included (UPDATE only), so
+    // Apply all statements in one transaction. DDL is not included (DML only), so
     // no implicit commit happens. Make sure it reaches COMMIT/ROLLBACK
     // before returning the connection to the pool.
     execute_statement(&mut conn, "BEGIN").await?;
     let mut total: u64 = 0;
     for sql in statements {
-        match execute_statement(&mut conn, sql.trim()).await {
+        let sql = sql.trim();
+        let result = execute_statement(&mut conn, sql).await.and_then(|affected| {
+            // A row deletion from the grid names one row by its primary key. Removing more
+            // than one row means the WHERE did not identify a single row (a hand-edited
+            // statement, a key the grid misread), so nothing is applied
+            if leading_keyword(sql) == "delete" && affected > 1 {
+                Err(AppError::Config(format!(
+                    "A row deletion would remove {affected} rows, not one. Nothing was applied."
+                )))
+            } else {
+                Ok(affected)
+            }
+        });
+        match result {
             Ok(affected) => total += affected,
             Err(e) => {
                 // Swallow a failure of the rollback itself and return the original error
@@ -2406,6 +2444,8 @@ async fn run_query_with(
                 .rows_affected(),
         };
         return Ok(QueryResult {
+            binary_columns: Vec::new(),
+            key_unsafe_columns: Vec::new(),
             columns: vec![],
             rows: vec![],
             row_count: 0,
@@ -2418,11 +2458,13 @@ async fn run_query_with(
     }
 
     macro_rules! fetch_rows {
-        ($pool:expr, $to_json:ident) => {{
+        ($pool:expr, $to_json:ident, $is_blob:expr, $is_key_unsafe:expr) => {{
             let mut stream = sqlx::query(AssertSqlSafe(sql)).fetch($pool);
             let mut columns: Vec<String> = vec![];
             let mut rows: Vec<Vec<serde_json::Value>> = vec![];
             let mut truncated = false;
+            let mut binary_columns: Vec<usize> = vec![];
+            let mut key_unsafe_columns: Vec<usize> = vec![];
             while let Some(row) = stream.try_next().await? {
                 if columns.is_empty() {
                     columns = row
@@ -2436,18 +2478,49 @@ async fn run_query_with(
                     break;
                 }
                 let values = (0..row.columns().len())
-                    .map(|i| $to_json(&row, i))
+                    .map(|i| {
+                        if !binary_columns.contains(&i) && ($is_blob)(&row, i) {
+                            binary_columns.push(i);
+                        }
+                        if !key_unsafe_columns.contains(&i) && ($is_key_unsafe)(&row, i) {
+                            key_unsafe_columns.push(i);
+                        }
+                        $to_json(&row, i)
+                    })
                     .collect();
                 rows.push(values);
             }
-            (columns, rows, truncated)
+            binary_columns.sort_unstable();
+            // Every binary column is key-unsafe as well
+            for &i in &binary_columns {
+                if !key_unsafe_columns.contains(&i) {
+                    key_unsafe_columns.push(i);
+                }
+            }
+            key_unsafe_columns.sort_unstable();
+            (columns, rows, truncated, binary_columns, key_unsafe_columns)
         }};
     }
 
-    let (mut columns, rows, truncated) = match &mut exec {
-        DbExec::MySql(c) => fetch_rows!(&mut **c, mysql_value_to_json),
-        DbExec::Postgres(c) => fetch_rows!(&mut **c, pg_value_to_json),
-        DbExec::Sqlite(c) => fetch_rows!(&mut **c, sqlite_value_to_json),
+    let (mut columns, rows, truncated, binary_columns, key_unsafe_columns) = match &mut exec {
+        DbExec::MySql(c) => fetch_rows!(
+            &mut **c,
+            mysql_value_to_json,
+            mysql_column_is_binary,
+            mysql_column_is_key_unsafe
+        ),
+        DbExec::Postgres(c) => fetch_rows!(
+            &mut **c,
+            pg_value_to_json,
+            pg_column_is_binary,
+            pg_column_is_key_unsafe
+        ),
+        DbExec::Sqlite(c) => fetch_rows!(
+            &mut **c,
+            sqlite_value_to_json,
+            sqlite_value_is_blob,
+            sqlite_value_is_key_unsafe
+        ),
     };
 
     // So that column headers can be shown even for 0-row results, supplement column info by
@@ -2486,6 +2559,8 @@ async fn run_query_with(
     }
 
     Ok(QueryResult {
+        binary_columns,
+        key_unsafe_columns,
         row_count: rows.len(),
         columns,
         rows,
@@ -3587,6 +3662,113 @@ pub(crate) fn pg_value_to_json(row: &PgRow, i: usize) -> serde_json::Value {
         _ => {}
     }
     decode_fallback!(row, i)
+}
+
+/// Whether a PostgreSQL column is BYTEA. Its bytes come back as a string when they are
+/// valid UTF-8, and a string literal of that text is read back through bytea's input
+/// syntax (`'\\x4142'` is the two bytes `AB`), so such a key must not name a row.
+fn pg_column_is_binary(row: &PgRow, i: usize) -> bool {
+    row.column(i).type_info().name().starts_with("BYTEA")
+}
+
+/// Whether a PostgreSQL column's shown value may fail to name its row through a literal
+/// (see `QueryResult.key_unsafe_columns`). Enums (not enum arrays) are labels and safe.
+fn pg_column_is_key_unsafe(row: &PgRow, i: usize) -> bool {
+    let info = row.column(i).type_info();
+    if matches!(info.kind(), PgTypeKind::Enum(_)) {
+        return false;
+    }
+    !matches!(
+        info.name(),
+        "BOOL"
+            | "INT2"
+            | "INT4"
+            | "INT8"
+            | "NUMERIC"
+            | "UUID"
+            | "DATE"
+            | "TIME"
+            | "TIMESTAMP"
+            | "TIMESTAMPTZ"
+            | "TEXT"
+            | "VARCHAR"
+            | "BPCHAR"
+            | "CHAR"
+            | "NAME"
+    )
+}
+
+/// Whether a MySQL column's shown value may fail to name its row through a literal
+/// (see `QueryResult.key_unsafe_columns`).
+fn mysql_column_is_key_unsafe(row: &MySqlRow, i: usize) -> bool {
+    let name = row.column(i).type_info().name();
+    let name = name.strip_suffix(" UNSIGNED").unwrap_or(name);
+    !matches!(
+        name,
+        "BOOLEAN"
+            | "TINYINT"
+            | "SMALLINT"
+            | "MEDIUMINT"
+            | "INT"
+            | "BIGINT"
+            | "DECIMAL"
+            | "YEAR"
+            | "DATE"
+            | "DATETIME"
+            | "TIMESTAMP"
+            | "CHAR"
+            | "VARCHAR"
+            | "TINYTEXT"
+            | "TEXT"
+            | "MEDIUMTEXT"
+            | "LONGTEXT"
+            | "ENUM"
+    )
+}
+
+/// Whether a SQLite value may fail to name its row through a literal: SQLite types each
+/// value, so only INTEGER and TEXT values (and NULL, which is never a usable key) are safe.
+/// An INTEGER beyond JavaScript's safe range is shown as a string and would be written as a
+/// TEXT literal, which can name a TEXT row with the same digits in a column without affinity.
+/// Values of a column declared BOOLEAN are unsafe as well (shown as true / false).
+fn sqlite_value_is_key_unsafe(row: &SqliteRow, i: usize) -> bool {
+    use sqlx::{Row as _, TypeInfo as _, ValueRef as _};
+    const MAX_SAFE: i64 = (1 << 53) - 1;
+    let Ok(raw) = row.try_get_raw(i) else {
+        return true;
+    };
+    if raw.is_null() {
+        return false;
+    }
+    // A column declared BOOLEAN is shown as true / false whatever integer it stores
+    // (keys 1 and 2 would both be `true`), so its values cannot name a row
+    if row.column(i).type_info().name() == "BOOLEAN" {
+        return true;
+    }
+    match raw.type_info().name() {
+        "TEXT" => false,
+        "INTEGER" => !matches!(
+            row.try_get_unchecked::<i64, _>(i),
+            Ok(v) if (-MAX_SAFE..=MAX_SAFE).contains(&v)
+        ),
+        _ => true,
+    }
+}
+
+/// Whether a MySQL column has a binary string type (shown as text when valid UTF-8).
+fn mysql_column_is_binary(row: &MySqlRow, i: usize) -> bool {
+    matches!(
+        row.column(i).type_info().name(),
+        "BINARY" | "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB"
+    )
+}
+
+/// Whether the value itself (not the declared column type) is a BLOB.
+fn sqlite_value_is_blob(row: &SqliteRow, i: usize) -> bool {
+    use sqlx::{Row as _, TypeInfo as _, ValueRef as _};
+    row.try_get_raw(i)
+        .map(|v| !v.is_null() && v.type_info().name() == "BLOB")
+        .unwrap_or(false)
 }
 
 fn sqlite_value_to_json(row: &SqliteRow, i: usize) -> serde_json::Value {
@@ -5213,21 +5395,178 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_run_statements_rejects_non_update() {
+    async fn test_run_statements_rejects_non_dml() {
         let pool = sqlite_mem_pool().await;
         run_query(&pool, "CREATE TABLE t (id INTEGER PRIMARY KEY)", 10, None, false, false)
             .await
             .unwrap();
-        // Anything other than UPDATE is rejected (nothing is applied)
+        // Anything other than UPDATE / DELETE / INSERT is rejected (nothing is applied)
+        for sql in ["DROP TABLE t", "CREATE TABLE u (id INTEGER)", "SELECT 1"] {
+            let err = run_statements(&pool, &[sql.into()], ReadonlyGuard::Off, true)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Only UPDATE"), "{sql}: {err}");
+        }
+    }
+
+    /// Row deletions and duplicated rows from the grid run with the cell edits in one
+    /// transaction (CYBERNEURA-DEV-1478)
+    #[tokio::test]
+    async fn test_run_statements_delete_and_insert() {
+        let pool = sqlite_mem_pool().await;
+        run_query(&pool, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)", 10, None, false, false)
+            .await
+            .unwrap();
+        run_query(&pool, "INSERT INTO t VALUES (1, 'a'), (2, 'b')", 10, None, false, false)
+            .await
+            .unwrap();
+        let affected = run_statements(
+            &pool,
+            &[
+                "DELETE FROM t WHERE id = 1".into(),
+                "UPDATE t SET name = 'x' WHERE id = 2".into(),
+                "INSERT INTO t (name) VALUES ('x')".into(),
+            ],
+            ReadonlyGuard::Off,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(affected, 3);
+        let result = run_query(&pool, "SELECT id, name FROM t ORDER BY id", 10, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.rows[0][0], serde_json::json!(2));
+        assert_eq!(result.rows[1][1], serde_json::json!("x"));
+
+        // A DELETE without WHERE is still refused by the dangerous-statement guard
+        let err = run_statements(&pool, &["DELETE FROM t".into()], ReadonlyGuard::Off, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("WHERE"), "{err}");
+        // With the Writable switch OFF, DELETE / INSERT are blocked too
+        for sql in ["DELETE FROM t WHERE id = 2", "INSERT INTO t (name) VALUES ('y')"] {
+            let err = run_statements(&pool, &[sql.into()], ReadonlyGuard::Switch, false)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Writable switch"), "{sql}: {err}");
+        }
+    }
+
+    /// SQLite reports the columns that held a BLOB value, even when the bytes are valid
+    /// UTF-8 and the cell looks like the TEXT value with the same spelling
+    #[tokio::test]
+    async fn test_sqlite_binary_columns_are_reported() {
+        let pool = sqlite_mem_pool().await;
+        run_query(&pool, "CREATE TABLE t (id BLOB PRIMARY KEY, n INTEGER)", 10, None, false, false)
+            .await
+            .unwrap();
+        run_query(&pool, "INSERT INTO t VALUES (X'616263', 1), ('abc', 2)", 10, None, false, false)
+            .await
+            .unwrap();
+        let result = run_query(&pool, "SELECT id, n FROM t ORDER BY n", 10, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(result.rows[0][0], serde_json::json!("abc"));
+        assert_eq!(result.rows[1][0], serde_json::json!("abc"));
+        assert_eq!(result.binary_columns, vec![0]);
+        // Without a BLOB value the list stays empty (and is left out of the JSON)
+        let text_only = run_query(&pool, "SELECT id, n FROM t WHERE n = 2", 10, None, false, false)
+            .await
+            .unwrap();
+        assert!(text_only.binary_columns.is_empty());
+        assert!(serde_json::to_value(&text_only).unwrap().get("binary_columns").is_none());
+        assert!(text_only.key_unsafe_columns.is_empty());
+        assert_eq!(result.key_unsafe_columns, vec![0]);
+        // A REAL value cannot name its row exactly either
+        let real = run_query(&pool, "SELECT 1.5 AS r, 1 AS i, 'x' AS t", 10, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(real.key_unsafe_columns, vec![0]);
+        assert!(real.binary_columns.is_empty());
+        // An integer beyond 2^53 is shown as a string, like a TEXT value with the same digits
+        let big = run_query(
+            &pool,
+            "SELECT 9007199254740992 AS big, 9007199254740991 AS max, -9007199254740992 AS neg",
+            10,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(big.key_unsafe_columns, vec![0, 2]);
+        // A declared BOOLEAN column shows 1 and 2 both as `true`
+        run_query(&pool, "CREATE TABLE b (id BOOLEAN PRIMARY KEY, label TEXT)", 10, None, false, false)
+            .await
+            .unwrap();
+        run_query(&pool, "INSERT INTO b VALUES (1, 'a'), (2, 'b')", 10, None, false, false)
+            .await
+            .unwrap();
+        let bools = run_query(&pool, "SELECT id, label FROM b", 10, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(bools.rows[1][0], serde_json::json!(true));
+        assert_eq!(bools.key_unsafe_columns, vec![0]);
+    }
+
+    /// A DELETE that removes more than one row rolls the whole group back
+    #[tokio::test]
+    async fn test_run_statements_delete_of_several_rows_rolls_back() {
+        let pool = sqlite_mem_pool().await;
+        run_query(&pool, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)", 10, None, false, false)
+            .await
+            .unwrap();
+        run_query(
+            &pool,
+            "INSERT INTO t VALUES (1, 'a'), (2, 'a'), (3, 'a')",
+            10,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        // The UPDATE runs first; the DELETE then matches rows 2 and 3
         let err = run_statements(
             &pool,
-            &["DELETE FROM t WHERE id = 1".into()],
+            &[
+                "UPDATE t SET name = 'z' WHERE id = 1".into(),
+                "DELETE FROM t WHERE name = 'a'".into(),
+            ],
             ReadonlyGuard::Off,
             false,
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("Only UPDATE"));
+        assert!(err.to_string().contains("not one"), "{err}");
+        let result = run_query(&pool, "SELECT name FROM t ORDER BY id", 10, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 3);
+        assert_eq!(result.rows[0][0], serde_json::json!("a"));
+    }
+
+    /// Several statements in one entry are refused even with both guards off
+    #[tokio::test]
+    async fn test_run_statements_rejects_multiple_statements_without_guards() {
+        let pool = sqlite_mem_pool().await;
+        run_query(&pool, "CREATE TABLE t (id INTEGER PRIMARY KEY)", 10, None, false, false)
+            .await
+            .unwrap();
+        let err = run_statements(
+            &pool,
+            &["DELETE FROM t WHERE id = 1; DROP TABLE t".into()],
+            ReadonlyGuard::Off,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("single statement"), "{err}");
+        run_query(&pool, "SELECT * FROM t", 10, None, false, false)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -5402,6 +5741,33 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    /// PostgreSQL reports BYTEA columns as binary (a string literal of their text would be
+    /// read through bytea's input syntax). Runs only with QUERYFOLIO_TEST_PG_URL.
+    #[tokio::test]
+    async fn test_pg_bytea_columns_are_reported() {
+        let Ok(url) = std::env::var("QUERYFOLIO_TEST_PG_URL") else {
+            return;
+        };
+        let raw = PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+        let pool = DbPool::Postgres(raw);
+        let result = run_query(
+            &pool,
+            "SELECT 1 AS n, '\\x5c7834313432'::bytea AS b, 'x'::text AS t, \
+             '\"123\"'::jsonb AS j, ARRAY[1] AS a, 1.5::float8 AS f, \
+             gen_random_uuid() AS u, now() AS ts, 1.5::numeric AS d",
+            10,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.rows[0][1], serde_json::json!("\\x4142"));
+        assert_eq!(result.binary_columns, vec![1]);
+        // JSONB (shown like a plain value), arrays, floats and binary cannot name a row
+        assert_eq!(result.key_unsafe_columns, vec![1, 3, 4, 5]);
     }
 
     /// A side-effecting function that the statement-level guard cannot see

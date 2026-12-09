@@ -334,7 +334,7 @@ export interface ParamInput {
   raw: boolean;
 }
 
-function utf8Hex(s: string): string {
+export function utf8Hex(s: string): string {
   return Array.from(new TextEncoder().encode(s), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 

@@ -612,6 +612,8 @@ async fn execute_statement(client: &mut MsSqlClient, sql: &str, max_rows: usize)
     if !is_mssql_fetch(sql) {
         let affected = client.execute(sql, &[]).await?.total();
         return Ok(QueryResult {
+            binary_columns: Vec::new(),
+            key_unsafe_columns: Vec::new(),
             columns: vec![],
             rows: vec![],
             row_count: 0,
@@ -659,6 +661,8 @@ async fn fetch_first_result_set(
     }
     drop(row_stream);
     Ok(QueryResult {
+        binary_columns: Vec::new(),
+        key_unsafe_columns: Vec::new(),
         row_count: rows.len(),
         columns,
         rows,

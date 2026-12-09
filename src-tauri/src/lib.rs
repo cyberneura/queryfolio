@@ -1697,7 +1697,7 @@ async fn get_foreign_keys(
         .await
 }
 
-/// Applies cell edits in the result grid as a group of UPDATEs in one transaction.
+/// Applies the pending changes of the result grid (UPDATE / DELETE / INSERT) in one transaction.
 /// The resolution of writable is the same as run_query (config readonly takes precedence, then the switch).
 /// Returns the total number of affected rows.
 #[tauri::command]
