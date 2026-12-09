@@ -1602,11 +1602,15 @@
     const result = activeTab?.result;
     if (!ctx || !result) return false;
     // A binary key shown as `base64:` text would name a different value in the WHERE
-    // (on SQLite even a TEXT key with that spelling), so such a row is not editable either
+    // (on SQLite even a TEXT key with that spelling), so such a row is not editable either.
+    // On SQLite a BLOB key with valid UTF-8 bytes looks like a plain string, so a key column
+    // that held any BLOB (blob_columns) makes the whole result's keys unusable: the string
+    // could name a TEXT row with the same spelling.
+    const blobColumns = result.blob_columns ?? [];
     return ctx.pkColumns.every((pk) => {
       const ci = result.columns.indexOf(pk);
       const v = result.rows[rowIndex]?.[ci];
-      return ci >= 0 && v != null && !isBinaryDisplayValue(v);
+      return ci >= 0 && v != null && !isBinaryDisplayValue(v) && !blobColumns.includes(ci);
     });
   };
 
@@ -1917,6 +1921,9 @@
       edits: activePending?.values() ?? [],
       deleted: activeDeleted ?? new Set(),
       added: activeAdded,
+      blobColumns: new Set(
+        (tab.result.blob_columns ?? []).map((i) => tab.result!.columns[i]),
+      ),
     });
   };
 

@@ -68,6 +68,12 @@ pub struct QueryResult {
     /// Returned so that the frontend display, schema browser and completion follow along.
     #[serde(default)]
     pub switched_schema: Option<String>,
+    /// Indexes of the columns where at least one cell was a SQLite BLOB (only SQLite fills
+    /// this). SQLite types each value, so a BLOB key whose bytes are valid UTF-8 is shown
+    /// as the same string as a TEXT key; the grid must not name such a row by that string
+    /// in a WHERE (it could match the TEXT row) or copy it into an INSERT as text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blob_columns: Vec<usize>,
 }
 
 /// Manager that holds the pool and SSH tunnel for each connection name.
@@ -2428,6 +2434,7 @@ async fn run_query_with(
                 .rows_affected(),
         };
         return Ok(QueryResult {
+            blob_columns: Vec::new(),
             columns: vec![],
             rows: vec![],
             row_count: 0,
@@ -2440,11 +2447,12 @@ async fn run_query_with(
     }
 
     macro_rules! fetch_rows {
-        ($pool:expr, $to_json:ident) => {{
+        ($pool:expr, $to_json:ident, $is_blob:expr) => {{
             let mut stream = sqlx::query(AssertSqlSafe(sql)).fetch($pool);
             let mut columns: Vec<String> = vec![];
             let mut rows: Vec<Vec<serde_json::Value>> = vec![];
             let mut truncated = false;
+            let mut blob_columns: Vec<usize> = vec![];
             while let Some(row) = stream.try_next().await? {
                 if columns.is_empty() {
                     columns = row
@@ -2458,18 +2466,24 @@ async fn run_query_with(
                     break;
                 }
                 let values = (0..row.columns().len())
-                    .map(|i| $to_json(&row, i))
+                    .map(|i| {
+                        if !blob_columns.contains(&i) && ($is_blob)(&row, i) {
+                            blob_columns.push(i);
+                        }
+                        $to_json(&row, i)
+                    })
                     .collect();
                 rows.push(values);
             }
-            (columns, rows, truncated)
+            blob_columns.sort_unstable();
+            (columns, rows, truncated, blob_columns)
         }};
     }
 
-    let (mut columns, rows, truncated) = match &mut exec {
-        DbExec::MySql(c) => fetch_rows!(&mut **c, mysql_value_to_json),
-        DbExec::Postgres(c) => fetch_rows!(&mut **c, pg_value_to_json),
-        DbExec::Sqlite(c) => fetch_rows!(&mut **c, sqlite_value_to_json),
+    let (mut columns, rows, truncated, blob_columns) = match &mut exec {
+        DbExec::MySql(c) => fetch_rows!(&mut **c, mysql_value_to_json, |_: &_, _| false),
+        DbExec::Postgres(c) => fetch_rows!(&mut **c, pg_value_to_json, |_: &_, _| false),
+        DbExec::Sqlite(c) => fetch_rows!(&mut **c, sqlite_value_to_json, sqlite_value_is_blob),
     };
 
     // So that column headers can be shown even for 0-row results, supplement column info by
@@ -2508,6 +2522,7 @@ async fn run_query_with(
     }
 
     Ok(QueryResult {
+        blob_columns,
         row_count: rows.len(),
         columns,
         rows,
@@ -3609,6 +3624,14 @@ pub(crate) fn pg_value_to_json(row: &PgRow, i: usize) -> serde_json::Value {
         _ => {}
     }
     decode_fallback!(row, i)
+}
+
+/// Whether the value itself (not the declared column type) is a BLOB.
+fn sqlite_value_is_blob(row: &SqliteRow, i: usize) -> bool {
+    use sqlx::{Row as _, TypeInfo as _, ValueRef as _};
+    row.try_get_raw(i)
+        .map(|v| !v.is_null() && v.type_info().name() == "BLOB")
+        .unwrap_or(false)
 }
 
 fn sqlite_value_to_json(row: &SqliteRow, i: usize) -> serde_json::Value {
@@ -5292,6 +5315,31 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("Writable switch"), "{sql}: {err}");
         }
+    }
+
+    /// SQLite reports the columns that held a BLOB value, even when the bytes are valid
+    /// UTF-8 and the cell looks like the TEXT value with the same spelling
+    #[tokio::test]
+    async fn test_sqlite_blob_columns_are_reported() {
+        let pool = sqlite_mem_pool().await;
+        run_query(&pool, "CREATE TABLE t (id BLOB PRIMARY KEY, n INTEGER)", 10, None, false, false)
+            .await
+            .unwrap();
+        run_query(&pool, "INSERT INTO t VALUES (X'616263', 1), ('abc', 2)", 10, None, false, false)
+            .await
+            .unwrap();
+        let result = run_query(&pool, "SELECT id, n FROM t ORDER BY n", 10, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(result.rows[0][0], serde_json::json!("abc"));
+        assert_eq!(result.rows[1][0], serde_json::json!("abc"));
+        assert_eq!(result.blob_columns, vec![0]);
+        // Without a BLOB value the list stays empty (and is left out of the JSON)
+        let text_only = run_query(&pool, "SELECT id, n FROM t WHERE n = 2", 10, None, false, false)
+            .await
+            .unwrap();
+        assert!(text_only.blob_columns.is_empty());
+        assert!(serde_json::to_value(&text_only).unwrap().get("blob_columns").is_none());
     }
 
     /// A DELETE that removes more than one row rolls the whole group back

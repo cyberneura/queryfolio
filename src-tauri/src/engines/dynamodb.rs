@@ -407,6 +407,7 @@ fn shape_items(
     }
 
     QueryResult {
+        blob_columns: Vec::new(),
         row_count: rows.len(),
         columns,
         rows,
@@ -628,6 +629,7 @@ async fn list_tables_query(
         .collect();
 
     Ok(QueryResult {
+        blob_columns: Vec::new(),
         columns: vec!["name".to_string(), "kind".to_string()],
         row_count: rows.len(),
         rows,

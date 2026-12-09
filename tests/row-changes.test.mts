@@ -186,3 +186,27 @@ test("MySQL values with a backslash are written the same way whatever NO_BACKSLA
     "DELETE FROM `t` WHERE `id` = 1 AND `name` = CONVERT(X'615c62' USING utf8mb4)",
   ]);
 });
+
+test("a SQLite BLOB column is not copied into a duplicated row unless typed", () => {
+  const cols = ["id", "data"];
+  const refused = buildInsertStatements(
+    "sqlite",
+    "t",
+    ["id"],
+    new Set(cols),
+    cols,
+    [added([1, "abc"])],
+    new Set(["data"]),
+  );
+  assert.equal(refused.ok, false);
+  const typed = buildInsertStatements(
+    "sqlite",
+    "t",
+    ["id"],
+    new Set(cols),
+    cols,
+    [added([1, "abc"], { data: "xyz" })],
+    new Set(["data"]),
+  );
+  assert.deepEqual(typed, { ok: true, statements: [`INSERT OR ABORT INTO "t" ("data") VALUES ('xyz')`] });
+});

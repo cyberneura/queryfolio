@@ -103,6 +103,9 @@ export function buildInsertStatements(
   insertableColumns: ReadonlySet<string>,
   columns: readonly string[],
   added: readonly AddedRow[],
+  /// Columns that held a SQLite BLOB (QueryResult.blob_columns): their copied values are
+  /// text that only looks like the bytes, so they are not inserted unless typed
+  blobColumns: ReadonlySet<string> = new Set(),
 ): BuiltStatements {
   const qualifiedTable = quoteQualified(engine, table);
   const statements: string[] = [];
@@ -126,6 +129,12 @@ export function buildInsertStatements(
         return {
           ok: false,
           reason: `The duplicated row cannot be inserted: the column "${column}" holds an array, which cannot be told apart from JSON on PostgreSQL. Type the value into that cell of the new row`,
+        };
+      }
+      if (typed === undefined && value != null && blobColumns.has(column)) {
+        return {
+          ok: false,
+          reason: `The duplicated row cannot be inserted: the column "${column}" holds binary data, which would be inserted as text. Type the value into that cell of the new row`,
         };
       }
       if (typed === undefined && isBinaryDisplayValue(value)) {
@@ -177,6 +186,8 @@ export interface PendingChanges {
   edits: Iterable<CellEdit>;
   deleted: ReadonlySet<number>;
   added: readonly AddedRow[];
+  /// Columns that held a SQLite BLOB (QueryResult.blob_columns)
+  blobColumns?: ReadonlySet<string>;
 }
 
 /// Every pending change of a result as statements, in the order DELETE → UPDATE → INSERT.
@@ -204,6 +215,7 @@ export function buildPendingStatements(p: PendingChanges): BuiltStatements {
     new Set([...p.pkColumns, ...p.editableColumns]),
     p.columns,
     p.added,
+    p.blobColumns,
   );
   if (!inserts.ok) return inserts;
   return { ok: true, statements: [...deletes, ...updates, ...inserts.statements] };
