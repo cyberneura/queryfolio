@@ -3730,6 +3730,7 @@ fn mysql_column_is_key_unsafe(row: &MySqlRow, i: usize) -> bool {
 /// value, so only INTEGER and TEXT values (and NULL, which is never a usable key) are safe.
 /// An INTEGER beyond JavaScript's safe range is shown as a string and would be written as a
 /// TEXT literal, which can name a TEXT row with the same digits in a column without affinity.
+/// Values of a column declared BOOLEAN are unsafe as well (shown as true / false).
 fn sqlite_value_is_key_unsafe(row: &SqliteRow, i: usize) -> bool {
     use sqlx::{Row as _, TypeInfo as _, ValueRef as _};
     const MAX_SAFE: i64 = (1 << 53) - 1;
@@ -3738,6 +3739,11 @@ fn sqlite_value_is_key_unsafe(row: &SqliteRow, i: usize) -> bool {
     };
     if raw.is_null() {
         return false;
+    }
+    // A column declared BOOLEAN is shown as true / false whatever integer it stores
+    // (keys 1 and 2 would both be `true`), so its values cannot name a row
+    if row.column(i).type_info().name() == "BOOLEAN" {
+        return true;
     }
     match raw.type_info().name() {
         "TEXT" => false,
@@ -5491,6 +5497,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(big.key_unsafe_columns, vec![0, 2]);
+        // A declared BOOLEAN column shows 1 and 2 both as `true`
+        run_query(&pool, "CREATE TABLE b (id BOOLEAN PRIMARY KEY, label TEXT)", 10, None, false, false)
+            .await
+            .unwrap();
+        run_query(&pool, "INSERT INTO b VALUES (1, 'a'), (2, 'b')", 10, None, false, false)
+            .await
+            .unwrap();
+        let bools = run_query(&pool, "SELECT id, label FROM b", 10, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(bools.rows[1][0], serde_json::json!(true));
+        assert_eq!(bools.key_unsafe_columns, vec![0]);
     }
 
     /// A DELETE that removes more than one row rolls the whole group back
