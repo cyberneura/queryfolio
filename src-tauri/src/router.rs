@@ -310,6 +310,7 @@ fn validate_sql_file_name(name: &str) -> Result<(), RouteError> {
         || name.contains('/')
         || name.contains('\\')
         || name.contains('\0')
+        || crate::query_files::has_windows_colon(name)
         || !ALLOWED_EXTENSIONS
             .iter()
             .any(|ext| lower.ends_with(&format!(".{ext}")));

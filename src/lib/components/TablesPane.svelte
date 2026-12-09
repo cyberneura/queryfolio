@@ -4,6 +4,7 @@
   import type { ColumnInfo, DumpTable, TableInfo } from "$lib/api";
   import appStore from "$lib/stores/app.svelte";
   import { filterTerms, matchesFilter } from "$lib/paneFilter";
+  import { snippetTableName } from "$lib/tableSnippet";
   import DumpModal from "./DumpModal.svelte";
   import PaneFilterInput from "./PaneFilterInput.svelte";
 
@@ -22,6 +23,10 @@
   /// a double click would insert both the name and the SELECT,
   /// so use a value with some margin
   const CLICK_DELAY_MS = 500;
+
+  /// Engine of the selected connection (as written in the config)
+  const selectedEngine = (): string | undefined =>
+    appStore.connections.find((c) => c.name === appStore.selectedConnection)?.engine;
 
   /// Column fetch state of expanded tables (key is qualified_name)
   interface ExpandedEntry {
@@ -97,7 +102,7 @@
     }
     const table = visibleTables[0];
     if (table) {
-      appStore.insertSqlSnippet(table.qualified_name);
+      appStore.insertSqlSnippet(snippetTableName(selectedEngine(), table));
     }
   };
 
@@ -406,7 +411,7 @@
     }
     clickTimer = setTimeout(() => {
       clickTimer = null;
-      appStore.insertSqlSnippet(table.qualified_name);
+      appStore.insertSqlSnippet(snippetTableName(selectedEngine(), table));
     }, CLICK_DELAY_MS);
   };
 
@@ -426,9 +431,7 @@
       );
       return;
     }
-    const engine = appStore.connections
-      .find((c) => c.name === appStore.selectedConnection)
-      ?.engine.toLowerCase();
+    const engine = selectedEngine()?.toLowerCase();
     // Case-insensitive, same as the backend's parse_engine
     if (engine === "dynamodb") {
       // PartiQL has no LIMIT clause (the row count is limited by the backend's max_rows).
@@ -444,7 +447,7 @@
       return;
     }
     appStore.insertSqlSnippet(
-      `SELECT * FROM ${table.qualified_name} LIMIT 100;`,
+      `SELECT * FROM ${snippetTableName(engine, table)} LIMIT 100;`,
     );
   };
 </script>
