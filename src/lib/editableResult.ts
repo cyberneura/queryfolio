@@ -208,6 +208,13 @@ function quoteString(engine: NormalizedEngine, s: string): string {
     // MySQL treats backslash as the escape character by default, so double it
     return "'" + s.replace(/\\/g, "\\\\").replace(/'/g, "''") + "'";
   }
+  if (engine === "postgres" && s.includes("\\")) {
+    // With standard_conforming_strings = off, a backslash in a plain '…' is an escape and can
+    // break out of the literal (changing an UPDATE's WHERE). E'…' with doubled backslashes reads
+    // the same in either mode (queryParams.ts does the same). Values without a backslash keep the
+    // plain form, which is identical in both modes.
+    return "E'" + s.replace(/\\/g, "\\\\").replace(/'/g, "''") + "'";
+  }
   return "'" + s.replace(/'/g, "''") + "'";
 }
 

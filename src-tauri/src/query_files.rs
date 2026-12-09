@@ -17,12 +17,21 @@ pub(crate) fn validate_component(name: &str) -> Result<&str, AppError> {
             "Names starting with a dot are not allowed: {name}"
         )));
     }
-    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+    if name.contains('/') || name.contains('\\') || name.contains('\0') || has_windows_colon(name) {
         return Err(AppError::QueryFile(format!(
             "The name contains invalid characters: {name}"
         )));
     }
     Ok(name)
+}
+
+/// On Windows a `:` makes `Path::join` leave the base directory (`C:out.tsv` is relative to
+/// drive C's current directory, so it replaces the connection folder) or write an NTFS
+/// alternate data stream (`out.tsv:x`). It is never valid in a Windows file name, so reject it
+/// there. Elsewhere `:` is an ordinary character, and connection names that already use it
+/// (their history and query folders) keep working.
+pub(crate) fn has_windows_colon(name: &str) -> bool {
+    cfg!(windows) && name.contains(':')
 }
 
 /// Normalize a query file name (ensures the connection engine's extension).
@@ -899,6 +908,10 @@ mod tests {
         assert!(validate_component("a/b").is_err());
         assert!(validate_component("a\\b").is_err());
         assert!(validate_component("../../etc/passwd").is_err());
+        // `:` is rejected only on Windows (drive-relative names / NTFS streams leave the folder)
+        assert_eq!(validate_component("C:out.tsv").is_err(), cfg!(windows));
+        assert_eq!(validate_component("out.tsv:x").is_err(), cfg!(windows));
+        assert_eq!(run_log_output_name("C:x.tsv").is_err(), cfg!(windows));
     }
 
     #[test]
