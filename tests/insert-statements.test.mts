@@ -48,8 +48,10 @@ test("values are converted per dialect", () => {
   assert.equal(insertLiteral("postgres", true), "TRUE");
   assert.equal(insertLiteral("sqlite", false), "0");
   assert.equal(insertLiteral("mysql", true), "1");
-  // Quotes inside strings are doubled; MySQL also doubles the backslash
-  assert.equal(insertLiteral("postgres", "O'Reilly \\ x"), "'O''Reilly \\ x'");
+  // Quotes inside strings are doubled; MySQL also doubles the backslash. PostgreSQL writes a
+  // value with a backslash as E'…' (reads the same whatever standard_conforming_strings is)
+  assert.equal(insertLiteral("postgres", "O'Reilly x"), "'O''Reilly x'");
+  assert.equal(insertLiteral("postgres", "O'Reilly \\ x"), "E'O''Reilly \\\\ x'");
   assert.equal(insertLiteral("mysql", "O'Reilly \\ x"), "'O''Reilly \\\\ x'");
   // Dates and big integers arrive as strings
   assert.equal(insertLiteral("postgres", "2026-11-21 10:00:00"), "'2026-11-21 10:00:00'");
