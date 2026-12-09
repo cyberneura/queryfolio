@@ -761,7 +761,7 @@ Generated SQL is inserted into the editor, never auto-executed.
 The toolbar's **Chat** button opens a chat pane on the right. Unlike the helpers
 above, the assistant there can **run SQL itself** (a `run_sql` tool) to answer
 questions about your data, so the rows it reads are sent back to the model as
-tool results. Everything else it receives is the same: schema, dialect, active
+tool results (not on DuckDB connections, see below). Everything else it receives is the same: schema, dialect, active
 schema name, and your messages — never connection details.
 
 Those queries go through a **read-only guard** that ignores the Writable switch.
@@ -784,10 +784,22 @@ rather than slipping through the parser:
 | PostgreSQL | run inside `BEGIN READ ONLY`, always rolled back |
 | MySQL | run inside `START TRANSACTION READ ONLY`, always rolled back |
 | SQLite | `PRAGMA query_only = 1` on the connection |
-| DuckDB | run inside `BEGIN TRANSACTION READ ONLY`, always rolled back |
+| DuckDB | **no queries at all** — see below |
 
 If the read-only transaction cannot be started, the query fails instead of
 running unprotected.
+
+**DuckDB: the assistant does not run queries.** DuckDB's table functions read
+files on your machine — `read_text('~/.ssh/id_ed25519')`, `read_csv(...)`,
+`glob('~/**')`, or just `SELECT * FROM 'file.csv'` — and those are plain
+`SELECT`s that a read-only transaction does not stop, while every row the
+assistant reads goes to the AI provider. DuckDB can switch file access off,
+but only for a whole database instance and never back on, so doing it on your
+connection would take `read_csv` away from you too; opening the file a second
+time just for the assistant is not safe either (it would drop DuckDB's lock on
+the file when it closes, and Windows refuses it). So on DuckDB connections the
+assistant gets no `run_sql` tool: it answers from the table and column names
+and gives you SQL to run yourself.
 
 > **What this still does not cover** (all of it measured against PostgreSQL 17
 > and MySQL 8.4, not inferred):

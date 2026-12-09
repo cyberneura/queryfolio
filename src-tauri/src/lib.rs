@@ -537,13 +537,13 @@ impl AppState {
         let server = self.find_server(connection).await?;
         let schema_key = self.active_schema_key(&server).await;
         let schema_map = self.resolve_schema_map(&server, &schema_key).await?;
-        // The schema of sqlite is a local DB file path, so it is not included in the prompt
-        let is_sqlite = matches!(
+        // The schema of sqlite / duckdb is a local DB file path, so it is not included in the prompt
+        let is_file_db = matches!(
             server.engine.to_ascii_lowercase().as_str(),
-            "sqlite" | "sqlite3"
+            "sqlite" | "sqlite3" | "duckdb"
         );
         let active_schema =
-            (!is_sqlite && !schema_key.trim().is_empty()).then_some(schema_key);
+            (!is_file_db && !schema_key.trim().is_empty()).then_some(schema_key);
         Ok((ai_config, server, active_schema, schema_map))
     }
 }
@@ -2056,8 +2056,15 @@ async fn run_ai_chat(
             server.engine
         )));
     }
-    let system_prompt =
-        ai::build_chat_system_prompt(&server.engine, active_schema.as_deref(), &schema_map);
+    let engine = db::parse_engine(&server.engine)?;
+    // DuckDB gets no run_sql tool: its table functions read local files (ai::chat_tools_allowed)
+    let tools_allowed = ai::chat_tools_allowed(engine);
+    let system_prompt = ai::build_chat_system_prompt(
+        &server.engine,
+        active_schema.as_deref(),
+        &schema_map,
+        tools_allowed,
+    );
     messages.insert(
         0,
         serde_json::json!({ "role": "system", "content": system_prompt }),
@@ -2071,14 +2078,13 @@ async fn run_ai_chat(
     // name) nor with another round trip on the same connection
     let cancel_key = chat_cancel_key(&connection, &request_id);
 
-    let engine = db::parse_engine(&server.engine)?;
     // Cumulative count of tool executions. One response can list multiple tool_calls, so a
     // cumulative limit is imposed separately from the number of round trips (rounds)
     let mut executed_calls = 0usize;
     for _ in 0..ai::CHAT_MAX_TOOL_ROUNDS {
         // When the cumulative limit is reached, have it write the final answer without passing tools
         // (do not make exceeding the limit an error; have it answer with what it could read so far)
-        let allow_tools = executed_calls < ai::CHAT_MAX_TOOL_CALLS;
+        let allow_tools = tools_allowed && executed_calls < ai::CHAT_MAX_TOOL_CALLS;
         // If the conversation was discarded (connection / schema switch, Clear, Stop), cut off
         // without making the next model call or running tools
         if cancelled().await {
@@ -2124,7 +2130,18 @@ async fn run_ai_chat(
                 return Err(AppError::Cancelled);
             }
             executed_calls += 1;
-            let (ok, argument, result_text) = if name == "run_sql" {
+            let (ok, argument, result_text) = if !tools_allowed {
+                // No tools were offered on this engine, so a tool call here is not followed
+                // (a model can still emit one); nothing is sent to the DB
+                (
+                    false,
+                    arguments.clone(),
+                    format!(
+                        "Error: queries cannot be run on a {} connection from the chat.",
+                        server.engine
+                    ),
+                )
+            } else if name == "run_sql" {
                 match ai::parse_run_sql_argument(&arguments) {
                     Ok(sql) => {
                         // Whether it was actually sent to the DB (a marker so that an abort
@@ -2140,6 +2157,15 @@ async fn run_ai_chat(
                             // abort that arrives in the meantime does not reach the CancelRegistry
                             // (run_query_cancellable has not registered yet), so check once more right before execution
                             let pool = state.db.get_pool(&server).await?;
+                            // The pool is cached by connection name: a config reload during this
+                            // round trip could have turned the name into a DuckDB connection, so
+                            // check the pool itself as well (ai::chat_tools_allowed)
+                            if matches!(pool, db::DbPool::DuckDb(_)) {
+                                return Err(AppError::Readonly(
+                                    "Queries cannot be run on a DuckDB connection from the chat"
+                                        .into(),
+                                ));
+                            }
                             if cancelled().await {
                                 return Err(AppError::Cancelled);
                             }
