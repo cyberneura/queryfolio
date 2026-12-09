@@ -557,7 +557,7 @@ impl DbManager {
             .with_pool(server, PasswordRetry::BeforeStatement, |pool: DbPool| async move {
                 let mut conn = DbConnection::acquire(&pool).await?;
                 conn.close_on_drop();
-                let session = conn.begin_manual().await?;
+                let session = conn.begin_manual(server.readonly).await?;
                 Ok((conn, pool, session))
             })
             .await?;
@@ -747,7 +747,7 @@ impl DbConnection {
     /// commit one by one while Queryfolio still shows the transaction. With it off, the next
     /// statement opens a new transaction that the toolbar's Commit / Rollback ends (the
     /// connection is closed afterwards, so the setting does not outlive it)
-    async fn begin_manual(&mut self) -> Result<Option<i64>, AppError> {
+    async fn begin_manual(&mut self, readonly: bool) -> Result<Option<i64>, AppError> {
         use sqlx_core::transaction::TransactionManager;
         let session = match self {
             DbConnection::MySql(c) => {
@@ -757,6 +757,14 @@ impl DbConnection {
                     Err(_) => row.try_get::<i64, _>(0)?,
                 };
                 (&mut **c).execute("SET autocommit = 0").await?;
+                // MySQL cannot make an open transaction read-only, so a config `readonly: true`
+                // connection gets read-only transactions for the whole session (including the
+                // ones autocommit = 0 opens after an implicit commit). The Writable switch can
+                // change while the transaction is open, so it stays a statement-level guard
+                // here (CYBERNEURA-DEV-1519)
+                if readonly {
+                    (&mut **c).execute("SET SESSION TRANSACTION READ ONLY").await?;
+                }
                 <sqlx::mysql::MySqlTransactionManager as TransactionManager>::begin(&mut **c, None)
                     .await?;
                 Some(id)
@@ -1594,7 +1602,7 @@ pub(crate) async fn run_query(
     } else {
         ReadonlyGuard::Off
     };
-    run_query_on(&mut conn, sql, max_rows, auto_limit, guard, allow_dangerous).await
+    run_query_on(&mut conn, sql, max_rows, auto_limit, guard, allow_dangerous, false).await
 }
 
 /// Runs SQL and returns the result (cancellation-aware version).
@@ -1702,6 +1710,7 @@ pub async fn run_query_cancellable(
         auto_limit,
         readonly,
         allow_dangerous,
+        false,
     )
     .await
 }
@@ -1742,6 +1751,7 @@ pub async fn run_query_in_transaction(
         auto_limit,
         readonly,
         allow_dangerous,
+        true,
     )
     .await;
     // InnoDB rolls the whole transaction back on a deadlock (1213) and, with
@@ -1864,6 +1874,7 @@ async fn run_on_connection_cancellable(
     auto_limit: Option<u64>,
     readonly: ReadonlyGuard,
     allow_dangerous: bool,
+    in_manual_transaction: bool,
 ) -> Result<QueryResult, AppError> {
     let cancelled = Arc::new(AtomicBool::new(false));
 
@@ -1918,7 +1929,16 @@ async fn run_on_connection_cancellable(
     };
 
     let guard = registry.register(connection_name, target, cancelled);
-    let result = run_query_on(conn, sql, max_rows, auto_limit, readonly, allow_dangerous).await;
+    let result = run_query_on(
+        conn,
+        sql,
+        max_rows,
+        auto_limit,
+        readonly,
+        allow_dangerous,
+        in_manual_transaction,
+    )
+    .await;
     let was_cancelled = guard.was_cancelled();
     drop(guard);
 
@@ -2128,6 +2148,7 @@ async fn set_sqlite_query_only(
 }
 
 /// Body of run_query. Runs on an acquired connection.
+#[allow(clippy::too_many_arguments)]
 async fn run_query_on(
     conn: &mut DbConnection,
     sql: &str,
@@ -2135,6 +2156,8 @@ async fn run_query_on(
     auto_limit: Option<u64>,
     readonly: ReadonlyGuard,
     allow_dangerous: bool,
+    // `conn` holds an open manual transaction (no read-only transaction can be nested)
+    in_manual_transaction: bool,
 ) -> Result<QueryResult, AppError> {
     let engine = conn.engine();
     // psql-style meta commands (\l, \dt, etc.) are converted into catalog query SQL and executed.
@@ -2222,15 +2245,26 @@ async fn run_query_on(
     // so make it explicit on every execution even outside the agent path
     // (cleans up connections returned to the pool without the abort-time reset having run)
     if let DbConnection::Sqlite(c) = &mut *conn {
-        set_sqlite_query_only(c, readonly == ReadonlyGuard::Agent).await?;
+        set_sqlite_query_only(c, readonly != ReadonlyGuard::Off).await?;
     }
 
-    // The agent path runs inside a read-only transaction.
-    // Statement-level guards (is_readonly_allowed / agent_rejection_reason) cannot
-    // detect calls to functions with side effects such as `SELECT nextval(...)`,
-    // so the final rejection is left to the DB itself.
-    if readonly == ReadonlyGuard::Agent {
-        return run_query_readonly(conn, sql, max_rows, applied_limit, started).await;
+    // Every read-only guard (the agent, config `readonly: true`, the Writable switch) runs
+    // inside a read-only transaction (CYBERNEURA-DEV-1519). Statement-level guards
+    // (is_readonly_allowed / agent_rejection_reason) cannot detect calls to functions with side
+    // effects such as `SELECT nextval(...)`, so the final rejection is left to the DB itself.
+    // Inside a manual transaction a second transaction cannot be opened: PostgreSQL runs the
+    // statement in a savepoint made read-only (run_query_readonly_savepoint), SQLite already has
+    // query_only, and MySQL cannot change the access mode of an open transaction, so there only
+    // the statement-level guard applies (a config `readonly: true` connection opens its manual
+    // transactions read-only instead, begin_manual). The agent never runs in a manual
+    // transaction (run_query_in_transaction refuses it)
+    if readonly != ReadonlyGuard::Off {
+        if !in_manual_transaction {
+            return run_query_readonly(conn, sql, max_rows, applied_limit, started).await;
+        }
+        if let DbConnection::Postgres(c) = &mut *conn {
+            return run_query_readonly_savepoint(c, sql, max_rows, applied_limit, started).await;
+        }
     }
 
     let exec = match &mut *conn {
@@ -2296,6 +2330,40 @@ async fn run_query_readonly(
         }
         DbConnection::Sqlite(_) => unreachable!("sqlite has no read-only transaction"),
     }
+}
+
+/// Runs a guarded statement inside an open PostgreSQL manual transaction (CYBERNEURA-DEV-1519).
+/// sqlx turns the nested begin into `SAVEPOINT`; `SET LOCAL transaction_read_only = on` makes the
+/// rest of that savepoint read-only (switching to read-only is allowed at any point of a
+/// transaction), and `ROLLBACK TO SAVEPOINT` afterwards restores the access mode, so the user's
+/// transaction can still write once Writable is turned on again. The statement only reads, so
+/// rolling it back loses nothing; a failed statement no longer aborts the user's transaction
+async fn run_query_readonly_savepoint(
+    c: &mut sqlx::PgConnection,
+    sql: &str,
+    max_rows: usize,
+    applied_limit: Option<u64>,
+    started: Instant,
+) -> Result<QueryResult, AppError> {
+    let mut savepoint = c.begin().await?;
+    // On failure the dropped Transaction queues the ROLLBACK TO SAVEPOINT
+    (&mut *savepoint)
+        .execute("SET LOCAL transaction_read_only = on")
+        .await?;
+    let result = run_query_with(
+        DbExec::Postgres(&mut savepoint),
+        sql,
+        max_rows,
+        applied_limit,
+        started,
+    )
+    .await;
+    // Unlike run_query_readonly, a failed rollback is reported: the user's transaction goes on
+    // and must not be left read-only (or in an unknown state) without the user knowing
+    let rolled_back = savepoint.rollback().await;
+    let result = result?;
+    rolled_back?;
+    Ok(result)
 }
 
 /// Runs one statement on an acquired target (connection or transaction).
@@ -2748,10 +2816,16 @@ pub(crate) fn scan_sql(sql: &str, engine: Engine) -> SqlScan {
             // Skip only the start marker (`/*!` and the version number) and
             // let the contents be scanned as normal SQL (the closing `*/` remains in
             // cleaned as symbols but does not affect word boundary detection).
-            if executable_comments && chars.get(i + 2) == Some(&'!') {
+            // MariaDB's own form `/*M! ... */` / `/*M!100100 ... */` is executed the same way
+            // (only by MariaDB servers), so its contents are kept as code too
+            let mariadb_marker = chars.get(i + 2) == Some(&'M') && chars.get(i + 3) == Some(&'!');
+            if executable_comments && (chars.get(i + 2) == Some(&'!') || mariadb_marker) {
                 advance!();
                 advance!();
                 advance!();
+                if mariadb_marker {
+                    advance!();
+                }
                 while i < chars.len() && chars[i].is_ascii_digit() {
                     advance!();
                 }
@@ -2897,27 +2971,6 @@ pub(crate) fn contains_returning(sql: &str) -> bool {
     false
 }
 
-/// Determines whether a statement is allowed to run on a readonly connection.
-/// In addition to the leading keyword being read-type (is_fetch_statement):
-/// - WITH: to reject a CTE body that is DML (WITH ... DELETE, etc.),
-///   reject if the cleaned text (string literals and comments removed) contains the words
-///   insert / update / delete / merge
-/// - SELECT: to reject SELECT INTO (table creation in Postgres, INTO OUTFILE
-///   etc. in MySQL), reject if the word into is contained
-/// - EXPLAIN: EXPLAIN ANALYZE (Postgres / MySQL 8.0.19+) actually
-///   executes the target statement, so reject if both analyze and a DML / into word
-///   are contained (because the table creation of SELECT INTO and the file
-///   writing of INTO OUTFILE would also be executed). EXPLAIN without ANALYZE does not
-///   execute anything, so it is allowed even for DML
-/// - PRAGMA: assignment-form PRAGMAs in SQLite (`PRAGMA user_version = 1`,
-///   `PRAGMA journal_mode = WAL`, etc.) modify the DB, so a PRAGMA whose cleaned text
-///   contains `=` is rejected. Read forms (`PRAGMA table_info(t)`,
-///   `PRAGMA user_version`, etc.) are allowed
-/// Words inside literals are removed by scan_sql, and partial matches against
-/// column names and the like are not falsely detected thanks to word boundary splitting.
-/// Weakness: it cannot stop side-effecting functions in SELECT (nextval, etc.), writes
-/// inside CALLed procedures, or parenthesized setting PRAGMAs (`PRAGMA journal_mode(WAL)`, etc.).
-/// It is only an accident-prevention guard.
 /// Determines whether the statement is `;`-separated multiple statements.
 ///
 /// Since it looks at cleaned, from which string literals and comments were already removed by scan_sql,
@@ -2941,6 +2994,30 @@ pub(crate) fn multi_statement_block_error() -> AppError {
     )
 }
 
+/// Determines whether a statement is allowed to run on a readonly connection.
+/// In addition to the leading keyword being read-type (is_fetch_statement):
+/// - WITH: to reject a CTE body that is DML (WITH ... DELETE, etc.) or `WITH ... SELECT INTO`,
+///   reject if the cleaned text (string literals and comments removed) contains the words
+///   insert / update / delete / merge / into
+/// - SELECT: to reject SELECT INTO (table creation in Postgres, INTO OUTFILE
+///   etc. in MySQL), reject if the word into is contained
+/// - EXPLAIN: EXPLAIN ANALYZE (Postgres / MySQL 8.0.19+) actually
+///   executes the target statement, so reject if both analyze and a DML / into word
+///   are contained (because the table creation of SELECT INTO and the file
+///   writing of INTO OUTFILE would also be executed). EXPLAIN without ANALYZE does not
+///   execute anything, so it is allowed even for DML. `EXPLAIN PRAGMA ...` (SQLite) gets the
+///   PRAGMA check below: some PRAGMAs take effect while the statement is prepared
+/// - PRAGMA (SQLite / DuckDB): the assignment form (`PRAGMA user_version = 1`) and the call
+///   form (`PRAGMA journal_mode(WAL)`) modify the DB, so a PRAGMA containing `=` is rejected and
+///   one with an argument passes only when it is in READ_ONLY_PRAGMAS_WITH_ARGUMENT.
+///   Argument-less reads (`PRAGMA user_version`) are allowed. A quoted PRAGMA name
+///   (`PRAGMA "table_info"(t)`) is rejected (the cleaned text blanks it)
+/// - CALL: rejected except on DuckDB (a stored procedure can run DML the check cannot see)
+/// Words inside literals are removed by scan_sql, and partial matches against
+/// column names and the like are not falsely detected thanks to word boundary splitting.
+/// Weakness: it cannot stop side-effecting functions in SELECT (nextval, etc.); for those the
+/// guard also runs inside a DB-level read-only transaction / `query_only` (run_query_on).
+/// It is only an accident-prevention guard.
 pub(crate) fn is_readonly_allowed(sql: &str, engine: Engine) -> bool {
     if !is_fetch_statement(sql) {
         return false;
@@ -2953,18 +3030,64 @@ pub(crate) fn is_readonly_allowed(sql: &str, engine: Engine) -> bool {
     };
     const DML_WORDS: &[&str] = &["insert", "update", "delete", "merge"];
     match leading_keyword(sql).as_str() {
-        "with" => !DML_WORDS.iter().any(|w| has_word(w)),
+        // `WITH x AS (...) SELECT * INTO new_table FROM x` creates a table (PostgreSQL)
+        "with" => !DML_WORDS.iter().any(|w| has_word(w)) && !has_word("into"),
         "select" => !has_word("into"),
         "explain" => {
             !(has_word("analyze")
                 && (has_word("into")
                     || has_word("replace")
                     || DML_WORDS.iter().any(|w| has_word(w))))
+                // SQLite applies some PRAGMAs (`cache_size = 1`) while preparing, even under
+                // EXPLAIN / EXPLAIN QUERY PLAN and with query_only on
+                && (!has_word("pragma")
+                    || (!cleaned.contains('=') && pragma_argument_is_read_only(&cleaned)))
         }
-        // Assignment-form PRAGMA (`= value`) modifies the DB, so reject it
-        "pragma" => !cleaned.contains('='),
+        // Assignment-form PRAGMA (`= value`) modifies the DB, so reject it. The call form
+        // (`PRAGMA user_version(5)`, `PRAGMA query_only(0)`) assigns too, so a PRAGMA with an
+        // argument passes only when it is one that reads (`PRAGMA table_info(t)`)
+        "pragma" => !cleaned.contains('=') && pragma_argument_is_read_only(&cleaned),
+        // A stored procedure can run any DML inside, and the statement-level check cannot see
+        // it (MySQL / PostgreSQL). DuckDB's CALL invokes table functions
+        // (`CALL pragma_table_info('t')`) and its read-only guard also runs inside a read-only
+        // transaction, so it stays allowed there
+        "call" => engine == Engine::DuckDb,
         _ => true,
     }
+}
+
+/// PRAGMAs (SQLite / DuckDB) that take an argument and only read. Any other PRAGMA written with an
+/// argument is treated as an assignment
+const READ_ONLY_PRAGMAS_WITH_ARGUMENT: &[&str] = &[
+    "table_info",
+    "table_xinfo",
+    "table_list",
+    "index_list",
+    "index_info",
+    "index_xinfo",
+    "foreign_key_list",
+    "foreign_key_check",
+    "integrity_check",
+    "quick_check",
+    // DuckDB
+    "storage_info",
+    "show",
+];
+
+/// Whether a PRAGMA (in `scan_sql`'s cleaned text, comments and literals blanked) is either
+/// written without an argument or is one of READ_ONLY_PRAGMAS_WITH_ARGUMENT
+fn pragma_argument_is_read_only(cleaned: &str) -> bool {
+    let Some(paren) = cleaned.find('(') else {
+        return true;
+    };
+    let lower = cleaned[..paren].to_ascii_lowercase();
+    let Some(start) = lower.find("pragma") else {
+        return false;
+    };
+    // `PRAGMA main.table_info(t)`: the name is the part after the schema
+    let name = lower[start + "pragma".len()..].trim();
+    let name = name.rsplit('.').next().unwrap_or(name).trim();
+    READ_ONLY_PRAGMAS_WITH_ARGUMENT.contains(&name)
 }
 
 /// Determines whether a statement is dangerous, i.e. could cause whole-table destruction or table loss by mistake, and if so
@@ -3576,9 +3699,11 @@ mod tests {
         // A single trailing semicolon is not multiple statements
         assert!(f("SELECT 1;").is_none());
         assert!(f("SELECT 1;  ").is_none());
-        // CALL passes the readonly guard (a stored procedure can run DML
-        // inside), but it is rejected on the agent path
-        assert!(is_readonly_allowed("CALL do_something()", Engine::MySql));
+        // CALL (a stored procedure can run DML inside) is rejected by the readonly guard too
+        // (CYBERNEURA-DEV-1519); DuckDB's CALL runs table functions and stays allowed there
+        assert!(!is_readonly_allowed("CALL do_something()", Engine::MySql));
+        assert!(!is_readonly_allowed("CALL do_something()", Engine::Postgres));
+        assert!(is_readonly_allowed("CALL pragma_table_info('t')", Engine::DuckDb));
         assert!(f("CALL do_something()").is_some());
         // The readonly guard also lets read-form PRAGMA through, but the agent does not need it
         assert!(is_readonly_allowed("PRAGMA user_version", Engine::Sqlite));
@@ -3779,6 +3904,34 @@ mod tests {
         // Read-form PRAGMA is allowed
         assert!(f("PRAGMA user_version"));
         assert!(f("PRAGMA journal_mode"));
+        assert!(f("PRAGMA main.table_info(t)"));
+        assert!(f("PRAGMA index_list('t')"));
+        // The call form assigns too (CYBERNEURA-DEV-1519)
+        assert!(!f("PRAGMA user_version(5)"));
+        assert!(!f("PRAGMA journal_mode(WAL)"));
+        assert!(!f("PRAGMA query_only(0)"));
+        assert!(!f("PRAGMA main.foreign_keys (0)"));
+        // SQLite applies some PRAGMAs while preparing EXPLAIN
+        assert!(!f("EXPLAIN PRAGMA cache_size = 1"));
+        assert!(!f("EXPLAIN QUERY PLAN PRAGMA journal_mode(WAL)"));
+        assert!(f("EXPLAIN PRAGMA table_info(t)"));
+        assert!(f("EXPLAIN QUERY PLAN SELECT * FROM t WHERE a = 1"));
+        // WITH ... SELECT INTO creates a table (PostgreSQL)
+        assert!(!is_readonly_allowed(
+            "WITH x AS (SELECT 1) SELECT * INTO new_table FROM x",
+            Engine::Postgres
+        ));
+        // MariaDB executable comments are read as code (CYBERNEURA-DEV-1519)
+        assert!(!is_readonly_allowed(
+            "SELECT * FROM t /*M! INTO OUTFILE '/tmp/x' */",
+            Engine::MySql
+        ));
+        assert!(!is_readonly_allowed(
+            "SELECT * FROM t /*M!100100 INTO OUTFILE '/tmp/x' */",
+            Engine::MySql
+        ));
+        // A plain comment that only mentions INTO is still a comment
+        assert!(is_readonly_allowed("SELECT * FROM t /* M! into */", Engine::MySql));
         // Assignment-form PRAGMA (modifies the DB) is rejected
         assert!(!f("PRAGMA user_version = 1"));
         assert!(!f("PRAGMA journal_mode = WAL"));
@@ -5193,6 +5346,105 @@ mod tests {
             .unwrap();
     }
 
+    /// The Writable switch / config `readonly: true` also get DB-level read-only
+    /// (CYBERNEURA-DEV-1519), not only the agent.
+    #[tokio::test]
+    async fn test_switch_and_config_guards_enforce_sqlite_query_only() {
+        let pool = make_test_pool().await;
+        let registry = CancelRegistry::default();
+        let DbPool::Sqlite(raw) = &pool else {
+            unreachable!()
+        };
+        run_query(&pool, "CREATE TABLE t (id INTEGER)", 10, None, false, false)
+            .await
+            .unwrap();
+        for guard in [ReadonlyGuard::Switch, ReadonlyGuard::Config] {
+            let result =
+                run_query_cancellable(&pool, &registry, "c", "SELECT 1", 10, None, guard, false)
+                    .await
+                    .unwrap();
+            assert_eq!(result.row_count, 1);
+            // The connection the read ran on has query_only = 1 (one-connection test pool)
+            let err = sqlx::query("INSERT INTO t VALUES (1)")
+                .execute(raw)
+                .await
+                .unwrap_err()
+                .to_string()
+                .to_lowercase();
+            assert!(err.contains("readonly") || err.contains("read-only"), "{err}");
+            // The next writable run clears it
+            run_query_cancellable(
+                &pool,
+                &registry,
+                "c",
+                "INSERT INTO t VALUES (2)",
+                10,
+                None,
+                ReadonlyGuard::Off,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    /// A side-effecting function that the statement-level guard cannot see
+    /// (`SELECT nextval(...)`) is refused by PostgreSQL under the Writable switch
+    /// (CYBERNEURA-DEV-1519). Runs only with QUERYFOLIO_TEST_PG_URL.
+    #[tokio::test]
+    async fn test_switch_guard_runs_in_readonly_transaction_postgres() {
+        let Ok(url) = std::env::var("QUERYFOLIO_TEST_PG_URL") else {
+            return;
+        };
+        let raw = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let seq = format!("qf_dev1519_{}", std::process::id());
+        sqlx::query(AssertSqlSafe(format!("CREATE SEQUENCE {seq}")))
+            .execute(&raw)
+            .await
+            .unwrap();
+        let pool = DbPool::Postgres(raw.clone());
+        let registry = CancelRegistry::default();
+        let sql = format!("SELECT nextval('{seq}')");
+        let err = run_query_cancellable(
+            &pool,
+            &registry,
+            "pg",
+            &sql,
+            10,
+            None,
+            ReadonlyGuard::Switch,
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("read-only transaction"), "{err}");
+        // Plain reads still pass, and Writable ON runs the same statement
+        run_query_cancellable(
+            &pool,
+            &registry,
+            "pg",
+            "SELECT 1",
+            10,
+            None,
+            ReadonlyGuard::Switch,
+            false,
+        )
+        .await
+        .unwrap();
+        run_query_cancellable(&pool, &registry, "pg", &sql, 10, None, ReadonlyGuard::Off, false)
+            .await
+            .unwrap();
+        sqlx::query(AssertSqlSafe(format!("DROP SEQUENCE {seq}")))
+            .execute(&raw)
+            .await
+            .unwrap();
+    }
+
     /// Cell edits (run_statements) also clear any leftover query_only before writing.
     #[tokio::test]
     async fn test_run_statements_clears_agent_query_only() {
@@ -6545,6 +6797,60 @@ mod tests {
         let mut server: ServerConfig = serde_yaml::from_str(&yaml).unwrap();
         server.password = url_password(&url);
         check_manual_transaction(&server, &table).await;
+
+        // A guarded statement in a manual transaction runs in a read-only savepoint
+        // (CYBERNEURA-DEV-1519): `nextval` is refused, the transaction survives the error and
+        // can still write afterwards with the guard off
+        {
+            let manager = DbManager::default();
+            let id = manager.begin_transaction(&server).await.unwrap();
+            let seq = format!("{table}_seq");
+            sqlx::query(AssertSqlSafe(format!("CREATE SEQUENCE {seq}")))
+                .execute(&admin)
+                .await
+                .unwrap();
+            let tx = manager.transaction(&server.name).await.unwrap();
+            let guarded = |sql: String, guard: ReadonlyGuard| {
+                let tx = &tx;
+                let name = &server.name;
+                async move {
+                    run_query_in_transaction(
+                        tx,
+                        &CancelRegistry::default(),
+                        name,
+                        &sql,
+                        10,
+                        None,
+                        guard,
+                        false,
+                    )
+                    .await
+                }
+            };
+            for guard in [ReadonlyGuard::Switch, ReadonlyGuard::Config] {
+                let err = guarded(format!("SELECT nextval('{seq}')"), guard)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("read-only transaction"), "{err}");
+                guarded("SELECT 1".into(), guard).await.unwrap();
+            }
+            guarded(format!("UPDATE {table} SET v = 9 WHERE id = 1"), ReadonlyGuard::Off)
+                .await
+                .unwrap();
+            manager.end_transaction(&server.name, id, false).await.unwrap();
+            let last: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT last_value FROM {seq}"
+            )))
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+            assert_eq!(last, 1, "the sequence did not advance");
+            sqlx::query(AssertSqlSafe(format!("DROP SEQUENCE {seq}")))
+                .execute(&admin)
+                .await
+                .unwrap();
+        }
 
         // After an error PostgreSQL refuses the transaction's statements; ROLLBACK TO SAVEPOINT
         // still reaches it (the cancel target is not read per statement), and committing a
