@@ -37,7 +37,9 @@ const DEFAULT_SCHEMA: Record<string, string> = {
 /// (a table named `order`) are quoted too, with the same list as SQL completion.
 function isPlain(engine: NormalizedEngine, ident: string): boolean {
   const shape =
-    engine === "postgres" ? /^[a-z_][a-z0-9_$]*$/.test(ident) : /^[A-Za-z_][A-Za-z0-9_$]*$/.test(ident);
+    engine === "postgres"
+      ? /^[\u0061-\u007a_][\u0061-\u007a\u0030-\u0039_$]*$/.test(ident)
+      : /^[\u0041-\u005a\u0061-\u007a_][\u0041-\u005a\u0061-\u007a\u0030-\u0039_$]*$/.test(ident);
   return shape && !RESERVED_WORDS.has(ident.toLowerCase());
 }
 
