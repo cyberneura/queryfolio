@@ -2345,6 +2345,9 @@ async fn run_query_readonly_savepoint(
     applied_limit: Option<u64>,
     started: Instant,
 ) -> Result<QueryResult, AppError> {
+    use sqlx_core::transaction::TransactionManager;
+    // sqlx names the savepoint after the depth it starts at (`_sqlx_savepoint_<depth>`)
+    let depth = <sqlx::postgres::PgTransactionManager as TransactionManager>::get_transaction_depth(c);
     let mut savepoint = c.begin().await?;
     // On failure the dropped Transaction queues the ROLLBACK TO SAVEPOINT
     (&mut *savepoint)
@@ -2361,8 +2364,21 @@ async fn run_query_readonly_savepoint(
     // Unlike run_query_readonly, a failed rollback is reported: the user's transaction goes on
     // and must not be left read-only (or in an unknown state) without the user knowing
     let rolled_back = savepoint.rollback().await;
+    // sqlx's rollback only sends ROLLBACK TO SAVEPOINT, which keeps the savepoint open on the
+    // server; without a RELEASE every guarded statement would nest one more subtransaction
+    // until the user's transaction ends. sqlx's depth is already back to `depth`, so releasing
+    // it by name keeps the bookkeeping in step. (A dropped future only queues the rollback and
+    // leaves that one savepoint behind; the setting it carried is undone either way.)
+    let released = match rolled_back {
+        Ok(()) => c
+            .execute(AssertSqlSafe(format!("RELEASE SAVEPOINT _sqlx_savepoint_{depth}")))
+            .await
+            .map(|_| ())
+            .map_err(AppError::from),
+        Err(e) => Err(AppError::from(e)),
+    };
     let result = result?;
-    rolled_back?;
+    released?;
     Ok(result)
 }
 
@@ -6838,6 +6854,13 @@ mod tests {
             guarded(format!("UPDATE {table} SET v = 9 WHERE id = 1"), ReadonlyGuard::Off)
                 .await
                 .unwrap();
+            // Each guarded run released its savepoint: none is left to release (this fails
+            // the transaction, so it goes last before the rollback)
+            let err = guarded("RELEASE SAVEPOINT _sqlx_savepoint_1".into(), ReadonlyGuard::Off)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("does not exist"), "{err}");
             manager.end_transaction(&server.name, id, false).await.unwrap();
             let last: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT last_value FROM {seq}"
