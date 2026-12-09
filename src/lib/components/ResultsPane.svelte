@@ -1795,6 +1795,9 @@
       : [];
     if (rowIndex === undefined) {
       if (fromRange.length > 0) return fromRange;
+      // A column selection is the current selection: do not fall back to the cell that
+      // was inspected before it (that row is not what the user has selected now)
+      if (selection?.mode === "col") return [];
       return selectedCell && selectedCell.tabId === tab.id
         ? [selectedCell.rowIndex]
         : [];
