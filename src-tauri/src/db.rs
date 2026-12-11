@@ -2421,6 +2421,22 @@ async fn run_query_readonly_savepoint(
 }
 
 /// Runs one statement on an acquired target (connection or transaction).
+/// Result of a statement that returned no rows: only the affected row count.
+fn affected_rows_result(affected: u64, started: Instant) -> QueryResult {
+    QueryResult {
+        binary_columns: Vec::new(),
+        key_unsafe_columns: Vec::new(),
+        columns: vec![],
+        rows: vec![],
+        row_count: 0,
+        affected_rows: Some(affected),
+        truncated: false,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        applied_limit: None,
+        switched_schema: None,
+    }
+}
+
 async fn run_query_with(
     mut exec: DbExec<'_>,
     sql: &str,
@@ -2428,44 +2444,65 @@ async fn run_query_with(
     applied_limit: Option<u64>,
     started: Instant,
 ) -> Result<QueryResult, AppError> {
-    if !is_fetch_statement(sql) && !contains_returning(sql) {
-        let affected = match &mut exec {
-            DbExec::MySql(c) => (&mut **c)
+    // Statements whose leading keyword is not a read keyword (ALTER / CREATE / SET / CHECK TABLE
+    // ...) are sent as raw SQL (MySQL text protocol / PostgreSQL simple query), since not
+    // every statement can be prepared. They used to go through `execute()`, which keeps only
+    // the affected row count and throws away any result set, so statements that return one
+    // (MySQL `ALTER USER ... IDENTIFIED BY RANDOM PASSWORD` shows the generated password only
+    // once, `CHECK TABLE`, `OPTIMIZE TABLE`, ...) showed nothing (CYBERNEURA-DEV-1537).
+    // `fetch_many` is what `execute()` is built on, so the statement runs exactly as before;
+    // the rows are just no longer dropped. Read statements keep the prepared path.
+    let fetch = is_fetch_statement(sql) || contains_returning(sql);
+
+    // PostgreSQL keeps `execute()`: rows of a simple query carry unresolved type OIDs for
+    // non-built-in types (enum / domain / extension types), and `PgTypeInfo::kind()` panics
+    // on those in pg_value_to_json / pg_column_is_key_unsafe; a BINARY cursor's FETCH would
+    // also be decoded as text. PostgreSQL statements that return rows (`... RETURNING`) are
+    // already on the fetch path.
+    if !fetch {
+        if let DbExec::Postgres(c) = &mut exec {
+            let affected = (&mut **c)
                 .execute(AssertSqlSafe(sql))
                 .await?
-                .rows_affected(),
-            DbExec::Postgres(c) => (&mut **c)
-                .execute(AssertSqlSafe(sql))
-                .await?
-                .rows_affected(),
-            DbExec::Sqlite(c) => (&mut **c)
-                .execute(AssertSqlSafe(sql))
-                .await?
-                .rows_affected(),
-        };
-        return Ok(QueryResult {
-            binary_columns: Vec::new(),
-            key_unsafe_columns: Vec::new(),
-            columns: vec![],
-            rows: vec![],
-            row_count: 0,
-            affected_rows: Some(affected),
-            truncated: false,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            applied_limit: None,
-            switched_schema: None,
-        });
+                .rows_affected();
+            return Ok(affected_rows_result(affected, started));
+        }
     }
 
+    // Collects rows from a `fetch_many` stream and sums the affected row counts.
+    // The read path stops at max_rows (no need to read the rest of a large SELECT); the
+    // execute path drains the stream so the statement completes and the count is whole.
     macro_rules! fetch_rows {
         ($pool:expr, $to_json:ident, $is_blob:expr, $is_key_unsafe:expr) => {{
-            let mut stream = sqlx::query(AssertSqlSafe(sql)).fetch($pool);
+            let mut stream = if fetch {
+                $pool.fetch_many(sqlx::query(AssertSqlSafe(sql)))
+            } else {
+                $pool.fetch_many(AssertSqlSafe(sql))
+            };
             let mut columns: Vec<String> = vec![];
             let mut rows: Vec<Vec<serde_json::Value>> = vec![];
             let mut truncated = false;
+            let mut affected: u64 = 0;
+            // Execute path only: a script (both guards off) can return several result sets
+            // with different columns. Only the first one that has rows is shown (an empty
+            // result set carries no columns here, so it cannot be told from a write); rows of
+            // later ones would not line up with its columns. The affected row counts of the
+            // script are not shown once rows are (QueryResult shows one or the other)
+            let mut first_result_done = false;
             let mut binary_columns: Vec<usize> = vec![];
             let mut key_unsafe_columns: Vec<usize> = vec![];
-            while let Some(row) = stream.try_next().await? {
+            while let Some(step) = stream.try_next().await? {
+                let row = match step {
+                    sqlx::Either::Left(done) => {
+                        affected += done.rows_affected();
+                        if !columns.is_empty() {
+                            first_result_done = true;
+                        }
+                        continue;
+                    }
+                    sqlx::Either::Right(_) if !fetch && first_result_done => continue,
+                    sqlx::Either::Right(row) => row,
+                };
                 if columns.is_empty() {
                     columns = row
                         .columns()
@@ -2475,7 +2512,10 @@ async fn run_query_with(
                 }
                 if rows.len() >= max_rows {
                     truncated = true;
-                    break;
+                    if fetch {
+                        break;
+                    }
+                    continue;
                 }
                 let values = (0..row.columns().len())
                     .map(|i| {
@@ -2498,30 +2538,38 @@ async fn run_query_with(
                 }
             }
             key_unsafe_columns.sort_unstable();
-            (columns, rows, truncated, binary_columns, key_unsafe_columns)
+            (
+                columns,
+                rows,
+                truncated,
+                binary_columns,
+                key_unsafe_columns,
+                affected,
+            )
         }};
     }
 
-    let (mut columns, rows, truncated, binary_columns, key_unsafe_columns) = match &mut exec {
-        DbExec::MySql(c) => fetch_rows!(
-            &mut **c,
-            mysql_value_to_json,
-            mysql_column_is_binary,
-            mysql_column_is_key_unsafe
-        ),
-        DbExec::Postgres(c) => fetch_rows!(
-            &mut **c,
-            pg_value_to_json,
-            pg_column_is_binary,
-            pg_column_is_key_unsafe
-        ),
-        DbExec::Sqlite(c) => fetch_rows!(
-            &mut **c,
-            sqlite_value_to_json,
-            sqlite_value_is_blob,
-            sqlite_value_is_key_unsafe
-        ),
-    };
+    let (mut columns, rows, truncated, binary_columns, key_unsafe_columns, affected) =
+        match &mut exec {
+            DbExec::MySql(c) => fetch_rows!(
+                &mut **c,
+                mysql_value_to_json,
+                mysql_column_is_binary,
+                mysql_column_is_key_unsafe
+            ),
+            DbExec::Postgres(c) => fetch_rows!(
+                &mut **c,
+                pg_value_to_json,
+                pg_column_is_binary,
+                pg_column_is_key_unsafe
+            ),
+            DbExec::Sqlite(c) => fetch_rows!(
+                &mut **c,
+                sqlite_value_to_json,
+                sqlite_value_is_blob,
+                sqlite_value_is_key_unsafe
+            ),
+        };
 
     // So that column headers can be shown even for 0-row results, supplement column info by
     // preparing the statement (sqlx 0.9 hides `describe` behind its macros-only `offline`
@@ -2531,8 +2579,15 @@ async fn run_query_with(
     // would still report the old names. The old `describe` always prepared a fresh statement,
     // so drop the connection's statement cache first. PostgreSQL's `describe` already went
     // through the cache, so it is unchanged.
+    // A statement that returned no rows on the execute path is reported as the affected
+    // row count, as before (it must not be prepared here: preparing DDL is pointless and
+    // some statements cannot be prepared at all)
+    if !fetch && columns.is_empty() {
+        return Ok(affected_rows_result(affected, started));
+    }
+
     // It can fail for statements that cannot be prepared, such as SHOW, so the error is ignored.
-    if columns.is_empty() {
+    if fetch && columns.is_empty() {
         let prepared: Result<Vec<String>, sqlx::Error> = match &mut exec {
             DbExec::MySql(c) => match c.clear_cached_statements().await {
                 Ok(()) => (&mut **c)
@@ -5092,6 +5147,171 @@ mod tests {
         assert!(new_flag.load(Ordering::SeqCst));
         drop(new_guard);
         assert!(!registry.is_running("conn-a"));
+    }
+
+    /// A statement on the execute path (leading keyword is not a read keyword) that returns a
+    /// result set shows its rows instead of only the affected row count (CYBERNEURA-DEV-1537;
+    /// e.g. MySQL `ALTER USER ... IDENTIFIED BY RANDOM PASSWORD`). SQLite has no such single
+    /// statement, so a script that starts with a write is used (both guards off).
+    #[tokio::test]
+    async fn test_execute_path_returns_result_set_sqlite() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(":memory:")
+                    .in_memory(true),
+            )
+            .await
+            .unwrap();
+        let pool = DbPool::Sqlite(pool);
+
+        // Without rows the result stays the affected row count
+        let result = run_query(
+            &pool,
+            "CREATE TABLE t (id INTEGER, name TEXT)",
+            10,
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.affected_rows, Some(0));
+        assert!(result.columns.is_empty());
+        let result = run_query(
+            &pool,
+            "INSERT INTO t VALUES (1, 'alice'), (2, 'bob'), (3, 'carol')",
+            10,
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.affected_rows, Some(3));
+
+        // Rows returned on the execute path are shown
+        let result = run_query(
+            &pool,
+            "UPDATE t SET name = upper(name) WHERE id = 1; SELECT id, name FROM t ORDER BY id",
+            10,
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.affected_rows, None);
+        assert_eq!(result.columns, vec!["id", "name"]);
+        assert_eq!(result.row_count, 3);
+        assert_eq!(
+            result.rows[0],
+            vec![serde_json::json!(1), serde_json::json!("ALICE")]
+        );
+        assert!(!result.truncated);
+        assert_eq!(result.applied_limit, None);
+
+        // max_rows cuts the display but the rest of the script still runs
+        let result = run_query(
+            &pool,
+            "UPDATE t SET name = 'x' WHERE id = 3; SELECT id FROM t ORDER BY id; \
+             UPDATE t SET name = 'y' WHERE id = 2",
+            1,
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.row_count, 1);
+        assert!(result.truncated);
+        let result = run_query(
+            &pool,
+            "SELECT name FROM t WHERE id = 2",
+            10,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.rows[0][0], serde_json::json!("y"));
+
+        // Only the first result set is shown (a later one has other columns)
+        let result = run_query(
+            &pool,
+            "DELETE FROM t WHERE id = 99; SELECT id FROM t WHERE id = 1; \
+             SELECT name, id, 'z' AS z FROM t",
+            10,
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.columns, vec!["id"]);
+        assert_eq!(result.row_count, 1);
+        assert_eq!(result.rows[0], vec![serde_json::json!(1)]);
+    }
+
+    /// PostgreSQL stays on `execute()` for the execute path (unresolved user-defined types in
+    /// simple-query rows would panic in the decoders): only the affected row count comes
+    /// back, even for an enum column. Runs only with QUERYFOLIO_TEST_PG_URL.
+    #[tokio::test]
+    async fn test_execute_path_postgres_keeps_affected_rows() {
+        let Ok(url) = std::env::var("QUERYFOLIO_TEST_PG_URL") else {
+            return;
+        };
+        let raw = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let pool = DbPool::Postgres(raw);
+        let result = run_query(
+            &pool,
+            "CREATE TYPE pg_temp.qf_1537_mood AS ENUM ('ok'); \
+             CREATE TEMP TABLE qf_1537 (m pg_temp.qf_1537_mood); \
+             INSERT INTO qf_1537 VALUES ('ok'); SELECT m FROM qf_1537",
+            10,
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(result.affected_rows.is_some());
+        assert!(result.columns.is_empty());
+        assert!(result.rows.is_empty());
+    }
+
+    /// MySQL: a single administrative statement that returns a result set (`CHECK TABLE`,
+    /// like `ALTER USER ... RANDOM PASSWORD`) shows it. Runs only with QUERYFOLIO_TEST_MYSQL_URL.
+    #[tokio::test]
+    async fn test_execute_path_returns_result_set_mysql() {
+        let Ok(url) = std::env::var("QUERYFOLIO_TEST_MYSQL_URL") else {
+            return;
+        };
+        let raw = MySqlPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let pool = DbPool::MySql(raw);
+        run_query(&pool, "CREATE TABLE qf_1537 (a INT)", 10, None, false, true)
+            .await
+            .unwrap();
+        let result = run_query(&pool, "CHECK TABLE qf_1537", 10, None, false, true).await;
+        run_query(&pool, "DROP TABLE qf_1537", 10, None, false, true)
+            .await
+            .unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.affected_rows, None);
+        assert_eq!(result.columns, vec!["Table", "Op", "Msg_type", "Msg_text"]);
+        assert_eq!(result.row_count, 1);
+        assert_eq!(result.rows[0][1], serde_json::json!("check"));
+        assert_eq!(result.rows[0][2], serde_json::json!("status"));
     }
 
     #[tokio::test]
