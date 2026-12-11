@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { imeGuard } from "$lib/imeGuard";
   import { onMount } from "svelte";
   import { getAboutInfo, type AboutInfo } from "$lib/api";
   import { builtLine } from "$lib/built";
@@ -50,7 +51,8 @@
   // Opened from the native menu, so it can overlap another modal. Escape closes only this one
   // (same handling as LicensesModal)
   const onWindowKeydown = (e: KeyboardEvent) => {
-    if (e.key === "Escape") {
+    // A capture listener on window: Escape that cancels a conversion in the editor reaches it
+    if (e.key === "Escape" && !imeGuard.isImeKey(e)) {
       e.preventDefault();
       e.stopPropagation();
       onClose();

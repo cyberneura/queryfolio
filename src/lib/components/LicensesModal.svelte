@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { imeGuard } from "$lib/imeGuard";
   import { onMount } from "svelte";
   import { getThirdPartyNotices } from "$lib/api";
 
@@ -23,7 +24,8 @@
   // Escape should close only this modal, so catch it first in the capture phase and do not
   // let it reach the modal below (and CodeMirror)
   const onWindowKeydown = (e: KeyboardEvent) => {
-    if (e.key === "Escape") {
+    // A capture listener on window: Escape that cancels a conversion in the editor reaches it
+    if (e.key === "Escape" && !imeGuard.isImeKey(e)) {
       e.preventDefault();
       e.stopPropagation();
       onClose();
