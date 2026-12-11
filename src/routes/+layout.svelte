@@ -4,6 +4,7 @@
   import { Toaster } from "svelte-sonner";
   import { isReloadShortcut } from "$lib/reloadGuard";
   import { isExternalFileDrag } from "$lib/fileDrag";
+  import { imeGuard } from "$lib/imeGuard";
 
   let { children } = $props();
 
@@ -22,6 +23,24 @@
     window.addEventListener("keydown", suppressReload, { capture: true });
     return () => {
       window.removeEventListener("keydown", suppressReload, { capture: true });
+    };
+  });
+
+  /// Keys the IME is processing (the Enter that confirms a Japanese conversion) never reach the
+  /// app's handlers: one place covers every text field, including ones added later. The capture
+  /// listener on window runs before element handlers and the bubble-phase `<svelte:window>`
+  /// handlers; keys for a CodeMirror editor pass on to it and stop at document afterwards.
+  onMount(() => {
+    const onCompositionEnd = (e: CompositionEvent) => imeGuard.compositionEnd(e);
+    const blockKeydown = (e: KeyboardEvent) => imeGuard.blockKeydown(e);
+    const stopAfterEditor = (e: KeyboardEvent) => imeGuard.stopKeydownAfterEditor(e);
+    window.addEventListener("compositionend", onCompositionEnd, { capture: true });
+    window.addEventListener("keydown", blockKeydown, { capture: true });
+    document.addEventListener("keydown", stopAfterEditor);
+    return () => {
+      window.removeEventListener("compositionend", onCompositionEnd, { capture: true });
+      window.removeEventListener("keydown", blockKeydown, { capture: true });
+      document.removeEventListener("keydown", stopAfterEditor);
     };
   });
 
