@@ -1,7 +1,8 @@
 //! Server process list (the PROCESS LIST pane, CYBERNEURA-DEV-1144).
 //!
-//! - MySQL: `SHOW FULL PROCESSLIST`
-//! - PostgreSQL: `pg_stat_activity`
+//! - MySQL: `SHOW FULL PROCESSLIST`, plus `performance_schema.data_lock_waits` for who waits on
+//!   whom (when it can be read)
+//! - PostgreSQL: `pg_stat_activity`, with `pg_blocking_pids()` for sessions waiting on a lock
 //!
 //! Fetched on a pooled connection that is not registered with `QueryRuns`, so it works while a
 //! query is running on the same connection (the running query holds one of the pool's
@@ -42,6 +43,12 @@ pub struct ProcessInfo {
     /// Whether the process is not using the server (MySQL Sleep / Daemon / Binlog Dump,
     /// PostgreSQL idle and background processes). The pane hides these by default
     pub idle: bool,
+    /// Ids of the sessions this one is waiting on for a lock (CYBERNEURA-DEV-1539): the holders,
+    /// and on PostgreSQL also sessions queued ahead of it for a conflicting lock. Empty when it
+    /// is not waiting, and when the server does not tell (MySQL without a readable
+    /// performance_schema, MariaDB). An id may not be in the list: the session that fetched the
+    /// list is left out, and "0" is a PostgreSQL prepared transaction (no session to point at)
+    pub blocked_by: Vec<String>,
     /// All columns as returned by the server, for the detail view
     pub fields: Vec<ProcessField>,
 }
@@ -80,8 +87,25 @@ async fn fetch_mysql(pool: &sqlx::MySqlPool) -> Result<Vec<ProcessInfo>, AppErro
     let rows = (&mut *conn)
         .fetch_all(sqlx::raw_sql("SHOW FULL PROCESSLIST"))
         .await?;
+    // Who waits on whom. Best effort: an error here (MySQL 5.7, MariaDB, no privilege on
+    // performance_schema) leaves the list as it was before this existed
+    let waits = match (&mut *conn)
+        .fetch_all(sqlx::raw_sql(MYSQL_LOCK_WAITS_SQL))
+        .await
+    {
+        Ok(rows) => rows
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    json_to_text(mysql_value_to_json(row, 0))?,
+                    json_to_text(mysql_value_to_json(row, 1))?,
+                ))
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
     let own_id = own_id.to_string();
-    Ok(rows
+    let mut processes: Vec<ProcessInfo> = rows
         .iter()
         .map(|row| {
             let fields = (0..row.len())
@@ -93,7 +117,53 @@ async fn fetch_mysql(pool: &sqlx::MySqlPool) -> Result<Vec<ProcessInfo>, AppErro
             mysql_process(fields)
         })
         .filter(|p| p.id != own_id)
-        .collect())
+        .collect();
+    apply_lock_waits(&mut processes, &waits);
+    Ok(processes)
+}
+
+/// InnoDB row lock waits as (waiting PROCESSLIST_ID, blocking PROCESSLIST_ID), MySQL 8.0+.
+/// One row per pair of locks, so a pair of sessions can repeat. Metadata lock waits
+/// ("Waiting for table metadata lock") are not in this table. CAST to CHAR so the ids arrive as
+/// text whatever the integer type
+const MYSQL_LOCK_WAITS_SQL: &str = "SELECT CAST(r.PROCESSLIST_ID AS CHAR), \
+     CAST(b.PROCESSLIST_ID AS CHAR) \
+     FROM performance_schema.data_lock_waits w \
+     JOIN performance_schema.threads r ON r.THREAD_ID = w.REQUESTING_THREAD_ID \
+     JOIN performance_schema.threads b ON b.THREAD_ID = w.BLOCKING_THREAD_ID \
+     WHERE r.PROCESSLIST_ID IS NOT NULL AND b.PROCESSLIST_ID IS NOT NULL";
+
+/// Fills `blocked_by` from (waiting id, blocking id) pairs.
+fn apply_lock_waits(processes: &mut [ProcessInfo], waits: &[(String, String)]) {
+    // Grouped once: under contention the table has a row per pair of locks
+    let mut by_waiting: std::collections::HashMap<&str, Vec<&str>> =
+        std::collections::HashMap::new();
+    for (waiting, blocking) in waits {
+        by_waiting.entry(waiting).or_default().push(blocking);
+    }
+    for p in processes.iter_mut() {
+        p.blocked_by = match by_waiting.get(p.id.as_str()) {
+            Some(ids) => blocker_ids(ids.iter().copied(), &p.id),
+            None => Vec::new(),
+        };
+    }
+}
+
+/// The distinct blocker ids, in the order given. Leaves out the session itself and anything that
+/// is not a number. 0 stays: `pg_blocking_pids` reports a prepared transaction that way, and a
+/// wait with no blocker shown would read as "nobody to stop".
+fn blocker_ids<'a>(ids: impl Iterator<Item = &'a str>, own: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        let id = id.trim();
+        if id == own || id.parse::<u64>().is_err() {
+            continue;
+        }
+        if !out.iter().any(|x| x == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
 }
 
 /// What to do to another session from the PROCESS LIST pane (CYBERNEURA-DEV-1399).
@@ -186,6 +256,7 @@ fn mysql_process(fields: Vec<ProcessField>) -> ProcessInfo {
         info: get("Info"),
         command,
         idle,
+        blocked_by: Vec::new(),
         fields,
     }
 }
@@ -200,7 +271,10 @@ fn mysql_command_is_idle(command: &str) -> bool {
 
 /// Seconds in the current state: since the statement started for active sessions, since the
 /// last state change otherwise. Casts keep the column types the same on every version
-/// (EXTRACT returns numeric from PG 14, double precision before)
+/// (EXTRACT returns numeric from PG 14, double precision before).
+///
+/// `blocked_by`: pg_blocking_pids (9.6+) takes the lock manager's locks while it runs, so it is
+/// only called for sessions that are waiting on a lock.
 const PG_ACTIVITY_SQL: &str = "SELECT pid::bigint AS pid, \
      usename::text AS usename, \
      CASE WHEN client_addr IS NULL THEN NULL \
@@ -218,7 +292,9 @@ const PG_ACTIVITY_SQL: &str = "SELECT pid::bigint AS pid, \
      backend_start::text AS backend_start, \
      xact_start::text AS xact_start, \
      query_start::text AS query_start, \
-     state_change::text AS state_change \
+     state_change::text AS state_change, \
+     CASE WHEN wait_event_type = 'Lock' \
+          THEN pg_catalog.array_to_string(pg_catalog.pg_blocking_pids(pid), ',') END AS blocked_by \
      FROM pg_stat_activity \
      WHERE pid <> pg_backend_pid()";
 
@@ -263,6 +339,9 @@ fn pg_process(fields: Vec<ProcessField>) -> ProcessInfo {
         state: get("wait_event"),
         info: get("query").filter(|q| !q.is_empty()),
         idle,
+        blocked_by: get("blocked_by")
+            .map(|list| blocker_ids(list.split(','), &get("pid").unwrap_or_default()))
+            .unwrap_or_default(),
         fields,
     }
 }
@@ -392,6 +471,55 @@ mod tests {
         assert_eq!(p.state.as_deref(), Some("Lock: transactionid"));
         assert_eq!(p.info.as_deref(), Some("UPDATE t SET x = 1"));
         assert!(!p.idle);
+    }
+
+    #[test]
+    fn test_pg_blocked_by_is_read_from_the_column() {
+        let waiting = |blocked_by: Option<&str>| {
+            pg_process(fields(&[
+                ("pid", Some("205")),
+                ("state", Some("active")),
+                ("wait_event", Some("Lock: transactionid")),
+                ("blocked_by", blocked_by),
+            ]))
+            .blocked_by
+        };
+        assert_eq!(waiting(Some("101")), vec!["101"]);
+        // Parallel workers repeat a pid; 0 is a prepared transaction; never the session itself
+        assert_eq!(
+            waiting(Some("101,101,0,311,205,x")),
+            vec!["101", "0", "311"]
+        );
+        assert!(waiting(Some("")).is_empty());
+        assert!(waiting(None).is_empty());
+        // A server that does not return the column at all
+        let p = pg_process(fields(&[("pid", Some("1")), ("state", Some("active"))]));
+        assert!(p.blocked_by.is_empty());
+    }
+
+    #[test]
+    fn test_mysql_lock_waits_fill_blocked_by() {
+        let mut processes = vec![
+            mysql_row("101", "Sleep", "40", None),
+            mysql_row("205", "Query", "12", Some("UPDATE orders SET x = 1")),
+            mysql_row("311", "Query", "3", Some("SELECT 1 FOR UPDATE")),
+        ];
+        let pair = |w: &str, b: &str| (w.to_string(), b.to_string());
+        // One row per pair of locks: the same pair of sessions repeats
+        let waits = [
+            pair("205", "101"),
+            pair("205", "101"),
+            pair("311", "101"),
+            pair("311", "205"),
+            pair("999", "101"),
+        ];
+        apply_lock_waits(&mut processes, &waits);
+        assert!(processes[0].blocked_by.is_empty());
+        assert_eq!(processes[1].blocked_by, vec!["101"]);
+        assert_eq!(processes[2].blocked_by, vec!["101", "205"]);
+        // Nothing readable (5.7, MariaDB, no privilege): the list is what it was
+        apply_lock_waits(&mut processes, &[]);
+        assert!(processes.iter().all(|p| p.blocked_by.is_empty()));
     }
 
     #[test]
@@ -540,6 +668,81 @@ mod tests {
         sleeping.await.unwrap().unwrap();
     }
 
+    /// A session waiting for a row lock names the session that holds it
+    /// (QUERYFOLIO_TEST_PG_URL, skipped otherwise).
+    #[tokio::test]
+    async fn test_blocked_by_against_postgres() {
+        use sqlx::Connection;
+        let Ok(url) = std::env::var("QUERYFOLIO_TEST_PG_URL") else {
+            return;
+        };
+        let table = format!("qf_blocked_{}", unique_marker().replace('-', "_"));
+        let mut holder = sqlx::PgConnection::connect(&url).await.unwrap();
+        let mut waiter = sqlx::PgConnection::connect(&url).await.unwrap();
+        let create = format!("CREATE TABLE {table} (id int PRIMARY KEY, x int)");
+        sqlx::query(AssertSqlSafe(create.as_str()))
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let insert = format!("INSERT INTO {table} VALUES (1, 0)");
+        sqlx::query(AssertSqlSafe(insert.as_str()))
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut holder)
+            .await
+            .unwrap();
+        let update = format!("UPDATE {table} SET x = x + 1 WHERE id = 1");
+        sqlx::query("BEGIN").execute(&mut holder).await.unwrap();
+        sqlx::query(AssertSqlSafe(update.as_str()))
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let blocked_sql = update.clone();
+        let waiting = tokio::spawn(async move {
+            sqlx::query(AssertSqlSafe(blocked_sql.as_str()))
+                .execute(&mut waiter)
+                .await
+        });
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .unwrap();
+        let db = DbPool::Postgres(pool);
+        let mut found = None;
+        for _ in 0..50 {
+            let processes = fetch_processes(&db).await.unwrap();
+            found = processes.into_iter().find(|p| {
+                !p.blocked_by.is_empty() && p.info.as_deref().is_some_and(|q| q.contains(&table))
+            });
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let blocked = found.expect("the waiting session should name its blocker");
+        assert_eq!(blocked.blocked_by, vec![holder_pid.to_string()]);
+        // The holder itself waits on nobody
+        let processes = fetch_processes(&db).await.unwrap();
+        let holder_row = processes
+            .iter()
+            .find(|p| p.id == holder_pid.to_string())
+            .expect("the holder should be listed");
+        assert!(holder_row.blocked_by.is_empty());
+        assert!(!holder_row.idle, "idle in transaction stays visible");
+
+        sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+        waiting.await.unwrap().unwrap();
+        let drop = format!("DROP TABLE {table}");
+        sqlx::query(AssertSqlSafe(drop.as_str()))
+            .execute(&mut holder)
+            .await
+            .unwrap();
+    }
+
     /// Runs against a real MySQL when QUERYFOLIO_TEST_MYSQL_URL is set (skipped otherwise).
     #[tokio::test]
     async fn test_fetch_processes_against_mysql() {
@@ -573,6 +776,78 @@ mod tests {
             .iter()
             .any(|p| p.info.as_deref() == Some("SHOW FULL PROCESSLIST")));
         sleeping.await.unwrap().unwrap();
+    }
+
+    /// A session waiting for an InnoDB row lock names the session that holds it, MySQL 8.0+
+    /// (QUERYFOLIO_TEST_MYSQL_URL, skipped otherwise; the account must be able to read
+    /// performance_schema and create a table in the default database).
+    #[tokio::test]
+    async fn test_blocked_by_against_mysql() {
+        use sqlx::Connection;
+        let Ok(url) = std::env::var("QUERYFOLIO_TEST_MYSQL_URL") else {
+            return;
+        };
+        let table = format!("qf_blocked_{}", unique_marker().replace('-', "_"));
+        let mut holder = sqlx::MySqlConnection::connect(&url).await.unwrap();
+        let mut waiter = sqlx::MySqlConnection::connect(&url).await.unwrap();
+        let create = format!("CREATE TABLE {table} (id int PRIMARY KEY, x int) ENGINE=InnoDB");
+        (&mut holder)
+            .execute(sqlx::raw_sql(AssertSqlSafe(create)))
+            .await
+            .unwrap();
+        (&mut holder)
+            .execute(sqlx::raw_sql(AssertSqlSafe(format!(
+                "INSERT INTO {table} VALUES (1, 0)"
+            ))))
+            .await
+            .unwrap();
+        let row = sqlx::query("SELECT CAST(CONNECTION_ID() AS CHAR)")
+            .fetch_one(&mut holder)
+            .await
+            .unwrap();
+        let holder_id = json_to_text(mysql_value_to_json(&row, 0)).unwrap();
+        let update = format!("UPDATE {table} SET x = x + 1 WHERE id = 1");
+        (&mut holder)
+            .execute(sqlx::raw_sql("START TRANSACTION"))
+            .await
+            .unwrap();
+        (&mut holder)
+            .execute(sqlx::raw_sql(AssertSqlSafe(update.clone())))
+            .await
+            .unwrap();
+        let blocked_sql = update.clone();
+        let waiting = tokio::spawn(async move {
+            (&mut waiter)
+                .execute(sqlx::raw_sql(AssertSqlSafe(blocked_sql)))
+                .await
+        });
+
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .unwrap();
+        let db = DbPool::MySql(pool);
+        let mut found = None;
+        for _ in 0..50 {
+            let processes = fetch_processes(&db).await.unwrap();
+            found = processes.into_iter().find(|p| !p.blocked_by.is_empty());
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        (&mut holder)
+            .execute(sqlx::raw_sql("ROLLBACK"))
+            .await
+            .unwrap();
+        let _ = waiting.await.unwrap();
+        (&mut holder)
+            .execute(sqlx::raw_sql(AssertSqlSafe(format!("DROP TABLE {table}"))))
+            .await
+            .unwrap();
+        let blocked = found.expect("the waiting session should name its blocker");
+        assert_eq!(blocked.blocked_by, vec![holder_id]);
     }
 
     fn unique_marker() -> String {

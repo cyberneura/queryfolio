@@ -15,6 +15,7 @@ function proc(over: Partial<ProcessInfo> & { extra?: Record<string, string | nul
     state: null,
     info: "SELECT pg_sleep(30)",
     idle: false,
+    blocked_by: [],
     fields: Object.entries(extra).map(([name, value]) => ({ name, value })),
     ...rest,
   };
