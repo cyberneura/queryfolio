@@ -389,6 +389,9 @@ export interface ProcessInfo {
   info: string | null;
   /// Not using the server (Sleep / idle / background). Hidden by default
   idle: boolean;
+  /// Ids of the sessions this one is waiting on for a lock (empty when not waiting, or when the
+  /// server does not tell). An id may not be in the list
+  blocked_by: string[];
   fields: ProcessField[];
 }
 

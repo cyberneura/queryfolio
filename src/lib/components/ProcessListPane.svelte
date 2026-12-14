@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import { writeText } from "@tauri-apps/plugin-clipboard-manager";
   import * as api from "$lib/api";
   import appStore from "$lib/stores/app.svelte";
   import { mysqlKillMayDamageTable, targetChangedReason } from "$lib/processSignal";
   import { liveElapsedSecs } from "$lib/processElapsed";
+  import { blockedByLabel, blockerText, blockingMap, visibleProcesses } from "$lib/processBlocking";
 
   interface Props {
     /// The connection whose server processes are listed (null = none selected)
@@ -62,9 +63,9 @@
       null,
   );
   const supported = $derived(capabilities?.supports_process_list === true);
-  const visible = $derived(
-    showIdle ? processes : processes.filter((p) => !p.idle),
-  );
+  /// Who blocks whom (CYBERNEURA-DEV-1539): blocker id -> ids of the sessions waiting on it
+  const blocking = $derived(blockingMap(processes));
+  const visible = $derived(visibleProcesses(processes, showIdle, blocking));
   const activeCount = $derived(processes.filter((p) => !p.idle).length);
   const selected = $derived(
     processes.find((p) => p.id === selectedId) ?? null,
@@ -292,6 +293,15 @@
     return "text-zinc-300";
   }
 
+  /// Shows another process's details and brings its row into view (from the lock links)
+  async function selectProcess(id: string) {
+    selectedId = id;
+    await tick();
+    document
+      .querySelector(`[data-process-id="${CSS.escape(id)}"]`)
+      ?.scrollIntoView({ block: "nearest" });
+  }
+
   async function copyStatement(text: string) {
     await writeText(text);
     copied = true;
@@ -439,6 +449,7 @@
             : ''} {process.idle ? 'opacity-60' : ''}"
           aria-pressed={selectedId === process.id}
           data-annotate="item-process"
+          data-process-id={process.id}
           onclick={() => {
             selectedId = selectedId === process.id ? null : process.id;
           }}
@@ -452,6 +463,27 @@
             <span class="truncate text-zinc-300">{process.command ?? "-"}</span>
             {#if process.state}
               <span class="truncate text-amber-300/80">{process.state}</span>
+            {/if}
+            {#if blockedByLabel(process)}
+              <span
+                class="shrink-0 rounded bg-red-500/15 px-1 text-red-300"
+                title="Waiting for a lock: {process.blocked_by.map(blockerText).join(', ')}"
+                data-annotate="text-process-blocked-by"
+              >
+                {blockedByLabel(process)}
+              </span>
+            {/if}
+            {#if blocking.has(process.id)}
+              <span
+                class="shrink-0 rounded bg-amber-500/15 px-1 text-amber-300"
+                title="Sessions waiting behind this one for a lock: {blocking
+                  .get(process.id)
+                  ?.map(blockerText)
+                  .join(', ')}"
+                data-annotate="text-process-blocking"
+              >
+                blocking {blocking.get(process.id)?.length}
+              </span>
             {/if}
             <span class="ml-auto shrink-0 truncate text-zinc-500">
               {process.user ?? ""}{process.db ? `@${process.db}` : ""}
@@ -526,6 +558,38 @@
           </span>
         </div>
         <div class="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+          {#if selected.blocked_by?.length || blocking.has(selected.id)}
+            <!-- Lock waits: jump to the other end (the row to cancel / kill is usually the blocker) -->
+            <div
+              class="mb-2 flex flex-col gap-1 font-mono text-[11px]"
+              data-annotate="detail-process-locks"
+            >
+              {#each [{ label: "Blocked by", ids: selected.blocked_by ?? [], tone: "text-red-300" }, { label: "Blocking", ids: blocking.get(selected.id) ?? [], tone: "text-amber-300" }] as group (group.label)}
+                {#if group.ids.length > 0}
+                  <div class="flex flex-wrap items-center gap-1">
+                    <span class="w-28 shrink-0 {group.tone}">{group.label}</span>
+                    {#each group.ids as id (id)}
+                      {#if processes.some((p) => p.id === id)}
+                        <button
+                          type="button"
+                          class="rounded border border-zinc-600 px-1.5 py-0.5 text-zinc-200 hover:bg-zinc-800"
+                          title="Show process #{id}"
+                          data-annotate="button-process-lock-jump"
+                          onclick={() => selectProcess(id)}
+                        >
+                          #{id}
+                        </button>
+                      {:else}
+                        <!-- Not in the list (the session that fetched it, one that has ended, or a
+                             prepared transaction, which has no session) -->
+                        <span class="px-1.5 py-0.5 text-zinc-500" title="Not in the list">{blockerText(id)}</span>
+                      {/if}
+                    {/each}
+                  </div>
+                {/if}
+              {/each}
+            </div>
+          {/if}
           {#if selected.info}
             <pre
               class="mb-2 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded border border-zinc-700 bg-zinc-950 p-2 font-mono text-[11px] leading-relaxed text-emerald-300">{selected.info}</pre>
