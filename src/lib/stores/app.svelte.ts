@@ -1068,6 +1068,11 @@ const selectConnection = async (name: string) => {
   if (activeEditorTabId != null) {
     // This path does not go through activateEditorTab, so update the MRU here ourselves
     touchTabMru(activeEditorTabId);
+    // Showing a tab is an opportunity to use the connection, as in activateEditorTab. A tab
+    // normally means the connection is already established (no-op), but a tab reopened by the
+    // launch-time restore has never connected, and neither has one whose first attempt failed:
+    // without this the schema list and completion stay empty until another file is opened.
+    void ensureConnectionResources(name);
   }
   // If the connection switched from has "no editor tab at all", judge it no longer needed and close the
   // tunnel / pool. A connection where only the schema browser (TABLES) was opened has no editor tab and
