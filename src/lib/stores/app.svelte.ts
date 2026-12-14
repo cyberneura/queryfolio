@@ -30,6 +30,16 @@ import {
 } from "$lib/editor/tabCycle";
 import { buildEngineHelpContext } from "$lib/help";
 import { parsePlanTree, planTreeToText } from "$lib/planTree";
+import {
+  RESTORE_TABS_KEY,
+  SESSION_TABS_KEY,
+  buildSession,
+  parseSession,
+  pickActive,
+  planRestore,
+  restoreEnabled,
+  type SessionTab,
+} from "$lib/sessionTabs";
 import { batchRunReport, singleRunReport, type FinishedQuery } from "$lib/queryNotify";
 
 const AUTO_SAVE_DELAY_MS = 1000;
@@ -1095,7 +1105,13 @@ const activateEditorTab = async (id: number, viaCycle = false) => {
   //  The tab remains, so the content is not lost)
   await flushPendingSave();
   const previous = selectedConnection;
-  if (tab.connection !== selectedConnection) {
+  if (tab.connection === selectedConnection) {
+    // A switch to another connection may be in flight (an earlier tab activation that is still
+    // loading its connection context). Choosing a tab of the current connection means staying
+    // here, as re-selecting the connection does: without this the switch would commit later
+    // and this tab's SQL would run on the other connection.
+    connectionContextGeneration++;
+  } else {
     // If overtaken by a newer switch, do not activate this tab
     if (!(await applyConnectionContext(tab.connection))) {
       return;
@@ -1306,6 +1322,16 @@ const selectFile = async (fileName: string) => {
     if (selectedConnection !== connection) {
       return;
     }
+    // The same file got a tab while this was reading (the launch-time restore adds tabs on its
+    // own): show that tab instead of opening the file twice
+    const openedMeanwhile = editorTabs.find(
+      (t) => t.connection === connection && t.file === fileName,
+    );
+    if (openedMeanwhile) {
+      await activateEditorTab(openedMeanwhile.id);
+      void ensureConnectionResources(connection);
+      return;
+    }
     const tab: EditorTab = {
       id: nextEditorTabId++,
       connection,
@@ -1394,6 +1420,163 @@ const openFileByTarget = async (connection: string, fileName: string) => {
     }
   }
   await selectFile(fileName);
+};
+
+// ---- Reopening the tabs of the last session (CYBERNEURA-DEV-1538) ----
+// What is remembered and why it is per machine: see lib/sessionTabs.ts.
+
+const readLocalStorage = (key: string): string | null => {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+};
+
+/// Whether the tabs are reopened at launch (Settings; this machine only; on unless turned off)
+let restoreTabsOnLaunch = $state(restoreEnabled(readLocalStorage(RESTORE_TABS_KEY)));
+/// The launch-time restore has run (or was skipped). Nothing is saved before that: the empty tab
+/// list of a starting app would overwrite the session it is about to restore.
+let sessionRestoreSettled = $state(false);
+/// Whether an empty tab list may be saved. False when the restore could not place saved tabs
+/// because their connection is missing (the config failed to load, or an override command was
+/// down): the saved list is then kept until the user opens a tab.
+let sessionSaveArmed = false;
+
+const setRestoreTabsOnLaunch = (enabled: boolean) => {
+  restoreTabsOnLaunch = enabled;
+  try {
+    if (enabled) {
+      localStorage.removeItem(RESTORE_TABS_KEY);
+    } else {
+      localStorage.setItem(RESTORE_TABS_KEY, "0");
+      // Turned off: do not keep a list of what was open either
+      localStorage.removeItem(SESSION_TABS_KEY);
+    }
+  } catch {
+    // The setting then lasts for this session only
+  }
+  if (enabled) {
+    // The tabs open now are the session from here on
+    sessionSaveArmed = true;
+  }
+};
+
+/// Write the open tabs to localStorage. Called from an effect on the page whenever the tab list
+/// or the active tab changes (the SQL is not read, so typing does not get here).
+const persistSessionTabs = () => {
+  // Read the reactive state first so the calling effect tracks it even when nothing is written
+  const session = buildSession(editorTabs, lastActiveTabByConnection, activeEditorTabId);
+  if (!sessionRestoreSettled || !restoreTabsOnLaunch) {
+    return;
+  }
+  if (!sessionSaveArmed) {
+    if (session.tabs.length === 0) {
+      return;
+    }
+    sessionSaveArmed = true;
+  }
+  try {
+    localStorage.setItem(SESSION_TABS_KEY, JSON.stringify(session));
+  } catch {
+    // Not being able to remember the tabs must not get in the way of using them
+  }
+};
+
+/// Reopen the query files that were open when the app last quit. Called once at launch, after the
+/// connection list is loaded and before the files named on the command line / in a deep link
+/// are opened (those then end up active).
+///
+/// Only the files are read. No connection is opened for a tab that is merely restored: the
+/// active tab's connection is the only one that connects (activateEditorTab, as when the user
+/// clicks a tab). Writable, manual transactions and result tabs are not restored.
+///
+/// @param activate - Whether to show the tab that was active. False when the launch names files
+///   to open: one of those becomes the active tab, and the saved one's connection is not opened.
+const restoreSessionTabs = async (activate = true) => {
+  if (sessionRestoreSettled) {
+    return;
+  }
+  try {
+    if (!restoreTabsOnLaunch) {
+      return;
+    }
+    const session = parseSession(readLocalStorage(SESSION_TABS_KEY));
+    if (!session || session.tabs.length === 0) {
+      sessionSaveArmed = true;
+      return;
+    }
+    const plan = planRestore(
+      session,
+      connections.map((c) => c.name),
+    );
+    // Saved tabs of a missing connection: keep the saved list until a tab is opened (see above)
+    sessionSaveArmed = plan.skipped === 0;
+    const resetGen = connectionsResetGen;
+    const reopened: SessionTab[] = [];
+    let unreadable = 0;
+    for (const target of plan.tabs) {
+      let content: string | null = null;
+      try {
+        content = await api.readQueryFile(target.connection, target.file);
+      } catch {
+        // Deleted, renamed or moved since (or not readable right now): skip it
+      }
+      // The config was reloaded while reading: the tabs were discarded with it, and the plan
+      // was made from the old connection list
+      if (connectionsResetGen !== resetGen) {
+        return;
+      }
+      if (content === null) {
+        unreadable++;
+        continue;
+      }
+      if (editorTabs.some((t) => t.connection === target.connection && t.file === target.file)) {
+        continue;
+      }
+      const tab: EditorTab = {
+        id: nextEditorTabId++,
+        connection: target.connection,
+        file: target.file,
+        content,
+        dirty: false,
+        diskContent: content,
+      };
+      editorTabs = [...editorTabs, tab];
+      reopened.push(target);
+    }
+    const idOf = (target: SessionTab): number | null =>
+      editorTabs.find((t) => t.connection === target.connection && t.file === target.file)?.id ??
+      null;
+    for (const target of session.activeByConnection) {
+      const id = idOf(target);
+      if (id != null && !lastActiveTabByConnection.has(target.connection)) {
+        lastActiveTabByConnection.set(target.connection, id);
+      }
+    }
+    // No file could be read at all (the folder is not reachable right now, e.g. a synced or
+    // network folder): keep the saved list rather than replace it with an empty one
+    if (reopened.length === 0 && unreadable > 0) {
+      sessionSaveArmed = false;
+    }
+    const missing = plan.skipped + unreadable;
+    if (missing > 0) {
+      toast.info(
+        missing === 1
+          ? "1 tab from the last session could not be reopened"
+          : `${missing} tabs from the last session could not be reopened`,
+        { description: "The file could not be read, or its connection is no longer in the config." },
+      );
+    }
+    // Only when the user has not opened something else meanwhile
+    const active = pickActive(session, reopened);
+    const activeId = active ? idOf(active) : null;
+    if (activate && activeId != null && activeEditorTabId == null) {
+      await activateEditorTab(activeId);
+    }
+  } finally {
+    sessionRestoreSettled = true;
+  }
 };
 
 /// Close an editor tab. If unsaved, save before closing (best-effort).
@@ -3803,6 +3986,13 @@ export default {
   get activeEditorTabId() {
     return activeEditorTabId;
   },
+  /// Whether the tabs of the last session are reopened at launch (this machine only)
+  get restoreTabsOnLaunch() {
+    return restoreTabsOnLaunch;
+  },
+  setRestoreTabsOnLaunch,
+  restoreSessionTabs,
+  persistSessionTabs,
   /// File name of the active editor tab (null if none)
   get selectedFile() {
     return getActiveEditorTab()?.file ?? null;

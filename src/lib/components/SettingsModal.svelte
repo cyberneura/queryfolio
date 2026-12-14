@@ -296,6 +296,29 @@
           {/if}
         </div>
 
+        <!-- Tabs of the last session (kept on this machine, not in config.yml) -->
+        <section class="flex flex-col gap-1.5">
+          <h3 class="font-semibold text-zinc-300">Startup</h3>
+          <label class="flex items-start gap-2 text-zinc-300">
+            <input
+              type="checkbox"
+              class="mt-0.5"
+              data-annotate="checkbox-restore-tabs"
+              checked={appStore.restoreTabsOnLaunch}
+              onchange={(e) => appStore.setRestoreTabsOnLaunch(e.currentTarget.checked)}
+            />
+            <span>
+              Reopen the tabs of the last session
+              <span class="block text-zinc-500">
+                The query files that were open when Queryfolio quit are opened again, in the same
+                order. Only the connection of the tab that is shown is opened; Writable, transactions
+                and results are not restored. Saved on this machine only (not in config.yml), and
+                applied at once.
+              </span>
+            </span>
+          </label>
+        </section>
+
         <!-- Query results -->
         <section class="flex flex-col gap-1.5">
           <h3 class="font-semibold text-zinc-300">Automatic LIMIT (default_limit)</h3>
