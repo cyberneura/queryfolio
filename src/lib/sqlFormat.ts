@@ -348,6 +348,32 @@ function markNames(toks: Token[]): void {
   }
 }
 
+// SQL Server compares identifiers with the database collation, which can be case-sensitive, and
+// the keyword list above holds words that are plain identifiers there (ILIKE, LIMIT, OFFSET, USING,
+// TRUE ...): `update t set ilike = 1` names a column. In a write statement, uppercasing one can
+// hit another column, so there every word that is not reserved in T-SQL is a name: kept as written
+// and never the start of a clause. (The other engines fold or ignore the case of unquoted column
+// names; their case-sensitive names — MySQL tables and aliases — are found by position above.)
+const TSQL_RESERVED = new Set([
+  "ALL", "AND", "ANY", "AS", "ASC", "BETWEEN", "BY", "CASE", "CROSS", "DEFAULT", "DELETE", "DESC",
+  "DISTINCT", "ELSE", "END", "EXCEPT", "EXISTS", "FROM", "FULL", "GROUP", "HAVING", "IN", "INNER",
+  "INSERT", "INTERSECT", "INTO", "IS", "JOIN", "LEFT", "LIKE", "NOT", "NULL", "ON", "OR", "ORDER",
+  "OUTER", "RIGHT", "SELECT", "SET", "THEN", "TOP", "UNION", "UPDATE", "VALUES", "WHEN", "WHERE",
+  "WITH",
+]);
+
+function markNonReservedInWrites(toks: Token[]): void {
+  const writes = toks.some((t) => {
+    if (t.type !== "word" || t.name) return false;
+    const w = t.text.toUpperCase();
+    return w === "UPDATE" || w === "DELETE" || w === "INSERT";
+  });
+  if (!writes) return;
+  for (const t of toks) {
+    if (t.type === "word" && !TSQL_RESERVED.has(t.text.toUpperCase())) t.name = true;
+  }
+}
+
 // Display text of a word token. Keywords are uppercased; others keep the original.
 function displayText(t: Token): string {
   if (t.type === "word" && !t.name && KEYWORDS.has(t.text.toUpperCase())) {
@@ -1102,6 +1128,7 @@ function tryFormat(sql: string, dialect?: SqlDialect): string | null {
   let toks = raw.filter((t) => t.type !== "ws");
   if (toks.length === 0) return null;
   markNames(toks);
+  if (dialect === "mssql") markNonReservedInWrites(toks);
 
   // Do not format when line comments are present, for safety (to avoid code being
   // commented out by a broken layout)

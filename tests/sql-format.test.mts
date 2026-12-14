@@ -354,6 +354,25 @@ test("SQL Server identifiers and strings survive UPDATE / DELETE / INSERT", () =
   );
 });
 
+test("SQL Server write statements keep words that are identifiers there", () => {
+  // ILIKE / LIMIT / OFFSET / USING / TRUE are not reserved in T-SQL; with a case-sensitive
+  // collation ILIKE would be another column
+  assert.equal(
+    formatSql("update dbo.t set ilike = 1, limit = 2 where offset = 3 and using is null", "mssql"),
+    lines("UPDATE", "  dbo.t", "SET", "  ilike = 1,", "  limit = 2", "WHERE", "  offset = 3", "  AND using IS NULL"),
+  );
+  assert.equal(
+    formatSql("insert into t (ilike, true) values (1, 2)", "mssql"),
+    lines("INSERT INTO t (", "  ilike,", "  true", ")", "VALUES", "  (1, 2)"),
+  );
+  assert.equal(
+    formatSql("delete from t where ilike = 1 or returning = 2", "mssql"),
+    lines("DELETE FROM", "  t", "WHERE", "  ilike = 1", "  OR returning = 2"),
+  );
+  // a SELECT is laid out as before
+  assert.match(formatSql("select a from t where b like 'x' order by a", "mssql"), /ORDER BY/);
+});
+
 test("formatting the output again gives the same text", () => {
   for (const sql of [
     "with a as (select 1 as x) select x from a",
