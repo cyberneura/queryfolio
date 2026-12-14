@@ -31,7 +31,7 @@ type TokType =
 interface Token {
   type: TokType;
   text: string;
-  /** A word next to a dot: part of a qualified name, never a keyword (`markQualifiedNames`) */
+  /** A name by position (qualified, or where a table is named), never a keyword (`markNames`) */
   name?: boolean;
 }
 
@@ -278,19 +278,54 @@ function tokenize(sql: string, dialect?: SqlDialect): Token[] {
   return tokens;
 }
 
-// A word that is part of a qualified name (`app.order`, `t.select`) is a name even when it spells a
-// keyword: MySQL allows reserved words after a dot, and names are case-sensitive on some servers.
-// Such tokens are flagged (`markQualifiedNames`) and are then neither uppercased nor read as the
-// start of a clause.
+// Some words are names by position even when they spell a keyword, and names are case-sensitive on
+// some servers (MySQL table names on Linux), so they must be left exactly as typed:
+// - part of a qualified name (`app.order`, `t.select`): MySQL allows reserved words after a dot
+// - where a table is named: right after FROM / JOIN / INTO / UPDATE / ONLY / TABLE, and after the
+//   commas of that list (`delete from ilike`: ILIKE is a keyword only in PostgreSQL)
+// Such tokens are flagged (`markNames`) and are then neither uppercased nor read as the start of a
+// clause.
 const isWord = (t: Token | undefined): boolean => !!t && t.type === "word" && !t.name;
 const up = (t: Token | undefined): string => (isWord(t) ? (t as Token).text.toUpperCase() : "");
 const wordUpAt = (toks: Token[], i: number): string =>
   isWord(toks[i]) ? toks[i].text.toUpperCase() : "";
 
-function markQualifiedNames(toks: Token[]): void {
+const BEFORE_TABLE_NAME = new Set(["FROM", "JOIN", "INTO", "UPDATE", "ONLY", "TABLE"]);
+// Words that follow those without being a table name (FROM LATERAL (...), INSERT INTO t SELECT,
+// FOR UPDATE OF / NOWAIT / SKIP LOCKED, UPDATE ... SET, IS DISTINCT FROM NULL ...)
+const NOT_A_TABLE_NAME = new Set([
+  "LATERAL", "ONLY", "SELECT", "SET", "VALUES", "DEFAULT", "WITH", "NULL", "TRUE", "FALSE", "OF",
+  "NOWAIT", "SKIP", "UNNEST", "CASE", "NOT",
+  // Reserved in every supported dialect, so never an unquoted table name; reading them as one
+  // would hide the clause they start
+  "FROM", "WHERE", "JOIN", "ON", "GROUP", "ORDER", "LIMIT", "UNION",
+]);
+
+function markNames(toks: Token[]): void {
   for (let i = 0; i < toks.length; i++) {
     if (toks[i].type !== "word") continue;
     if (toks[i - 1]?.text === "." || toks[i + 1]?.text === ".") toks[i].name = true;
+  }
+  const markTableAt = (i: number): boolean => {
+    const t = toks[i];
+    if (!t || t.type !== "word" || NOT_A_TABLE_NAME.has(t.text.toUpperCase())) return false;
+    t.name = true;
+    return true;
+  };
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t.type !== "word" || t.name || !BEFORE_TABLE_NAME.has(t.text.toUpperCase())) continue;
+    let k = i + 1;
+    while (markTableAt(k)) {
+      // Skip the rest of this table reference (qualified parts, an alias) up to a comma at the same
+      // level; stop at anything that ends the list
+      k++;
+      while (k < toks.length && (toks[k].text === "." || toks[k].name)) k++;
+      if (wordUpAt(toks, k) === "AS") k++;
+      if (toks[k]?.type === "word" && !KEYWORDS.has(toks[k].text.toUpperCase()) && toks[k + 1]?.text === ",") k++;
+      if (toks[k]?.text !== ",") break;
+      k++;
+    }
   }
 }
 
@@ -972,6 +1007,8 @@ function formatStatement(toks: Token[]): string | null {
 }
 
 // The core of formatting. Returns null if it cannot be formatted.
+const ATOMS = new Set<TokType>(["word", "number", "string"]);
+
 // Punctuation that may touch other punctuation without forming an operator with it
 const SEPARATORS = new Set(["(", ")", ",", ";", ".", "[", "]"]);
 
@@ -985,7 +1022,14 @@ function unsafeToLayOut(raw: Token[], dialect?: SqlDialect): boolean {
   for (let i = 0; i < raw.length; i++) {
     const t = raw[i];
     const next = raw[i + 1];
+    // Words, numbers and literals written without a space between them are one token in some
+    // dialect that this tokenizer split (X'41', E'..', U&'..', _utf8'..', MySQL 0b101); a space in
+    // between makes it something else. T-SQL N'..' is already one token
+    if (next && ATOMS.has(t.type) && ATOMS.has(next.type)) return true;
     if (t.type === "string") {
+      // PostgreSQL joins string literals separated by a newline ('a'\n'b' = 'ab'); on one line
+      // the same text is a syntax error
+      if (next?.type === "ws" && next.text.includes("\n") && raw[i + 2]?.type === "string") return true;
       // Whether a backslash escapes the closing quote depends on the engine (MySQL: yes; SQLite,
       // PostgreSQL, SQL Server: no). A wrong guess moves the end of the string, and with it what is
       // code and what is a comment
@@ -996,9 +1040,6 @@ function unsafeToLayOut(raw: Token[], dialect?: SqlDialect): boolean {
       // Dollar-quoted string ($$...$$ / $tag$...$tag$, PostgreSQL / DuckDB): read as plain words,
       // so the whitespace inside the literal would be rewritten
       if (/\$[^$]*\$/.test(t.text)) return true;
-      // Prefixed literals (X'41', E'..', B'..', U&'..', _utf8'..'): a space after the prefix makes
-      // it a different expression. T-SQL N'..' is already one token
-      if (next && next.type === "string" && next.text[0] === "'") return true;
       const w = t.text.toUpperCase();
       if (w === "UPDATE" || w === "DELETE" || w === "INSERT") writes = true;
       continue;
@@ -1039,7 +1080,7 @@ function tryFormat(sql: string, dialect?: SqlDialect): string | null {
   if (unsafeToLayOut(raw, dialect)) return null;
   let toks = raw.filter((t) => t.type !== "ws");
   if (toks.length === 0) return null;
-  markQualifiedNames(toks);
+  markNames(toks);
 
   // Do not format when line comments are present, for safety (to avoid code being
   // commented out by a broken layout)

@@ -230,6 +230,19 @@ test("names that look like keywords keep their case", () => {
     formatSql("insert into app.order (a) select t.from from app.join t where t.where in (1,2)"),
     lines("INSERT INTO app.order (", "  a", ")", "SELECT", "  t.from", "FROM", "  app.join t", "WHERE", "  t.where IN (1, 2)"),
   );
+  // Where a table is named, a word is a name even unqualified (ILIKE is a keyword only in PostgreSQL)
+  assert.equal(formatSql("delete from ilike where id = 1"), lines("DELETE FROM", "  ilike", "WHERE", "  id = 1"));
+  assert.equal(formatSql("update like set a = 1"), lines("UPDATE", "  like", "SET", "  a = 1"));
+  assert.equal(formatSql("insert into between values (1)"), lines("INSERT INTO between", "VALUES", "  (1)"));
+  assert.equal(
+    formatSql("select a from t, ilike x, in join exists on true"),
+    lines("SELECT", "  a", "FROM", "  t,", "  ilike x,", "  in", "  JOIN exists", "  ON TRUE"),
+  );
+  // ... while the words that legitimately follow INTO / UPDATE / FROM are still keywords
+  assert.equal(
+    formatSql("insert into t select a from only s where a is not null"),
+    lines("INSERT INTO t", "SELECT", "  a", "FROM", "  only s", "WHERE", "  a IS NOT NULL"),
+  );
   // a qualified function call keeps its parenthesis attached
   assert.equal(
     formatSql("select app.values(1), s.in(2) from t"),
@@ -283,6 +296,10 @@ test("text that cannot be laid out safely comes back untouched", () => {
     "select a from t where x && y",
     "select a from t where name !~ 'x'",
     "select X'4142' from t",
+    "insert into t values (0b101)",
+    "select 1e from t",
+    // PostgreSQL joins literals across a newline; on one line it is a syntax error
+    "insert into t(v) values ('a'\n'b')",
     "select E'a\\n' from t",
     // Unfinished statements
     "update t set x = (1",
