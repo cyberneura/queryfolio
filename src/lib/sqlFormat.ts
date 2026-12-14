@@ -1057,6 +1057,9 @@ const ATOMS = new Set<TokType>(["word", "number", "string"]);
 // Punctuation that may touch other punctuation without forming an operator with it
 const SEPARATORS = new Set(["(", ")", ",", ";", ".", "[", "]"]);
 
+// Operators that are complete on their own, so a `-` / `+` written right after one is a sign
+const SIGN_MAY_FOLLOW = new Set(["=", "<", ">", "<=", ">=", "<>", "!=", "*", "/", "%", "+", "-", "||"]);
+
 // Whether the text holds something this tokenizer does not model well enough to move whitespace
 // around it. `raw` is the token sequence including whitespace tokens. sameTokens cannot catch these:
 // it compares the same (wrong) tokens on both sides.
@@ -1106,13 +1109,14 @@ function unsafeToLayOut(raw: Token[], dialect?: SqlDialect): boolean {
     if (t.text === "&" && next?.type === "string") return true;
     // Two symbols written together that the tokenizer split may be one operator it does not know
     // (T-SQL `+=`, PostgreSQL `<->`, `&&`, `!~`, `@>` ...); a space between them breaks it. Brackets,
-    // commas and dots are separators, and a sign after an operator (`=-1`) is two tokens anyway
+    // commas and dots are separators. A sign after a comparison or arithmetic operator (`=-1`,
+    // `*-1`) is two tokens anyway; after anything else it may be part of the operator
+    // (PostgreSQL `?-`, `@-@`, `|+|` ...)
     if (
       next?.type === "punct" &&
       !SEPARATORS.has(t.text) &&
       !SEPARATORS.has(next.text) &&
-      next.text !== "-" &&
-      next.text !== "+"
+      !((next.text === "-" || next.text === "+") && SIGN_MAY_FOLLOW.has(t.text))
     ) {
       return true;
     }

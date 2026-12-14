@@ -387,6 +387,14 @@ test("prefixed placeholders the tokenizer splits are left alone", () => {
   assert.match(formatSql("update t set a = $1 where id = $2"), /a = \$1/);
 });
 
+test("an operator that ends in a sign is not split", () => {
+  // PostgreSQL `?-` (is horizontal) would come out as `? - seg`
+  const horizontal = "update t set horizontal = ?- seg where id = 1";
+  assert.equal(formatSql(horizontal), horizontal);
+  // a sign after a comparison or arithmetic operator is still two tokens
+  assert.match(formatSql("update t set a=-1 where b>=-2 and c = d*-1"), /^UPDATE\n {2}t\nSET\n/);
+});
+
 test("formatting the output again gives the same text", () => {
   for (const sql of [
     "with a as (select 1 as x) select x from a",
