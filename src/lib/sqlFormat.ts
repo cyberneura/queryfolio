@@ -4,8 +4,16 @@
 // is the top priority).
 //
 // Design policy:
-// - Only SELECT (and SELECTs joined by UNION/INTERSECT/EXCEPT) is formatted.
-//   Anything else (INSERT/UPDATE/DELETE/WITH etc.) is returned as is.
+// - SELECT (and SELECTs joined by UNION/INTERSECT/EXCEPT), WITH (CTEs in front of any of these),
+//   UPDATE, DELETE and INSERT are formatted. Anything else (DDL, MERGE, CALL etc.) is returned as is.
+// - A statement is formatted by `formatStatement`, which picks the grammar from the first word.
+//   WITH and INSERT ... SELECT call it again for the statement inside, so a part that cannot be
+//   formatted makes the whole input come back as is (CTE bodies fall back to one line instead).
+// - The words of those statements (UPDATE, SET, INTO, VALUES, RETURNING, CONFLICT ...) are NOT in
+//   KEYWORDS. They are uppercased only at the position where the grammar says they are keywords,
+//   because the same word elsewhere can be a name (`app.update`, a table called `returning`) and
+//   names are case-sensitive on some servers. A write statement must never be pointed elsewhere.
+// - Text the tokenizer cannot model safely is not formatted at all (`unsafeToLayOut`).
 // - Input that cannot be parsed, is unsupported, or contains line comments (-- or #) is returned as is.
 // - Has a safety net: the formatted result is re-tokenized, and if its token sequence (ignoring
 //   whitespace) does not match the input, the original is returned (missing, broken or
@@ -23,6 +31,8 @@ type TokType =
 interface Token {
   type: TokType;
   text: string;
+  /** A name by position (qualified, or where a table is named), never a keyword (`markNames`) */
+  name?: boolean;
 }
 
 /**
@@ -268,15 +278,105 @@ function tokenize(sql: string, dialect?: SqlDialect): Token[] {
   return tokens;
 }
 
-const isWord = (t: Token | undefined): boolean => !!t && t.type === "word";
-const up = (t: Token | undefined): string =>
-  t && t.type === "word" ? t.text.toUpperCase() : "";
+// Some words are names by position even when they spell a keyword, and names are case-sensitive on
+// some servers (MySQL table names on Linux), so they must be left exactly as typed:
+// - part of a qualified name (`app.order`, `t.select`): MySQL allows reserved words after a dot
+// - where a table is named: right after FROM / JOIN / INTO / UPDATE / ONLY / TABLE, and after the
+//   commas of that list (`delete from ilike`: ILIKE is a keyword only in PostgreSQL)
+// Such tokens are flagged (`markNames`) and are then neither uppercased nor read as the start of a
+// clause.
+const isWord = (t: Token | undefined): boolean => !!t && t.type === "word" && !t.name;
+const up = (t: Token | undefined): string => (isWord(t) ? (t as Token).text.toUpperCase() : "");
 const wordUpAt = (toks: Token[], i: number): string =>
   isWord(toks[i]) ? toks[i].text.toUpperCase() : "";
 
+const BEFORE_TABLE_NAME = new Set(["FROM", "JOIN", "INTO", "UPDATE", "ONLY", "TABLE"]);
+// Words that follow those without being a table name (FROM LATERAL (...), INSERT INTO t SELECT,
+// FOR UPDATE OF / NOWAIT / SKIP LOCKED, UPDATE ... SET, IS DISTINCT FROM NULL ...)
+const NOT_A_TABLE_NAME = new Set([
+  "LATERAL", "ONLY", "SELECT", "SET", "VALUES", "DEFAULT", "WITH", "NULL", "TRUE", "FALSE", "OF",
+  "NOWAIT", "SKIP", "UNNEST", "CASE", "NOT",
+  // Reserved in every supported dialect, so never an unquoted table name; reading them as one
+  // would hide the clause they start
+  "FROM", "WHERE", "JOIN", "ON", "GROUP", "ORDER", "LIMIT", "UNION",
+]);
+
+function markNames(toks: Token[]): void {
+  for (let i = 0; i < toks.length; i++) {
+    if (toks[i].type !== "word") continue;
+    if (toks[i - 1]?.text === "." || toks[i + 1]?.text === ".") toks[i].name = true;
+  }
+  const markTableAt = (i: number): boolean => {
+    const t = toks[i];
+    if (!t || t.type !== "word" || NOT_A_TABLE_NAME.has(t.text.toUpperCase())) return false;
+    t.name = true;
+    return true;
+  };
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t.type !== "word" || t.name || !BEFORE_TABLE_NAME.has(t.text.toUpperCase())) continue;
+    let k = i + 1;
+    while (markTableAt(k)) {
+      // Skip the rest of this table reference (qualified parts, an alias) up to a comma at the same
+      // level; stop at anything that ends the list
+      k++;
+      while (k < toks.length && (toks[k].text === "." || toks[k].name)) k++;
+      if (wordUpAt(toks, k) === "AS") {
+        // `users AS ilike`: the alias is a name whatever it spells
+        k++;
+        if (toks[k]?.type === "word") {
+          toks[k].name = true;
+          k++;
+        }
+      } else if (toks[k]?.type === "word" && !KEYWORDS.has(toks[k].text.toUpperCase()) && toks[k + 1]?.text === ",") k++;
+      if (toks[k]?.text !== ",") break;
+      k++;
+    }
+  }
+  // A word used as a qualifier (`ilike.x`) or declared as an alias is that name wherever else it is
+  // written (`update users ilike set ilike.x = 1`): uppercasing only the declaration breaks the
+  // references where aliases are case-sensitive (MySQL on Unix)
+  const qualifiers = new Set<string>();
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t.type !== "word" || !t.name) continue;
+    if (toks[i + 1]?.text === "." || wordUpAt(toks, i - 1) === "AS") qualifiers.add(t.text.toUpperCase());
+  }
+  if (qualifiers.size === 0) return;
+  for (const t of toks) {
+    if (t.type === "word" && qualifiers.has(t.text.toUpperCase())) t.name = true;
+  }
+}
+
+// SQL Server compares identifiers with the database collation, which can be case-sensitive, and
+// the keyword list above holds words that are plain identifiers there (ILIKE, LIMIT, OFFSET, USING,
+// TRUE ...): `update t set ilike = 1` names a column. In a write statement, uppercasing one can
+// hit another column, so there every word that is not reserved in T-SQL is a name: kept as written
+// and never the start of a clause. (The other engines fold or ignore the case of unquoted column
+// names; their case-sensitive names — MySQL tables and aliases — are found by position above.)
+const TSQL_RESERVED = new Set([
+  "ALL", "AND", "ANY", "AS", "ASC", "BETWEEN", "BY", "CASE", "CROSS", "DEFAULT", "DELETE", "DESC",
+  "DISTINCT", "ELSE", "END", "EXCEPT", "EXISTS", "FROM", "FULL", "GROUP", "HAVING", "IN", "INNER",
+  "INSERT", "INTERSECT", "INTO", "IS", "JOIN", "LEFT", "LIKE", "NOT", "NULL", "ON", "OR", "ORDER",
+  "OUTER", "RIGHT", "SELECT", "SET", "THEN", "TOP", "UNION", "UPDATE", "VALUES", "WHEN", "WHERE",
+  "WITH",
+]);
+
+function markNonReservedInWrites(toks: Token[]): void {
+  const writes = toks.some((t) => {
+    if (t.type !== "word" || t.name) return false;
+    const w = t.text.toUpperCase();
+    return w === "UPDATE" || w === "DELETE" || w === "INSERT";
+  });
+  if (!writes) return;
+  for (const t of toks) {
+    if (t.type === "word" && !TSQL_RESERVED.has(t.text.toUpperCase())) t.name = true;
+  }
+}
+
 // Display text of a word token. Keywords are uppercased; others keep the original.
 function displayText(t: Token): string {
-  if (t.type === "word" && KEYWORDS.has(t.text.toUpperCase())) {
+  if (t.type === "word" && !t.name && KEYWORDS.has(t.text.toUpperCase())) {
     return t.text.toUpperCase();
   }
   return t.text;
@@ -298,7 +398,7 @@ function needSpace(prev: Token, cur: Token): boolean {
   // The ( of a function call sticks to the identifier (count(*) etc.).
   // A ( after a reserved word gets a space (IN (...), VALUES (...) etc.).
   if (c === "(") {
-    if (prev.type === "word" && !KEYWORDS.has(p.toUpperCase())) return false;
+    if (prev.type === "word" && (prev.name || !KEYWORDS.has(p.toUpperCase()))) return false;
     return true;
   }
 
@@ -322,11 +422,78 @@ interface ClauseInfo {
   wordCount: number;
 }
 
+// Words after which a following `returning` is a name (a table, an alias target, an operand), and
+// words that cannot start the list of a RETURNING clause
+const NOT_BEFORE_RETURNING = new Set([
+  "UPDATE", "DELETE", "FROM", "JOIN", "INTO", "ONLY", "TABLE", "AS", "SET", "WHERE", "AND", "OR",
+  "NOT", "ON", "BY", "USING", "LIKE", "IN", "BETWEEN", "SELECT", "DISTINCT", "HAVING", "WHEN",
+  "THEN", "ELSE", "IS", "LIMIT", "OFFSET", "CASE",
+]);
+const NOT_AFTER_RETURNING = new Set(["SET", "USING", "VALUES", "DEFAULT"]);
+
+// Whether the word RETURNING at toks[i] is the clause, judged from its neighbours. `returning` is
+// not reserved in MySQL or SQL Server, where it can be a table or an alias (`UPDATE returning SET`,
+// `FROM returning`, `DELETE FROM t returning WHERE`); treating that as the clause would uppercase a
+// name. When in doubt this answers false and the word stays as typed.
+function isReturningClause(toks: Token[], i: number): boolean {
+  const prev = toks[i - 1];
+  const next = toks[i + 1];
+  if (!prev || !next) return false;
+  const prevOk =
+    prev.type === "number" ||
+    prev.type === "string" ||
+    prev.text === ")" ||
+    prev.text === "]" ||
+    (prev.type === "word" && !NOT_BEFORE_RETURNING.has(prev.text.toUpperCase()));
+  if (!prevOk) return false;
+  if (next.type === "number" || next.type === "string") return true;
+  if (next.text === "*" || next.text === "(") return true;
+  if (next.type !== "word") return false;
+  const w = next.text.toUpperCase();
+  // CASE / NOT / NULL ... can start an expression; clause words cannot
+  if (NOT_AFTER_RETURNING.has(w)) return false;
+  return !KEYWORDS.has(w) || ["CASE", "NOT", "NULL", "TRUE", "FALSE", "DISTINCT", "EXISTS"].includes(w);
+}
+
+// Which statement the clauses belong to. The clause words differ: SET and RETURNING start a clause
+// in UPDATE / DELETE, but are ordinary words inside a SELECT
+type StatementKind = "select" | "update" | "delete";
+
 // If toks[i] is a keyword that starts a new clause, return its info.
-function matchClauseStarter(toks: Token[], i: number): ClauseInfo | null {
+function matchClauseStarter(
+  toks: Token[],
+  i: number,
+  kind: StatementKind = "select",
+): ClauseInfo | null {
   if (!isWord(toks[i])) return null;
   const w = toks[i].text.toUpperCase();
   const w2 = wordUpAt(toks, i + 1);
+  if (kind !== "select") {
+    switch (w) {
+      case "UPDATE":
+        return kind === "update" ? { name: "UPDATE", wordCount: 1 } : null;
+      case "SET":
+        return kind === "update" ? { name: "SET", wordCount: 1 } : null;
+      case "DELETE":
+        if (kind !== "delete") return null;
+        // `DELETE FROM t` is one header. MySQL's `DELETE t1 FROM t1 JOIN ...` keeps them apart
+        return w2 === "FROM"
+          ? { name: "DELETE FROM", wordCount: 2 }
+          : { name: "DELETE", wordCount: 1 };
+      case "RETURNING":
+        return isReturningClause(toks, i) ? { name: "RETURNING", wordCount: 1 } : null;
+      // A SELECT here would be a subquery without parentheses, which these statements do not have;
+      // set operations neither. Treat them as not a clause, so the statement is left as is
+      case "SELECT":
+      case "UNION":
+      case "INTERSECT":
+      case "EXCEPT":
+      case "GROUP":
+      case "HAVING":
+      case "OFFSET":
+        return null;
+    }
+  }
   switch (w) {
     case "SELECT":
       return { name: "SELECT", wordCount: w2 === "DISTINCT" || w2 === "ALL" ? 2 : 1 };
@@ -394,11 +561,11 @@ interface Clause {
 }
 
 // Splits the token sequence into clauses (SELECT / FROM / WHERE ...).
-function segment(toks: Token[]): Clause[] | null {
+function segment(toks: Token[], kind: StatementKind = "select"): Clause[] | null {
   const clauses: Clause[] = [];
   let i = 0;
   while (i < toks.length) {
-    const cl = matchClauseStarter(toks, i);
+    const cl = matchClauseStarter(toks, i, kind);
     if (!cl) return null;
     const headerTokens = toks.slice(i, i + cl.wordCount);
     i += cl.wordCount;
@@ -406,7 +573,7 @@ function segment(toks: Token[]): Clause[] | null {
     let depth = 0;
     while (i < toks.length) {
       const t = toks[i];
-      if (depth === 0 && t.type === "word" && matchClauseStarter(toks, i)) {
+      if (depth === 0 && t.type === "word" && matchClauseStarter(toks, i, kind)) {
         break;
       }
       if (t.text === "(") depth++;
@@ -534,15 +701,27 @@ function renderCondition(body: Token[]): string {
 }
 
 // Formats one clause into a string.
+const POSITIONAL_HEADERS = new Set(["UPDATE", "SET", "DELETE", "DELETE FROM", "RETURNING"]);
+
 function renderClause(cl: Clause): string {
-  const header = renderInline(cl.headerTokens);
+  // The clause words of UPDATE / DELETE are keywords only by position (not in KEYWORDS), so
+  // renderInline would leave them as typed
+  const header = POSITIONAL_HEADERS.has(cl.name) ? cl.name : renderInline(cl.headerTokens);
   switch (cl.name) {
     case "SELECT":
     case "GROUP BY":
-    case "ORDER BY": {
+    case "ORDER BY":
+    // UPDATE ... SET a = 1, b = 2 (one assignment per line), RETURNING a, b, and the table list of
+    // MySQL's `DELETE t1, t2 FROM ...`
+    case "SET":
+    case "RETURNING":
+    case "DELETE": {
       const b = renderCommaList(cl.body);
       return b ? header + "\n" + b : header;
     }
+    // The target of UPDATE / DELETE FROM is a table reference like FROM's (MySQL allows joins there)
+    case "UPDATE":
+    case "DELETE FROM":
     case "FROM": {
       const b = renderFrom(cl.body);
       return b ? header + "\n" + b : header;
@@ -584,10 +763,380 @@ function sameTokens(a: string, b: string, dialect?: SqlDialect): boolean {
   return true;
 }
 
+// Index of the `)` that closes the `(` at toks[open], or -1.
+function closingParen(toks: Token[], open: number): number {
+  let depth = 0;
+  for (let i = open; i < toks.length; i++) {
+    if (toks[i].text === "(") depth++;
+    else if (toks[i].text === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+// Indents every line by two spaces.
+function indent(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => "  " + line)
+    .join("\n");
+}
+
+// A string or block comment that spans lines cannot be indented without changing the token
+const hasMultilineToken = (toks: Token[]): boolean =>
+  toks.some((t) => t.text.includes("\n"));
+
+function formatClauses(toks: Token[], kind: StatementKind): string | null {
+  const clauses = segment(toks, kind);
+  if (!clauses) return null;
+  // The statement must have the shape the layout assumes; anything else is left as typed
+  const names = clauses.map((c) => c.name);
+  if (kind === "update") {
+    if (names[0] !== "UPDATE" || names[1] !== "SET") return null;
+    if (clauses[0].body.length === 0 || clauses[1].body.length === 0) return null;
+    if (names.filter((n) => n === "SET" || n === "UPDATE").length !== 2) return null;
+  } else if (kind === "delete") {
+    if (names[0] === "DELETE") {
+      if (names[1] !== "FROM" || clauses[0].body.length === 0) return null;
+    } else if (names[0] !== "DELETE FROM" || clauses[0].body.length === 0) {
+      return null;
+    }
+    if (names.slice(1).some((n) => n === "DELETE" || n === "DELETE FROM")) return null;
+  }
+  return clauses.map(renderClause).join("\n");
+}
+
+// A CTE body kept on one line. VALUES is a keyword here by position (it is not in KEYWORDS)
+function renderCteBodyInline(body: Token[]): string {
+  if (up(body[0]) !== "VALUES") return renderInline(body);
+  const rest = renderInline(body.slice(1));
+  return "VALUES" + (rest ? " " + rest : "");
+}
+
+// WITH [RECURSIVE] name [(cols)] AS [[NOT] MATERIALIZED] ( body ), ... statement
+//
+//   WITH a AS (
+//     SELECT ...
+//   ),
+//   b (x, y) AS (
+//     ...
+//   )
+//   SELECT ...
+function formatWith(toks: Token[]): string | null {
+  let i = 1;
+  let header = "WITH";
+  if (wordUpAt(toks, i) === "RECURSIVE") {
+    header += " RECURSIVE";
+    i++;
+  }
+  const parts: string[] = [];
+  for (;;) {
+    // name [(cols)] AS [[NOT] MATERIALIZED]
+    const nameTok = toks[i];
+    if (!nameTok || (nameTok.type !== "word" && nameTok.type !== "string")) return null;
+    let intro = nameTok.text;
+    i++;
+    if (toks[i]?.text === "(") {
+      const close = closingParen(toks, i);
+      if (close < 0) return null;
+      intro += " " + renderInline(toks.slice(i, close + 1));
+      i = close + 1;
+    }
+    if (wordUpAt(toks, i) !== "AS") return null;
+    intro += " AS";
+    i++;
+    // PostgreSQL: AS [NOT] MATERIALIZED (words kept as typed)
+    while (isWord(toks[i]) && toks[i].text !== "(") {
+      const w = toks[i].text.toUpperCase();
+      if (w !== "NOT" && w !== "MATERIALIZED") return null;
+      intro += " " + w;
+      i++;
+    }
+    if (toks[i]?.text !== "(") return null;
+    const close = closingParen(toks, i);
+    if (close < 0) return null;
+    const body = toks.slice(i + 1, close);
+    if (body.length === 0) return null;
+    // The body is a statement of its own. If it cannot be formatted (or a token in it spans
+    // lines), keep it on one line rather than giving up on the whole statement
+    // (only its first line is indented then: the following lines may be inside a string)
+    const inner = hasMultilineToken(body) ? null : formatStatement(body);
+    parts.push(
+      intro + " (\n" + (inner !== null ? indent(inner) : "  " + renderCteBodyInline(body)) + "\n)",
+    );
+    i = close + 1;
+    if (toks[i]?.text === ",") {
+      i++;
+      continue;
+    }
+    break;
+  }
+  // The statement the CTEs belong to (SELECT / INSERT / UPDATE / DELETE)
+  const rest = toks.slice(i);
+  if (rest.length === 0) return null;
+  const main = formatStatement(rest);
+  if (main === null) return null;
+  return header + " " + parts.join(",\n") + "\n" + main;
+}
+
+// Renders words that are keywords by position (INSERT IGNORE, DEFAULT VALUES ...) in uppercase.
+const upperWords = (toks: Token[]): string =>
+  toks.map((t) => t.text.toUpperCase()).join(" ");
+
+// ON CONFLICT [target] DO NOTHING | DO UPDATE SET ... / ON DUPLICATE KEY UPDATE ...
+// Kept on one line: its own SET / WHERE are short, and splitting them would need the UPDATE
+// grammar again. Only the fixed words are uppercased here; the rest goes through renderInline.
+function renderConflictClause(clause: Token[]): string {
+  if (
+    wordUpAt(clause, 1) === "DUPLICATE" &&
+    wordUpAt(clause, 2) === "KEY" &&
+    wordUpAt(clause, 3) === "UPDATE"
+  ) {
+    const rest = renderInline(clause.slice(4));
+    return "ON DUPLICATE KEY UPDATE" + (rest ? " " + rest : "");
+  }
+  if (wordUpAt(clause, 1) === "CONFLICT") {
+    const doAt = findTopLevel(clause, 2, (i) => wordUpAt(clause, i) === "DO");
+    if (doAt < clause.length) {
+      const target = renderInline(clause.slice(2, doAt));
+      const action = clause.slice(doAt + 1);
+      let actionText: string;
+      if (action.length === 1 && wordUpAt(action, 0) === "NOTHING") {
+        actionText = "NOTHING";
+      } else if (wordUpAt(action, 0) === "UPDATE" && wordUpAt(action, 1) === "SET") {
+        const rest = renderInline(action.slice(2));
+        actionText = "UPDATE SET" + (rest ? " " + rest : "");
+      } else {
+        actionText = renderInline(action);
+      }
+      return (
+        "ON CONFLICT" + (target ? " " + target : "") + " DO" + (actionText ? " " + actionText : "")
+      );
+    }
+  }
+  return renderInline(clause);
+}
+
+// Index of the first top-level position where `match` holds, from `start`, or toks.length.
+function findTopLevel(
+  toks: Token[],
+  start: number,
+  match: (i: number) => boolean,
+): number {
+  let depth = 0;
+  for (let i = start; i < toks.length; i++) {
+    if (depth === 0 && match(i)) return i;
+    if (toks[i].text === "(") depth++;
+    else if (toks[i].text === ")") depth--;
+  }
+  return toks.length;
+}
+
+// INSERT [words] INTO target [(cols)] VALUES (...), (...) | SELECT ... | WITH ... | DEFAULT VALUES | SET ...
+// followed by an optional tail: ON CONFLICT ... / ON DUPLICATE KEY UPDATE ... / RETURNING ...
+//
+//   INSERT INTO t (
+//     a,
+//     b
+//   )
+//   VALUES
+//     (1, 2),
+//     (3, 4)
+//   ON CONFLICT (a) DO NOTHING
+//   RETURNING
+//     a
+function formatInsert(toks: Token[]): string | null {
+  // Header up to INTO (INSERT IGNORE INTO, INSERT LOW_PRIORITY INTO ...). INTO is required: without
+  // it (MySQL allows `INSERT t ...`) the target cannot be told from a modifier
+  const into = toks.findIndex((t, idx) => idx > 0 && up(t) === "INTO");
+  if (into < 0 || into > 3) return null;
+  if (!toks.slice(1, into).every((t) => t.type === "word")) return null;
+  const header = upperWords(toks.slice(0, into + 1));
+
+  // Target: everything up to the column list or the source
+  const isSourceStart = (i: number): boolean => {
+    const w = wordUpAt(toks, i);
+    return (
+      toks[i].text === "(" ||
+      w === "VALUES" ||
+      w === "SELECT" ||
+      w === "WITH" ||
+      w === "SET" ||
+      (w === "DEFAULT" && wordUpAt(toks, i + 1) === "VALUES")
+    );
+  };
+  let i = into + 1;
+  const targetStart = i;
+  while (i < toks.length && !isSourceStart(i)) i++;
+  const target = toks.slice(targetStart, i);
+  if (target.length === 0 || i >= toks.length) return null;
+  let out = header + " " + renderInline(target);
+
+  // Column list
+  if (toks[i].text === "(") {
+    const close = closingParen(toks, i);
+    if (close < 0) return null;
+    const cols = toks.slice(i + 1, close);
+    // `INSERT INTO t (SELECT ...)` is a source in parentheses, not a column list: leave it
+    const first = up(cols[0]);
+    if (cols.length === 0 || first === "SELECT" || first === "WITH") return null;
+    out += " (\n" + renderCommaList(cols) + "\n)";
+    i = close + 1;
+    if (i >= toks.length) return null;
+  }
+
+  // Tail clauses. ON alone is a join condition inside a SELECT source, so only the two-word forms
+  const isTailStart = (k: number): boolean => {
+    const w = wordUpAt(toks, k);
+    if (w === "RETURNING") return isReturningClause(toks, k);
+    if (w !== "ON") return false;
+    const w2 = wordUpAt(toks, k + 1);
+    return w2 === "CONFLICT" || w2 === "DUPLICATE";
+  };
+  const tailStart = findTopLevel(toks, i, isTailStart);
+  const source = toks.slice(i, tailStart);
+  if (source.length === 0) return null;
+
+  const sourceWord = up(source[0]);
+  if (sourceWord === "VALUES") {
+    const rows = renderCommaList(source.slice(1));
+    if (!rows) return null;
+    out += "\nVALUES\n" + rows;
+  } else if (sourceWord === "SELECT" || sourceWord === "WITH") {
+    const inner = formatStatement(source);
+    if (inner === null) return null;
+    out += "\n" + inner;
+  } else if (sourceWord === "SET") {
+    // MySQL: INSERT INTO t SET a = 1, b = 2
+    out += "\nSET\n" + renderCommaList(source.slice(1));
+  } else {
+    // DEFAULT VALUES. Anything after the two words is not something this grammar knows
+    if (source.length !== 2) return null;
+    out += "\nDEFAULT VALUES";
+  }
+
+  // Tail: one clause per line. RETURNING lists its columns; the conflict clause stays on one line
+  let k = tailStart;
+  while (k < toks.length) {
+    const next = findTopLevel(toks, k + 1, isTailStart);
+    const clause = toks.slice(k, next);
+    if (up(clause[0]) === "RETURNING") {
+      out += "\nRETURNING\n" + renderCommaList(clause.slice(1));
+    } else {
+      out += "\n" + renderConflictClause(clause);
+    }
+    k = next;
+  }
+  return out;
+}
+
+// Formats one statement (no surrounding comments, no trailing semicolon). The grammar is picked
+// from the first word. Returns null if it cannot be formatted.
+function formatStatement(toks: Token[]): string | null {
+  switch (up(toks[0])) {
+    case "SELECT":
+      return formatClauses(toks, "select");
+    case "WITH":
+      return formatWith(toks);
+    case "UPDATE":
+      return formatClauses(toks, "update");
+    case "DELETE":
+      return formatClauses(toks, "delete");
+    case "INSERT":
+      return formatInsert(toks);
+    default:
+      return null;
+  }
+}
+
 // The core of formatting. Returns null if it cannot be formatted.
+const ATOMS = new Set<TokType>(["word", "number", "string"]);
+
+// Punctuation that may touch other punctuation without forming an operator with it
+const SEPARATORS = new Set(["(", ")", ",", ";", ".", "[", "]"]);
+
+// Operators that are complete on their own, so a `-` / `+` written right after one is a sign
+const SIGN_MAY_FOLLOW = new Set(["=", "<", ">", "<=", ">=", "<>", "!=", "*", "/", "%", "+", "-", "||"]);
+
+// Whether the text holds something this tokenizer does not model well enough to move whitespace
+// around it. `raw` is the token sequence including whitespace tokens. sameTokens cannot catch these:
+// it compares the same (wrong) tokens on both sides.
+function unsafeToLayOut(raw: Token[], dialect?: SqlDialect): boolean {
+  let depth = 0;
+  let writes = false;
+  let bracket = false;
+  for (let i = 0; i < raw.length; i++) {
+    const t = raw[i];
+    const next = raw[i + 1];
+    // Words, numbers and literals written without a space between them are one token in some
+    // dialect that this tokenizer split (X'41', E'..', U&'..', _utf8'..', MySQL 0b101); a space in
+    // between makes it something else. T-SQL N'..' is already one token
+    if (next && ATOMS.has(t.type) && ATOMS.has(next.type)) return true;
+    if (t.type === "string") {
+      // PostgreSQL joins string literals separated by a newline ('a'\n'b' = 'ab'); on one line
+      // the same text is a syntax error
+      if (next?.type === "ws" && next.text.includes("\n") && raw[i + 2]?.type === "string") return true;
+      // Whether a backslash escapes the closing quote depends on the engine (MySQL: yes; SQLite,
+      // PostgreSQL, SQL Server: no). A wrong guess moves the end of the string, and with it what is
+      // code and what is a comment
+      if (t.text[0] !== "[" && t.text.includes("\\")) return true;
+      continue;
+    }
+    if (t.type === "word") {
+      // Dollar-quoted string ($$...$$ / $tag$...$tag$, PostgreSQL / DuckDB): read as plain words,
+      // so the whitespace inside the literal would be rewritten
+      if (/\$[^$]*\$/.test(t.text)) return true;
+      const w = t.text.toUpperCase();
+      if (w === "UPDATE" || w === "DELETE" || w === "INSERT") writes = true;
+      continue;
+    }
+    if (t.type !== "punct") continue;
+    if (t.text === "(") depth++;
+    else if (t.text === ")") {
+      depth--;
+      if (depth < 0) return true;
+    } else if (t.text === "[") bracket = true;
+    // Named parameter (:name, queryParams.ts), host variables, and @local / @@global variables
+    // (T-SQL, MySQL): `: name` / `@ @ SPID` are not the same thing
+    if ((t.text === ":" || t.text === "@") && next && next.type !== "ws") return true;
+    // Numbered / prefixed placeholders and names the tokenizer splits (SQLite `?1`, `$1` where `$`
+    // is not a word character, T-SQL `#temp`): the prefix must touch what follows. A bare `?` is
+    // followed by whitespace or a separator and stays formattable
+    if ((t.text === "?" || t.text === "$" || t.text === "#") && next && ATOMS.has(next.type)) return true;
+    // U&'d!0061ta' / U&"d!0061ta" (PostgreSQL Unicode escapes): the prefix must touch the quote
+    if (t.text === "&" && next?.type === "string") return true;
+    // Two symbols written together that the tokenizer split may be one operator it does not know
+    // (T-SQL `+=`, PostgreSQL `<->`, `&&`, `!~`, `@>` ...); a space between them breaks it. Brackets,
+    // commas and dots are separators. A sign after a comparison or arithmetic operator (`=-1`,
+    // `*-1`) is two tokens anyway; after anything else it may be part of the operator
+    // (PostgreSQL `?-`, `@-@`, `|+|` ...)
+    if (
+      next?.type === "punct" &&
+      !SEPARATORS.has(t.text) &&
+      !SEPARATORS.has(next.text) &&
+      !((next.text === "-" || next.text === "+") && SIGN_MAY_FOLLOW.has(t.text))
+    ) {
+      return true;
+    }
+  }
+  // Unbalanced parentheses: the statement is not finished, clause boundaries are a guess
+  if (depth !== 0) return true;
+  // SQLite / MySQL-compatible bracket identifiers ([a-b]) are not lexed outside T-SQL (there `[` is
+  // also the array subscript), so spacing inside would rename the column. In a SELECT that is an
+  // error at worst; in a write statement it can hit another column
+  if (bracket && writes && dialect !== "mssql") return true;
+  return false;
+}
+
 function tryFormat(sql: string, dialect?: SqlDialect): string | null {
-  let toks = tokenize(sql, dialect).filter((t) => t.type !== "ws");
+  const raw = tokenize(sql, dialect);
+  if (unsafeToLayOut(raw, dialect)) return null;
+  let toks = raw.filter((t) => t.type !== "ws");
   if (toks.length === 0) return null;
+  markNames(toks);
+  if (dialect === "mssql") markNonReservedInWrites(toks);
 
   // Do not format when line comments are present, for safety (to avoid code being
   // commented out by a broken layout)
@@ -621,13 +1170,10 @@ function tryFormat(sql: string, dialect?: SqlDialect): string | null {
     }
   }
 
-  // Only SELECT is supported at the start (WITH / INSERT / UPDATE / DELETE are unsupported)
-  if (up(toks[0]) !== "SELECT") return null;
+  const body = formatStatement(toks);
+  if (body === null) return null;
 
-  const clauses = segment(toks);
-  if (!clauses) return null;
-
-  let out = clauses.map(renderClause).join("\n");
+  let out = body;
   if (semi) out += ";";
 
   const pre = preamble.map((t) => t.text).join("\n");
