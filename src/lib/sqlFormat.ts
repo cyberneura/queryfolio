@@ -31,6 +31,8 @@ type TokType =
 interface Token {
   type: TokType;
   text: string;
+  /** A word next to a dot: part of a qualified name, never a keyword (`markQualifiedNames`) */
+  name?: boolean;
 }
 
 /**
@@ -276,15 +278,25 @@ function tokenize(sql: string, dialect?: SqlDialect): Token[] {
   return tokens;
 }
 
-const isWord = (t: Token | undefined): boolean => !!t && t.type === "word";
-const up = (t: Token | undefined): string =>
-  t && t.type === "word" ? t.text.toUpperCase() : "";
+// A word that is part of a qualified name (`app.order`, `t.select`) is a name even when it spells a
+// keyword: MySQL allows reserved words after a dot, and names are case-sensitive on some servers.
+// Such tokens are flagged (`markQualifiedNames`) and are then neither uppercased nor read as the
+// start of a clause.
+const isWord = (t: Token | undefined): boolean => !!t && t.type === "word" && !t.name;
+const up = (t: Token | undefined): string => (isWord(t) ? (t as Token).text.toUpperCase() : "");
 const wordUpAt = (toks: Token[], i: number): string =>
   isWord(toks[i]) ? toks[i].text.toUpperCase() : "";
 
+function markQualifiedNames(toks: Token[]): void {
+  for (let i = 0; i < toks.length; i++) {
+    if (toks[i].type !== "word") continue;
+    if (toks[i - 1]?.text === "." || toks[i + 1]?.text === ".") toks[i].name = true;
+  }
+}
+
 // Display text of a word token. Keywords are uppercased; others keep the original.
 function displayText(t: Token): string {
-  if (t.type === "word" && KEYWORDS.has(t.text.toUpperCase())) {
+  if (t.type === "word" && !t.name && KEYWORDS.has(t.text.toUpperCase())) {
     return t.text.toUpperCase();
   }
   return t.text;
@@ -306,7 +318,7 @@ function needSpace(prev: Token, cur: Token): boolean {
   // The ( of a function call sticks to the identifier (count(*) etc.).
   // A ( after a reserved word gets a space (IN (...), VALUES (...) etc.).
   if (c === "(") {
-    if (prev.type === "word" && !KEYWORDS.has(p.toUpperCase())) return false;
+    if (prev.type === "word" && (prev.name || !KEYWORDS.has(p.toUpperCase()))) return false;
     return true;
   }
 
@@ -960,8 +972,8 @@ function formatStatement(toks: Token[]): string | null {
 }
 
 // The core of formatting. Returns null if it cannot be formatted.
-// Operators that form a compound assignment with a following `=` (T-SQL `n += 1`)
-const COMPOUND_ASSIGN_HEADS = new Set(["+", "-", "*", "/", "%", "&", "|", "^"]);
+// Punctuation that may touch other punctuation without forming an operator with it
+const SEPARATORS = new Set(["(", ")", ",", ";", ".", "[", "]"]);
 
 // Whether the text holds something this tokenizer does not model well enough to move whitespace
 // around it. `raw` is the token sequence including whitespace tokens. sameTokens cannot catch these:
@@ -997,9 +1009,21 @@ function unsafeToLayOut(raw: Token[], dialect?: SqlDialect): boolean {
       depth--;
       if (depth < 0) return true;
     } else if (t.text === "[") bracket = true;
-    // Named parameter (:name, queryParams.ts) and host variables: `: name` is not the same thing
-    else if (t.text === ":" && next && next.type !== "ws") return true;
-    else if (COMPOUND_ASSIGN_HEADS.has(t.text) && next?.text === "=") return true;
+    // Named parameter (:name, queryParams.ts), host variables, and @local / @@global variables
+    // (T-SQL, MySQL): `: name` / `@ @ SPID` are not the same thing
+    if ((t.text === ":" || t.text === "@") && next && next.type !== "ws") return true;
+    // Two symbols written together that the tokenizer split may be one operator it does not know
+    // (T-SQL `+=`, PostgreSQL `<->`, `&&`, `!~`, `@>` ...); a space between them breaks it. Brackets,
+    // commas and dots are separators, and a sign after an operator (`=-1`) is two tokens anyway
+    if (
+      next?.type === "punct" &&
+      !SEPARATORS.has(t.text) &&
+      !SEPARATORS.has(next.text) &&
+      next.text !== "-" &&
+      next.text !== "+"
+    ) {
+      return true;
+    }
   }
   // Unbalanced parentheses: the statement is not finished, clause boundaries are a guess
   if (depth !== 0) return true;
@@ -1015,6 +1039,7 @@ function tryFormat(sql: string, dialect?: SqlDialect): string | null {
   if (unsafeToLayOut(raw, dialect)) return null;
   let toks = raw.filter((t) => t.type !== "ws");
   if (toks.length === 0) return null;
+  markQualifiedNames(toks);
 
   // Do not format when line comments are present, for safety (to avoid code being
   // commented out by a broken layout)

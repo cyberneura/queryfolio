@@ -217,6 +217,24 @@ test("names that look like keywords keep their case", () => {
     formatSql("select id, set, into from app.update"),
     lines("SELECT", "  id,", "  set,", "  into", "FROM", "  app.update"),
   );
+  // A reserved word after a dot is a name (MySQL allows it unquoted)
+  assert.equal(
+    formatSql("delete from app.order where id = 1"),
+    lines("DELETE FROM", "  app.order", "WHERE", "  id = 1"),
+  );
+  assert.equal(
+    formatSql("update app.group g set g.order = 1 where g.select = 2"),
+    lines("UPDATE", "  app.group g", "SET", "  g.order = 1", "WHERE", "  g.select = 2"),
+  );
+  assert.equal(
+    formatSql("insert into app.order (a) select t.from from app.join t where t.where in (1,2)"),
+    lines("INSERT INTO app.order (", "  a", ")", "SELECT", "  t.from", "FROM", "  app.join t", "WHERE", "  t.where IN (1, 2)"),
+  );
+  // a qualified function call keeps its parenthesis attached
+  assert.equal(
+    formatSql("select app.values(1), s.in(2) from t"),
+    lines("SELECT", "  app.values(1),", "  s.in(2)", "FROM", "  t"),
+  );
   // `returning` as a table, an alias, a column: not the clause
   assert.equal(
     formatSql("update returning set id = 1 where id = 2"),
@@ -257,6 +275,13 @@ test("text that cannot be laid out safely comes back untouched", () => {
     "update t set a = 1 where state = :state",
     "select * from t where id = :id",
     "update t set n += 1 where id = 2",
+    // @local / @@global variables and operators the tokenizer does not know
+    "update t set session_id = @@SPID where id = 1",
+    "update t set a = @v where id = @id",
+    "select a from t where tags @> b",
+    "select a from t order by p <-> q",
+    "select a from t where x && y",
+    "select a from t where name !~ 'x'",
     "select X'4142' from t",
     "select E'a\\n' from t",
     // Unfinished statements
@@ -275,6 +300,11 @@ test("text that cannot be laid out safely comes back untouched", () => {
     lines("SELECT", "  x::text,", "  y := 1", "FROM", "  t"),
   );
   assert.notEqual(formatSql("select arr[1] from t"), "select arr[1] from t");
+  // a sign after an operator is two tokens anyway (the space after it is how SELECT was always rendered)
+  assert.equal(
+    formatSql("select a from t where x=-1 and y>=+2 and f(-1,-2) > (-3)"),
+    lines("SELECT", "  a", "FROM", "  t", "WHERE", "  x = - 1", "  AND y >= + 2", "  AND f(- 1, - 2) > (- 3)"),
+  );
   // T-SQL brackets are lexed as identifiers, so they are fine in a write
   assert.equal(
     formatSql("update t set [a-b] = 7", "mssql"),
