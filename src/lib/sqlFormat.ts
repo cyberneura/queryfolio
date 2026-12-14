@@ -321,11 +321,30 @@ function markNames(toks: Token[]): void {
       // level; stop at anything that ends the list
       k++;
       while (k < toks.length && (toks[k].text === "." || toks[k].name)) k++;
-      if (wordUpAt(toks, k) === "AS") k++;
-      if (toks[k]?.type === "word" && !KEYWORDS.has(toks[k].text.toUpperCase()) && toks[k + 1]?.text === ",") k++;
+      if (wordUpAt(toks, k) === "AS") {
+        // `users AS ilike`: the alias is a name whatever it spells
+        k++;
+        if (toks[k]?.type === "word") {
+          toks[k].name = true;
+          k++;
+        }
+      } else if (toks[k]?.type === "word" && !KEYWORDS.has(toks[k].text.toUpperCase()) && toks[k + 1]?.text === ",") k++;
       if (toks[k]?.text !== ",") break;
       k++;
     }
+  }
+  // A word used as a qualifier (`ilike.x`) or declared as an alias is that name wherever else it is
+  // written (`update users ilike set ilike.x = 1`): uppercasing only the declaration breaks the
+  // references where aliases are case-sensitive (MySQL on Unix)
+  const qualifiers = new Set<string>();
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t.type !== "word" || !t.name) continue;
+    if (toks[i + 1]?.text === "." || wordUpAt(toks, i - 1) === "AS") qualifiers.add(t.text.toUpperCase());
+  }
+  if (qualifiers.size === 0) return;
+  for (const t of toks) {
+    if (t.type === "word" && qualifiers.has(t.text.toUpperCase())) t.name = true;
   }
 }
 
@@ -1053,6 +1072,8 @@ function unsafeToLayOut(raw: Token[], dialect?: SqlDialect): boolean {
     // Named parameter (:name, queryParams.ts), host variables, and @local / @@global variables
     // (T-SQL, MySQL): `: name` / `@ @ SPID` are not the same thing
     if ((t.text === ":" || t.text === "@") && next && next.type !== "ws") return true;
+    // U&'d!0061ta' / U&"d!0061ta" (PostgreSQL Unicode escapes): the prefix must touch the quote
+    if (t.text === "&" && next?.type === "string") return true;
     // Two symbols written together that the tokenizer split may be one operator it does not know
     // (T-SQL `+=`, PostgreSQL `<->`, `&&`, `!~`, `@>` ...); a space between them breaks it. Brackets,
     // commas and dots are separators, and a sign after an operator (`=-1`) is two tokens anyway

@@ -274,6 +274,18 @@ test("names that look like keywords keep their case", () => {
 
 // Text the tokenizer does not model: moving whitespace there would change the statement, and the
 // token comparison cannot notice (it reads both sides the same wrong way).
+test("aliases keep their case where they are declared and where they are used", () => {
+  assert.equal(
+    formatSql("update users as ilike set ilike.x = 1 where ilike.id = 2"),
+    lines("UPDATE", "  users AS ilike", "SET", "  ilike.x = 1", "WHERE", "  ilike.id = 2"),
+  );
+  assert.equal(
+    formatSql("update users ilike set ilike.x = 1 where ilike.id = 2"),
+    lines("UPDATE", "  users ilike", "SET", "  ilike.x = 1", "WHERE", "  ilike.id = 2"),
+  );
+  assert.match(formatSql("select ilike.x from users as ilike where ilike.x like 'a'"), /users AS ilike/);
+});
+
 test("text that cannot be laid out safely comes back untouched", () => {
   for (const sql of [
     // SQLite bracket identifier in a write: `[a - b]` would be another column
@@ -297,6 +309,8 @@ test("text that cannot be laid out safely comes back untouched", () => {
     "select a from t where name !~ 'x'",
     "select X'4142' from t",
     "insert into t values (0b101)",
+    "insert into t values (U&'d!0061ta' UESCAPE '!')",
+    'select U&"d!0061ta" from t',
     "select 1e from t",
     // PostgreSQL joins literals across a newline; on one line it is a syntax error
     "insert into t(v) values ('a'\n'b')",
