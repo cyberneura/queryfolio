@@ -1098,6 +1098,10 @@ function unsafeToLayOut(raw: Token[], dialect?: SqlDialect): boolean {
     // Named parameter (:name, queryParams.ts), host variables, and @local / @@global variables
     // (T-SQL, MySQL): `: name` / `@ @ SPID` are not the same thing
     if ((t.text === ":" || t.text === "@") && next && next.type !== "ws") return true;
+    // Numbered / prefixed placeholders and names the tokenizer splits (SQLite `?1`, `$1` where `$`
+    // is not a word character, T-SQL `#temp`): the prefix must touch what follows. A bare `?` is
+    // followed by whitespace or a separator and stays formattable
+    if ((t.text === "?" || t.text === "$" || t.text === "#") && next && ATOMS.has(next.type)) return true;
     // U&'d!0061ta' / U&"d!0061ta" (PostgreSQL Unicode escapes): the prefix must touch the quote
     if (t.text === "&" && next?.type === "string") return true;
     // Two symbols written together that the tokenizer split may be one operator it does not know

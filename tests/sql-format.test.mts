@@ -373,6 +373,20 @@ test("SQL Server write statements keep words that are identifiers there", () => 
   assert.match(formatSql("select a from t where b like 'x' order by a", "mssql"), /ORDER BY/);
 });
 
+test("prefixed placeholders the tokenizer splits are left alone", () => {
+  // SQLite `?1` would come out as `? 1`
+  const numbered = "insert into t(x) values (?1)";
+  assert.equal(formatSql(numbered), numbered);
+  const temp = "delete from #tmp where id = 1";
+  assert.equal(formatSql(temp), temp);
+  // a bare `?` and `$1` (one word) are still laid out
+  assert.equal(
+    formatSql("insert into t(x) values (?, ?)"),
+    lines("INSERT INTO t (", "  x", ")", "VALUES", "  (?, ?)"),
+  );
+  assert.match(formatSql("update t set a = $1 where id = $2"), /a = \$1/);
+});
+
 test("formatting the output again gives the same text", () => {
   for (const sql of [
     "with a as (select 1 as x) select x from a",
