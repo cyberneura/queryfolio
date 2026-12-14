@@ -524,6 +524,12 @@
     }
   }
 
+  // Remember which query files are open so the next launch can reopen them (the store decides
+  // whether anything is written; it reads the tab list and the active tab, not the SQL).
+  $effect(() => {
+    appStore.persistSessionTabs();
+  });
+
   // Reset the selection tracking state and the replace pane on tab switch / close.
   // Depend on the active tab ID: when a same-named file is opened under a different connection,
   // only the tab can switch while selectedFile (the file name) stays the same, so depending on
@@ -806,6 +812,13 @@
       // Later requests arrive directly via the open-query-file event (nothing is dropped).
       try {
         const { targets, errors } = await frontendReady();
+        // Reopen the tabs of the last session first, on the same queue as the open requests. When
+        // the launch names files to open, those end up active and the saved active tab is not
+        // shown (its connection is then not opened either).
+        const activateSaved = targets.length === 0;
+        openQueue = openQueue
+          .then(() => appStore.restoreSessionTabs(activateSaved))
+          .catch(() => {});
         // Put them on the same queue as live events and open them serially (avoids running concurrently
         // with live events that arrive right after ready).
         for (const target of targets) {
@@ -822,6 +835,8 @@
         toast.error("Failed to open the requested file", {
           description: String(e),
         });
+        // The restore was not queued if frontend_ready itself failed (a second call is a no-op)
+        openQueue = openQueue.then(() => appStore.restoreSessionTabs()).catch(() => {});
       }
     })();
 
