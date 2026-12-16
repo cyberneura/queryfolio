@@ -152,6 +152,9 @@ export const resetConnections = () => invoke<void>("reset_connections");
 /// logRefetch is the Run and Log re-fetch (CYBERNEURA-DEV-1167): no default_limit, cancellable as
 /// the connection's running query, always read-only (the agent guard, whatever writable says),
 /// and refused when the active schema is no longer expectedSchema.
+/// fullFetch is the Copy / Export re-fetch (CYBERNEURA-DEV-1572), required with
+/// applyDefaultLimit = false: refused with SCHEMA_CHANGED_ERROR_MESSAGE (outputRefetch.ts) when
+/// the active schema is no longer expectedSchema.
 export const runQuery = (
   connection: string,
   sql: string,
@@ -160,6 +163,7 @@ export const runQuery = (
   applyDefaultLimit?: boolean,
   logRefetch?: { expectedSchema: string | null },
   transaction?: number | null,
+  fullFetch?: { expectedSchema: string | null },
 ) =>
   invoke<QueryResult>("run_query", {
     connection,
@@ -169,6 +173,7 @@ export const runQuery = (
     applyDefaultLimit,
     logRefetch: logRefetch ?? null,
     transaction: transaction ?? null,
+    fullFetch: fullFetch ?? null,
   });
 
 /// Start a manual transaction on the connection (CYBERNEURA-DEV-1398) and return its id. The

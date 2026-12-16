@@ -601,25 +601,33 @@ async fn run_query(
     // Copy / Export want all rows rather than the display for the result table, so they call with false.
     apply_default_limit: Option<bool>,
     // The Run and Log re-fetch (CYBERNEURA-DEV-1167): see QueryMode::LogRefetch
-    log_refetch: Option<LogRefetch>,
+    log_refetch: Option<Refetch>,
+    // The Copy / Export re-fetch (CYBERNEURA-DEV-1572): see QueryMode::FullFetch. Required
+    // together with apply_default_limit = false
+    full_fetch: Option<Refetch>,
     // The id of the manual transaction the frontend believes is open on the connection
     // (CYBERNEURA-DEV-1398). When it is no longer the open one, nothing runs (see run_query_in_mode)
     transaction: Option<u64>,
 ) -> Result<QueryResult, AppError> {
-    let mode = if let Some(LogRefetch { expected_schema }) = log_refetch {
+    let mode = if let Some(Refetch { expected_schema }) = log_refetch {
         QueryMode::LogRefetch { expected_schema }
     } else if apply_default_limit.unwrap_or(true) {
         QueryMode::Display
+    } else if let Some(Refetch { expected_schema }) = full_fetch {
+        QueryMode::FullFetch { expected_schema }
     } else {
-        QueryMode::FullFetch
+        // A re-fetch that cannot say which database its rows came from could read another one
+        return Err(AppError::Config(
+            "A full re-fetch needs the database the displayed result came from".into(),
+        ));
     };
     run_query_in_mode(&state, connection, sql, max_rows, writable, mode, transaction).await
 }
 
-/// run_query's log_refetch argument
+/// run_query's log_refetch / full_fetch argument
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct LogRefetch {
+struct Refetch {
     /// The active schema the displayed run used
     expected_schema: Option<String>,
 }
@@ -631,8 +639,10 @@ enum QueryMode {
     /// connection's running query (what Cancel stops)
     Display,
     /// Copy / Export re-fetching every row: no default_limit, and not registered — it can run
-    /// alongside the displayed run, so a Cancel must not abort it or drop the tunnel it uses
-    FullFetch,
+    /// alongside the displayed run, so a Cancel must not abort it or drop the tunnel it uses.
+    /// Refused when the active schema is no longer expected_schema (CYBERNEURA-DEV-1572): the
+    /// output would hold another database's rows instead of the result on screen
+    FullFetch { expected_schema: Option<String> },
     /// Run and Log re-running a marked statement whose displayed result was cut, to log every
     /// row. No default_limit, registered (the frontend shows it as part of the run and Cancel has
     /// to stop it), and **always under the agent's read-only guard** (statement whitelist + a
@@ -647,6 +657,23 @@ enum QueryMode {
 impl QueryMode {
     fn is_log_refetch(&self) -> bool {
         matches!(self, QueryMode::LogRefetch { .. })
+    }
+
+    fn is_full_fetch(&self) -> bool {
+        matches!(self, QueryMode::FullFetch { .. })
+    }
+
+    /// A re-fetch reads the rows of a result already on screen, so it has to run against the
+    /// same database: refused when the active schema changed after the displayed run
+    fn check_schema(&self, schema: &Option<String>) -> Result<(), AppError> {
+        match self {
+            QueryMode::LogRefetch { expected_schema } | QueryMode::FullFetch { expected_schema }
+                if schema != expected_schema =>
+            {
+                Err(AppError::SchemaChanged)
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -665,7 +692,7 @@ async fn run_query_in_mode(
     // Only executions the frontend shows as running are registered.
     // Registered before anything can wait, so that cancel_query reaches this run even while it
     // is still getting a connection
-    let registered = mode != QueryMode::FullFetch;
+    let registered = !mode.is_full_fetch();
     let run_guard = registered.then(|| state.query_runs.start(&connection));
     let run = run_guard.as_ref();
     let prepared = db::abortable(run, async {
@@ -680,15 +707,7 @@ async fn run_query_in_mode(
         } else {
             0
         };
-        if let QueryMode::LogRefetch { expected_schema } = &mode {
-            if schema != *expected_schema {
-                return Err(AppError::Config(
-                    "The active database changed after the query ran, so it was not run again \
-                     for the log"
-                        .into(),
-                ));
-            }
-        }
+        mode.check_schema(&schema)?;
         Ok((server, schema, default_limit))
     })
     .await;
@@ -3750,5 +3769,33 @@ mod cancel_tests {
             Some("previous")
         );
         accept.abort();
+    }
+}
+
+#[cfg(test)]
+mod refetch_schema_tests {
+    use super::*;
+
+    /// A re-fetch of a displayed result runs only against the database the result came from
+    /// (CYBERNEURA-DEV-1572: Copy / Export after switching the database in SCHEMAS)
+    #[test]
+    fn refetch_is_refused_after_the_active_schema_changed() {
+        let shown = Some("app".to_string());
+        let other = Some("other".to_string());
+        for mode in [
+            QueryMode::FullFetch { expected_schema: shown.clone() },
+            QueryMode::LogRefetch { expected_schema: shown.clone() },
+        ] {
+            assert!(mode.check_schema(&shown).is_ok());
+            let err = mode.check_schema(&other).unwrap_err();
+            assert!(matches!(err, AppError::SchemaChanged));
+            // No database selected at the displayed run, one selected now, and the reverse
+            assert!(mode.check_schema(&None).is_err());
+        }
+        let unselected = QueryMode::FullFetch { expected_schema: None };
+        assert!(unselected.check_schema(&None).is_ok());
+        assert!(unselected.check_schema(&shown).is_err());
+        // The displayed run itself is not a re-fetch
+        assert!(QueryMode::Display.check_schema(&other).is_ok());
     }
 }

@@ -30,6 +30,7 @@ import {
 } from "$lib/editor/tabCycle";
 import { buildEngineHelpContext } from "$lib/help";
 import { parsePlanTree, planTreeToText } from "$lib/planTree";
+import { isSchemaChangedError } from "$lib/outputRefetch";
 import {
   RESTORE_TABS_KEY,
   SESSION_TABS_KEY,
@@ -2776,30 +2777,48 @@ const EXPORT_MAX_ROWS = 1_000_000;
 /// `truncated` can be set even for write statements such as INSERT ... RETURNING, so
 /// the presence of applied_limit alone cannot guarantee safety.
 ///
+/// **The rows must come from the database the result tab ran on** (CYBERNEURA-DEV-1572): the
+/// backend refuses the re-fetch when the connection's active schema is no longer `tab.schema`
+/// (switched in SCHEMAS after the run), and SCHEMA_CHANGED is returned.
+///
 /// Returns null when re-fetching is unnecessary or impossible, and the caller uses the displayed result
-/// (in that case the caller warns about the cutoff with a toast).
+/// (in that case the caller warns about the cutoff with a toast). SCHEMA_CHANGED: the same, with
+/// a warning that the database was switched.
 const fetchResultWithoutDefaultLimit = async (
   tab: ResultTab,
-): Promise<QueryResult | null> => {
-  const result = tab.result;
+): Promise<QueryResult | null | typeof SCHEMA_CHANGED> => {
+  // Take the tab's run before awaiting: a new run can reuse the tab meanwhile, and the
+  // statement re-fetched has to be the one judged safe to run again, against its database
+  const { result, connection, sql, schema } = tab;
   if (!result || (result.applied_limit == null && !result.truncated)) {
     return null;
   }
-  if (!(await api.canRerunForOutput(tab.connection, tab.sql))) {
+  if (!(await api.canRerunForOutput(connection, sql))) {
     return null;
   }
-  return await api.runQuery(
-    tab.connection,
-    tab.sql,
-    EXPORT_MAX_ROWS,
-    // Run with the same privileges as the original execution (judged read-only, so no writes happen)
-    effectiveWritable(tab.connection),
-    false,
-    undefined,
-    // Inside a manual transaction, on its session: the rows have to include its own changes
-    transactionOf(tab.connection),
-  );
+  try {
+    return await api.runQuery(
+      connection,
+      sql,
+      EXPORT_MAX_ROWS,
+      // Run with the same privileges as the original execution (judged read-only, so no writes happen)
+      effectiveWritable(connection),
+      false,
+      undefined,
+      // Inside a manual transaction, on its session: the rows have to include its own changes
+      transactionOf(connection),
+      { expectedSchema: schema },
+    );
+  } catch (e) {
+    if (isSchemaChangedError(toErrorMessage(e))) {
+      return SCHEMA_CHANGED;
+    }
+    throw e;
+  }
 };
+
+/// fetchResultWithoutDefaultLimit: the active database changed after the result ran
+const SCHEMA_CHANGED = "schema-changed" as const;
 
 /// Run SQL from the editor. Returns its result on success
 /// (null if not run, failed, or cancelled).
