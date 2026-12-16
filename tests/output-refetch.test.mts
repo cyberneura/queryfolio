@@ -6,10 +6,14 @@ import {
   SCHEMA_CHANGED_ERROR_MESSAGE,
 } from "../src/lib/outputRefetch.ts";
 
+// Windows checkouts may have CRLF line endings
+const readSource = (path: string): string =>
+  readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+
 // CYBERNEURA-DEV-1572: Copy / Export after switching the database do not re-fetch
 
 test("the schema-changed message is the backend's AppError::SchemaChanged", () => {
-  const errorRs = readFileSync(new URL("../src-tauri/src/error.rs", import.meta.url), "utf8");
+  const errorRs = readSource("../src-tauri/src/error.rs");
   assert.ok(
     errorRs.includes(`#[error("${SCHEMA_CHANGED_ERROR_MESSAGE}")]\n    SchemaChanged,`),
     "error.rs and outputRefetch.ts must spell the message the same way",
@@ -23,7 +27,7 @@ test("only the schema-changed refusal falls back to the displayed result", () =>
 });
 
 test("the Copy / Export re-fetch passes the result tab's database to the backend", () => {
-  const store = readFileSync(new URL("../src/lib/stores/app.svelte.ts", import.meta.url), "utf8");
+  const store = readSource("../src/lib/stores/app.svelte.ts");
   const start = store.indexOf("const fetchResultWithoutDefaultLimit");
   const body = store.slice(start, store.indexOf("\n};", start));
   // Taken from the tab before the first await, then used for the re-fetch
