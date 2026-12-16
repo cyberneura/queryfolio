@@ -3969,10 +3969,10 @@ export default {
   rollbackTransaction(connection: string) {
     return finishTransaction(connection, false, true);
   },
-  /// Toggle the Writable switch. For a config-readonly connection the backend rejects writes,
+  /// Set the Writable switch. For a config-readonly connection the backend rejects writes,
   /// but the state itself is kept as a session setting across connections
-  toggleWritable() {
-    writable = !writable;
+  setWritable(value: boolean) {
+    writable = value;
   },
   /// The selected connection's engine capability declaration (null if none selected).
   /// Used to decide whether to show the TABLES pane and the query file extension
