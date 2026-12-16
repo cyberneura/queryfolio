@@ -6,6 +6,7 @@
   import * as api from "$lib/api";
   import appStore, { isExplainSql } from "$lib/stores/app.svelte";
   import type { ResultTab } from "$lib/stores/app.svelte";
+  import { SCHEMA_CHANGED_OUTPUT_WARNING } from "$lib/outputRefetch";
   import {
     toCsv,
     toCsvRange,
@@ -1287,7 +1288,14 @@
     let full: api.QueryResult | null = null;
     preparingOutput = true;
     try {
-      full = await appStore.fetchResultWithoutDefaultLimit(tab);
+      const fetched = await appStore.fetchResultWithoutDefaultLimit(tab);
+      if (fetched === "schema-changed") {
+        // The database was switched after the run: the displayed rows are the result on screen,
+        // a re-fetch would read another database (CYBERNEURA-DEV-1572)
+        toast.warning(SCHEMA_CHANGED_OUTPUT_WARNING);
+      } else {
+        full = fetched;
+      }
     } catch (e) {
       // If the refetch fails, do not silently output the displayed result
       // (unknowingly outputting something with a different row count is more dangerous)

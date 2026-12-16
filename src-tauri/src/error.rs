@@ -48,6 +48,12 @@ pub enum AppError {
     #[error("The manual transaction on this connection is no longer open (it was rolled back). Statement was not executed.")]
     TransactionEnded,
 
+    /// A re-fetch of a displayed result (Copy / Export, Run and Log) found that the active
+    /// database changed after the displayed run, and ran nothing. The frontend matches this
+    /// string to fall back to the displayed result
+    #[error("The active database changed after the query ran, so it was not run again.")]
+    SchemaChanged,
+
     /// The query was aborted by a user cancel request.
     /// The frontend matches this string ("Query cancelled") to show it as a
     /// cancellation rather than an error.
