@@ -375,7 +375,7 @@ pub fn read_query_file(
 /// it**. The mode of an existing directory is not changed (a setting the user intentionally
 /// loosened is not tightened later; the same idea as write_file_atomic, which inherits existing
 /// permissions on write).
-fn ensure_dir_700(dir: &Path) -> Result<(), AppError> {
+pub(crate) fn ensure_dir_700(dir: &Path) -> Result<(), AppError> {
     // Collect the levels that need creating, from the deepest one upward.
     let mut missing = Vec::new();
     let mut current = Some(dir);
@@ -467,7 +467,7 @@ fn create_new_file_600(path: &Path) -> std::io::Result<fs::File> {
 ///
 /// Windows `fs::rename` also replaces an existing file, equivalent to `MOVEFILE_REPLACE_EXISTING`
 /// (the same premise as `move_query_file` crushing a reserved empty file with rename).
-fn write_file_atomic(path: &Path, content: &str) -> Result<(), AppError> {
+pub(crate) fn write_file_atomic(path: &Path, content: &str) -> Result<(), AppError> {
     /// Upper limit on retries when the temporary file name is already taken.
     /// The name is pid + sequence number, so the first attempt normally succeeds (it advances only
     /// when there are leftovers or links).

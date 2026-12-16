@@ -97,9 +97,9 @@ const skill = skillBody(
 );
 
 test("the shipped skill is sent whole, without its frontmatter", () => {
-  assert.ok(skill.startsWith("# Queryfolio query files"));
+  assert.ok(skill.startsWith("# Queryfolio\n") || skill.startsWith("# Queryfolio\r\n"));
   assert.ok(skill.includes("\n## Run and Log"));
-  assert.ok(skill.endsWith("`src/lib/components/SqlEditor.svelte`."));
+  assert.ok(skill.endsWith("[references/files-and-cli.md](references/files-and-cli.md)."));
   // CRLF checkouts (Windows) and a file without frontmatter
   assert.equal(skillBody("---\r\nname: x\r\n---\r\n\r\n# T\r\n\r\n---\r\nend"), "# T\r\n\r\n---\r\nend");
   assert.equal(skillBody("# T\n\n---\n\nx\n\n---\n"), "# T\n\n---\n\nx\n\n---");
@@ -127,4 +127,15 @@ test("the Run and Log rule needs an SQL connection but no editor context", () =>
   assert.ok(queued.endsWith("</queryfolio-context>\n\nx"));
   // Redis and Elasticsearch editors have no Run and Log
   assert.ok(!chatPrompt("x", context, { runLog: false }).includes("📝"));
+});
+
+test("the agent is told where the reference files of the skill are", () => {
+  const dir = "/home/me/.config/queryfolio/skill";
+  const first = chatPrompt("x", context, { skill, skillDir: dir });
+  assert.ok(first.includes(`The files it links to are below ${dir}\n`));
+  // Later messages carry the path again, also without an editor context
+  assert.ok(chatPrompt("x", context, { skillDir: dir }).includes(`${dir}/SKILL.md`));
+  assert.ok(chatPrompt("x", null, { skillDir: dir }).includes(`${dir}/SKILL.md`));
+  // They could not be written: the copy on GitHub
+  assert.ok(chatPrompt("x", context, { skill }).includes("below https://github.com/cyberneura/queryfolio/"));
 });

@@ -23,10 +23,14 @@ subscription). No API key is configured in Queryfolio. See
   the statement at the cursor. The first message of a chat also carries the
   table and column names (up to 8,000 characters). The open file is saved
   before the message is sent, so the agent reads what the editor shows.
-- **The Queryfolio skill**, with the first message of a chat: the whole body of
-  [`skills/queryfolio/SKILL.md`](../skills/queryfolio/SKILL.md) (about 25 KB),
-  built into the app, so it matches the app version and does not have to be
-  installed. On SQL connections every message also repeats the short rule for
+- **The Queryfolio skill**, built into the app, so it matches the app version
+  and does not have to be installed. The first message of a chat carries the
+  body of [`skills/queryfolio/SKILL.md`](../skills/queryfolio/SKILL.md). Its
+  reference files (how to connect to each engine, TLS, SSH, settings, how to use
+  the app, what to write per engine) are written to
+  `~/.config/queryfolio/skill/` when an agent starts, and the agent opens the
+  one a question needs, so you can ask it about Queryfolio too. Edits to that
+  copy are overwritten. On SQL connections every message also repeats the short rule for
   **Run and Log**: the agent puts a `-- 📝 <label>` marker above the statements
   it writes, you run them one at a time, and it reads the result that Queryfolio writes below
   them. (The AI field above the editor gets neither.)

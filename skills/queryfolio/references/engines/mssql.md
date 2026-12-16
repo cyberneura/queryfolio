@@ -18,7 +18,7 @@ OFFSET 20 ROWS FETCH NEXT 20 ROWS ONLY;
 ```
 
 A `SELECT` without any of those gets `TOP (n)` inserted automatically (500 rows
-unless the connection sets `default_limit`); the result header says when that
+unless the config sets `default_limit`); the result header says when that
 happened. Statements with `UNION` / `EXCEPT` / `INTERSECT`, `INTO`, `FOR XML` /
 `FOR JSON` or a `WITH` clause are left alone, because `TOP` on the first
 `SELECT` would change their meaning.
