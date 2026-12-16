@@ -100,14 +100,20 @@ const contextLines = (context: AgentEditorContext): string[] => {
 export const skillBody = (file: string): string =>
   file.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim();
 
+/// Where the linked files are when they could not be written to this machine
+const SKILL_URL = "https://github.com/cyberneura/queryfolio/tree/main/skills/queryfolio";
+
 /// The skill is written for an agent outside the app; the note in front of it says what is
 /// different in the chat pane
-const skillLines = (skill: string): string[] => [
+const skillLines = (skill: string, skillDir: string | null): string[] => [
   "<queryfolio-skill>",
-  "How Queryfolio keeps its files, and the Run and Log format. The text below is written for",
-  "agents outside the app. You are in the app's own chat pane, so edit the query file that is",
-  "open in the editor directly: you do not need `queryfolio write` / `queryfolio open` for it,",
-  "and the advice to prefer files that are not open does not apply.",
+  "How Queryfolio works. The text below is also used by agents outside the app. You are in the",
+  "app's own chat pane, so edit the query file that is open in the editor directly: you do not",
+  "need `queryfolio write` / `queryfolio open` for it, and advice to prefer files that are not",
+  "open does not apply.",
+  skillDir
+    ? `The files it links to are below ${skillDir}`
+    : `The files it links to are below ${SKILL_URL}`,
   "",
   skill,
   "</queryfolio-skill>",
@@ -133,6 +139,8 @@ export interface ChatPromptExtras {
   schema?: string;
   /// The output of skillBody (first message of a conversation only)
   skill?: string;
+  /// Directory with the files of the skill (null: not available on this machine)
+  skillDir?: string | null;
   /// The conversation's connection has an SQL editor, the only kind where Run and Log works
   runLog?: boolean;
 }
@@ -143,10 +151,10 @@ export interface ChatPromptExtras {
 export const chatPrompt = (
   request: string,
   context: AgentEditorContext | null,
-  { schema = "", skill = "", runLog = false }: ChatPromptExtras = {},
+  { schema = "", skill = "", skillDir = null, runLog = false }: ChatPromptExtras = {},
 ): string => {
-  const intro = skill ? skillLines(skill) : [];
-  if (!context && !runLog) {
+  const intro = skill ? skillLines(skill, skillDir) : [];
+  if (!context && !runLog && !skillDir) {
     return [...intro, request].join("\n");
   }
   const lines = [
@@ -155,6 +163,13 @@ export const chatPrompt = (
     "The user is working in Queryfolio, a SQL client. Edits to the open query file appear in",
     "its editor (already saved to disk; the user runs the SQL there, you cannot run it).",
     ...(runLog ? RUN_LOG_LINES : []),
+    // Repeated for the same reason as the Run and Log rule
+    ...(skillDir
+      ? [
+          "Before you answer about Queryfolio itself (features, connection settings), read",
+          `${skillDir}/SKILL.md and the reference file it names.`,
+        ]
+      : []),
     ...(context ? contextLines(context) : []),
   ];
   if (schema) {

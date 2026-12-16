@@ -1,7 +1,8 @@
 # Elasticsearch / OpenSearch
 
 Requests are written Kibana Console style: a method and path on one line, then
-an optional JSON body. Blank lines separate requests, and `#` starts a comment.
+an optional JSON body. The next method line starts the next request (a blank line
+does not), and a line starting with `#` is a comment.
 
 Run with the cursor inside a request to send just that one; select several to
 send them in order. Without a selection the block is taken from the method line

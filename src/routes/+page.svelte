@@ -688,7 +688,7 @@
     // connection, the open query file, the statement at the cursor; the table list and the
     // Queryfolio skill with the first message). Built when the message is actually sent, which
     // can be later than when it was typed (queued messages)
-    setPromptBuilder(async (connection, request, first) => {
+    setPromptBuilder(async (connection, request, first, skillDir) => {
       const snapshot = await appStore.agentEditorContext(
         connection,
         editor?.getCurrentStatement() ?? "",
@@ -699,6 +699,7 @@
       return chatPrompt(request, snapshot?.context ?? null, {
         schema: first ? snapshot?.schema : "",
         skill: first ? QUERYFOLIO_SKILL : "",
+        skillDir,
         runLog: info?.capabilities.editor_language === "sql",
       });
     });

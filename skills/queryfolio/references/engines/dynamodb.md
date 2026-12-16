@@ -81,7 +81,7 @@ not the work.
 ## Row limits
 
 PartiQL has no `LIMIT`. Queryfolio requests one page at a time and stops once it
-has `default_limit` rows (500 unless the connection says otherwise), then marks
+has `default_limit` rows (500 unless the config says otherwise), then marks
 the result truncated. Narrow the `WHERE` clause rather than expecting a limit
 clause to save you.
 

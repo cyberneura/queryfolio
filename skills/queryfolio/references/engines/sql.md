@@ -17,11 +17,13 @@ ignore errors and run the rest. A run that started with Writable on stops if
 Writable goes off — including by switching to another connection. Each
 statement runs on its own connection, so a selection containing transaction or
 session statements (`BEGIN`, `COMMIT`, `ROLLBACK`, `SET`, `LOCK`, temporary
-tables) is refused: a `ROLLBACK` would not undo the statements before it. The `📝` Run and Log marker is not written back
+tables) is refused: a `ROLLBACK` would not undo the statements before it. To run
+statements in one transaction, switch the connection from **Auto** to **Manual**
+above the editor and use its Commit / Rollback buttons. The `📝` Run and Log marker is not written back
 for a multi-statement run.
 
 `SELECT` without a `LIMIT` gets one appended automatically — 500 rows unless the
-connection sets `default_limit`. The result header says when that happened.
+config sets `default_limit`. The result header says when that happened.
 
 ## Meta commands
 
@@ -139,7 +141,10 @@ reading.
 
 `EXPLAIN ANALYZE` really runs the statement it is explaining, so with Writable
 off it is allowed for a read (`EXPLAIN ANALYZE SELECT …`) and refused when the
-analysed statement writes. The Explain button always uses plain `EXPLAIN`.
+analysed statement writes. The Explain button takes only `SELECT` / `WITH` that
+read. On PostgreSQL it uses `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`, so the
+query really runs; MySQL (`EXPLAIN FORMAT=JSON`) and SQLite (`EXPLAIN QUERY
+PLAN`) only plan it.
 
 ## Run and log
 
@@ -197,18 +202,24 @@ the `UPDATE`. Engines without that support hide the affordance.
 ## What is blocked, and why
 
 With **Writable off** (the default) the leading keyword has to be one of
-`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `PRAGMA`, `VALUES`, `TABLE`,
-`CALL`. Write-shaped variants are rejected even when they start that way: a
+`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `PRAGMA`, `VALUES`, `TABLE`.
+`CALL` is refused, because a procedure can write. Write-shaped variants are rejected even when they start that way: a
 `WITH` whose body is an `INSERT`/`UPDATE`/`DELETE`, `SELECT … INTO`,
 `EXPLAIN ANALYZE` of a statement that writes, and assignment-form `PRAGMA`.
 
 `readonly: true` on a connection outranks the Writable switch and cannot be
-turned off from the toolbar — the lock icon means the setting, not the switch.
+turned off from the toolbar: the switch then shows a lock, and its Writable side
+cannot be clicked.
 
 Without `allow_dangerous_statements`, an `UPDATE` or `DELETE` with no `WHERE`,
 and any `DROP` or `TRUNCATE`, are refused. With it enabled they still raise a
-confirmation dialog first.
+confirmation dialog first. A `WHERE` anywhere in the statement counts, also one in
+a subquery, so such a statement can still change every row.
 
-These checks read the statement, not the database, so they are a guard against
-accidents rather than a security boundary: a `SELECT` calling a function with
-side effects still runs.
+On top of these checks, a statement that runs with Writable off or on a
+`readonly: true` connection is put in a read-only transaction (SQLite:
+`query_only`), so the database refuses a `SELECT` that calls a writing function
+such as `nextval()`. On MySQL this does not cover the
+Writable switch inside a Manual transaction. It is
+still a guard against accidents, not a security boundary: use a read-only
+database user when it matters.

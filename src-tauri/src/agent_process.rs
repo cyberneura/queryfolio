@@ -105,6 +105,9 @@ pub struct AgentStarted {
     cwd: String,
     /// The agent that was started (the protocol the frontend has to speak)
     provider: Provider,
+    /// Where the Queryfolio skill was written (None when that failed)
+    #[serde(rename = "skillDir")]
+    skill_dir: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -388,7 +391,9 @@ pub async fn agent_start(
         .resolve_agent_launch(&connection, directory.as_deref())
         .await?;
     let config = config.with_provider(provider);
-    let argv = agent::chat_argv(&config, &dirs);
+    // Best effort: without the reference files the chat still works, it only knows less
+    let skill_dir = crate::skill_files::install().ok();
+    let argv = agent::chat_argv(&config, &dirs, skill_dir.as_deref());
     let agents = app_handle.state::<AgentState>();
     // Hold the lock from the generation check to the registration: a stop_all (page
     // initialization, app exit) between the spawn and the registration could not stop a
@@ -474,6 +479,7 @@ pub async fn agent_start(
     Ok(AgentStarted {
         cwd: dirs.cwd.to_string_lossy().into_owned(),
         provider: config.provider,
+        skill_dir: skill_dir.map(|dir| dir.to_string_lossy().into_owned()),
     })
 }
 

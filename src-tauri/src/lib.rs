@@ -23,6 +23,7 @@ mod router;
 mod run_log_output;
 mod schema_info;
 mod settings;
+mod skill_files;
 mod third_party_notices;
 mod tunnel;
 mod update_check;
