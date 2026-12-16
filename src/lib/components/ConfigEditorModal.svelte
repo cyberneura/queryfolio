@@ -2,7 +2,7 @@
   import { onDestroy, onMount } from "svelte";
   import { writeText } from "@tauri-apps/plugin-clipboard-manager";
   import { toast } from "svelte-sonner";
-  import { EditorState } from "@codemirror/state";
+  import { Compartment, EditorState } from "@codemirror/state";
   import {
     EditorView,
     keymap,
@@ -22,14 +22,16 @@
   import {
     readConfigFile,
     readOverrideConfigYaml,
+    saveOverrideConfigYaml,
     writeConfigFile,
+    type OverrideConfig,
   } from "$lib/api";
   import appStore from "$lib/stores/app.svelte";
 
   interface Props {
     /// "config" = edit and save config.yml.
-    /// "source" = show the YAML returned by config_override_command.
-    ///            Editable, but only in memory; it cannot be saved (meant to be copied and used).
+    /// "source" = edit the YAML returned by config_override_command. Saved through
+    ///            config_override_write_command; without it, edits stay in memory (copy only).
     mode: "config" | "source";
     onClose: () => void;
     /// Tells the parent whether there are unsaved changes (prevents discarding them as collateral when switching to another mode)
@@ -38,11 +40,21 @@
 
   let { mode, onClose, onDirtyChange }: Props = $props();
 
-  /// source mode is fetched from an external command, so it cannot be written back. Editing itself is allowed.
-  const canSave = $derived(mode === "config");
-  const title = $derived(
-    mode === "config" ? "Edit config.yml" : "Override config yaml (Copy only)",
-  );
+  /// The override YAML as it was fetched; null until then. The backend compares it with the
+  /// stored text before saving, so it must stay exactly as received
+  let override = $state<OverrideConfig | null>(null);
+  const canSave = $derived(mode === "config" || override?.can_save === true);
+  const title = $derived.by(() => {
+    if (mode === "config") {
+      return "Edit config.yml";
+    }
+    if (override === null) {
+      return "Override config yaml";
+    }
+    return override.can_save
+      ? "Edit override config yaml"
+      : "Override config yaml (Copy only)";
+  });
 
   let editorElement = $state<HTMLDivElement | null>(null);
   let view: EditorView | null = null;
@@ -51,8 +63,17 @@
   let saveError = $state<string | null>(null);
   let saving = $state(false);
   let dirty = $state(false);
+  /// The text is stored, but the app does not run with it yet
+  let reloadFailed = $state(false);
+  /// Saving the override runs several commands (and 1Password prompts), so not without a reason
+  const nothingToSave = $derived(override !== null && !dirty && !reloadFailed);
+  let destroyed = false;
   /// Show a discard confirmation when trying to close with unsaved changes
   let confirmDiscard = $state(false);
+
+  /// Read-only while saving: the override save takes seconds, and the window closes when it
+  /// succeeds, so anything typed meanwhile would be lost
+  const readOnly = new Compartment();
 
   const editorTheme = EditorView.theme({
     "&": { height: "100%", fontSize: "13px" },
@@ -107,7 +128,7 @@
   ]);
 
   /// Show YAML parse errors and warnings in the editor.
-  /// Enabled in both modes so that breakage is noticed even in source mode, which cannot be saved.
+  /// Enabled in both modes so that breakage is noticed even when the text can only be copied.
   /// Parsing always redoes the whole doc, but the target is config-file sized, so it is fast enough.
   const yamlLinter = linter((view): Diagnostic[] => {
     const docLength = view.state.doc.length;
@@ -148,6 +169,7 @@
       state: EditorState.create({
         doc,
         extensions: [
+          readOnly.of(EditorState.readOnly.of(false)),
           lineNumbers(),
           highlightActiveLineGutter(),
           drawSelection(),
@@ -193,9 +215,12 @@
 
   const load = async () => {
     try {
-      const text =
-        mode === "config" ? await readConfigFile() : await readOverrideConfigYaml();
-      createEditor(text);
+      if (mode === "config") {
+        createEditor(await readConfigFile());
+        return;
+      }
+      override = await readOverrideConfigYaml();
+      createEditor(override.yaml);
     } catch (e) {
       loadError = String(e);
     } finally {
@@ -209,34 +234,62 @@
   });
 
   onDestroy(() => {
+    destroyed = true;
     view?.destroy();
     view = null;
   });
 
+  /// Stores the text and returns what was saved, for the messages
+  const store = async (content: string): Promise<string> => {
+    if (override === null) {
+      return await writeConfigFile(content);
+    }
+    await saveOverrideConfigYaml(override, content);
+    // What is stored now; saving again compares against it
+    override = { ...override, yaml: content };
+    return "the override config";
+  };
+
   const save = async () => {
-    if (!view || saving) {
+    if (!view || saving || !canSave || nothingToSave) {
       return;
     }
     saving = true;
     saveError = null;
+    // Its Discard button would close the window in the middle of the save
+    confirmDiscard = false;
+    view.dispatch({ effects: readOnly.reconfigure(EditorState.readOnly.of(true)) });
     try {
-      const path = await writeConfigFile(view.state.doc.toString());
+      // Already stored when only the reload failed: retry just that
+      const saved =
+        override !== null && !dirty
+          ? "the override config"
+          : await store(view.state.doc.toString());
+      // Saving alone does not apply to the running connection, so reload right after
+      const reloaded = await appStore.reloadConnections();
+      // Saving an unedited config.yml: the menu may have replaced this window meanwhile, and the
+      // callbacks below would close the new one
+      if (destroyed) {
+        return;
+      }
+      reloadFailed = !reloaded;
+      // Only now, so that the menu cannot replace an edited window during the reload
       dirty = false;
       onDirtyChange?.(false);
-      // Saving alone does not apply to the running connection, so reload right after
-      if (await appStore.reloadConnections()) {
-        toast.success(`Saved ${path}`);
+      if (reloaded) {
+        toast.success(`Saved ${saved}`);
         onClose();
         return;
       }
       // Saving itself succeeded, so make clear that it was the reload that failed
-      saveError = `Saved ${path}, but reloading the config failed: ${
+      saveError = `Saved ${saved}, but reloading the config failed: ${
         appStore.errorMessage ?? "unknown error"
       }`;
     } catch (e) {
       saveError = String(e);
     } finally {
       saving = false;
+      view?.dispatch({ effects: readOnly.reconfigure(EditorState.readOnly.of(false)) });
     }
   };
 
@@ -250,6 +303,10 @@
 
   /// Confirm if dirty so unsaved changes are not discarded as collateral
   const requestClose = () => {
+    // Closing would hide the result of a save that is still running
+    if (saving) {
+      return;
+    }
     if (dirty) {
       confirmDiscard = true;
       return;
@@ -308,11 +365,17 @@
       {title}
     </h2>
 
-    {#if !canSave}
-      <p class="text-xs text-zinc-400">
-        This YAML comes from config_override_command. You can edit it here, but the
-        changes stay in memory and are never saved. Copy the result and store it where it
-        is managed.
+    {#if override !== null}
+      <p class="text-xs text-zinc-400" data-annotate="text-config-editor-override-note">
+        {#if override.can_save}
+          This YAML comes from config_override_command. Save sends it to
+          config_override_write_command, reads it back to make sure it was stored, and
+          reloads the config.
+        {:else}
+          This YAML comes from config_override_command. You can edit it here, but the
+          changes stay in memory and are never saved. Copy the result and store it where it
+          is managed, or set config_override_write_command in config.yml to save from here.
+        {/if}
       </p>
     {/if}
 
@@ -372,8 +435,9 @@
           Copy
         </button>
         <button
-          class="rounded border border-zinc-600 px-3 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+          class="rounded border border-zinc-600 px-3 py-1 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
           data-annotate="button-config-editor-close"
+          disabled={saving}
           onclick={requestClose}
         >
           Close
@@ -382,7 +446,7 @@
           <button
             class="rounded bg-blue-600 px-3 py-1 text-xs text-white hover:bg-blue-500 disabled:opacity-50"
             data-annotate="button-config-editor-save"
-            disabled={saving || loadError !== null}
+            disabled={saving || loadError !== null || nothingToSave}
             onclick={save}
           >
             {saving ? "Saving..." : "Save"}

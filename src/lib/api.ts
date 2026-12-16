@@ -611,10 +611,23 @@ export type FileConnection = { name: string; added: boolean };
 export const addFileConnection = (path: string) =>
   invoke<FileConnection>("add_file_connection", { path });
 
-/// Run config_override_command and return the raw YAML obtained
-/// (for the copy view. It can be edited at the destination but is not saved).
+/// The YAML config_override_command (read_command) returns.
+/// can_save = config_override_write_command is set.
+export type OverrideConfig = { yaml: string; can_save: boolean; read_command: string };
+
+/// Run config_override_command and return the raw YAML obtained, for the override editor.
 export const readOverrideConfigYaml = () =>
-  invoke<string>("read_override_config_yaml");
+  invoke<OverrideConfig>("read_override_config_yaml");
+
+/// Store the edited override YAML through config_override_write_command. `opened` is what
+/// readOverrideConfigYaml returned; the save is refused if the stored text or the command that
+/// reads it is different by now.
+export const saveOverrideConfigYaml = (opened: OverrideConfig, content: string) =>
+  invoke<void>("save_override_config_yaml", {
+    readCommand: opened.read_command,
+    original: opened.yaml,
+    content,
+  });
 
 /// Character encoding on export. Default is UTF-8.
 /// CP932 / EUC-JP can be chosen for tools such as Excel that do not assume UTF-8.

@@ -43,7 +43,7 @@ What this means in practice:
 - Microsoft SQL Server support (`engine: mssql`, via tiberius): T-SQL with the same meta commands, schema browser and guards; auto LIMIT becomes `TOP (n)`, `EXPLAIN` becomes the estimated plan (`SET SHOWPLAN_ALL`), `ssl_mode` / `tls` / `ssl_root_cert` work as for MySQL / PostgreSQL
 - SSH tunnel with known_hosts verification
 - Connection config in YAML, compatible with the sql-agent-mcp-server format
-  - Secrets can stay in 1Password: the config YAML is fetched lazily via a getter command like `op read "op://..."`
+  - Secrets can stay in 1Password: the config YAML is fetched lazily via a getter command like `op document get` or `op read "op://..."`, and can be edited in the app and saved back ([setup](#keeping-the-config-in-1password))
   - Per-connection `password_command`: fetch a password when that connection is opened (e.g. AWS RDS IAM auth tokens), refreshed automatically when an expired token is rejected (PostgreSQL / MySQL)
 - Settings window (Config → Settings…, Cmd/Ctrl+,): edit `default_limit`, `sqlfiles_dir`, `config_override_command` and the AI settings in a form. Values that `config_override_command` provides (for example an API key kept in 1Password) are read-only there and are never written into config.yml, and API keys are never displayed. Saving rewrites the file (comments are removed after you confirm; the previous file is kept as `config.yml.bak`), so **Edit config.yml** stays available for hand-written YAML
 - Connection editor (pencil button in CONNECTIONS, or right-click a connection): add / edit / duplicate / delete connections and groups in a form that shows only the fields of the chosen engine, with **Test connection** (connects without saving). Passwords are never displayed; use `password_command` (e.g. 1Password `op read`) or enter one directly. Read-only when `config_override_command` provides `servers`
@@ -121,7 +121,9 @@ servers:
 # Optional: run a command whose stdout is YAML, and merge it over this file.
 # Mappings are merged recursively; scalars and lists (including servers)
 # are replaced wholesale. Any key can be overridden this way.
-# config_override_command: op read "op://development/queryfolio/config-yaml"
+# config_override_command: op document get queryfolio-config --vault development
+# Optional: save that YAML back from the app (the command gets it on stdin).
+# config_override_write_command: op document edit queryfolio-config --vault development -
 
 # Optional
 sqlfiles_dir: ~/queries
@@ -135,6 +137,26 @@ ai:
   model: gpt-6-luna     # optional (default: gpt-6-luna)
   base_url: https://api.openai.com/v1  # optional (for OpenAI-compatible APIs)
 ```
+
+### Keeping the config in 1Password
+
+Put your connections and API keys in a 1Password Document item, and Queryfolio reads them at launch and can save your edits back:
+
+```shell
+# Once: store your YAML (servers:, ai:, ...) as a Document item
+op document create override.yaml --title queryfolio-config --vault development
+rm override.yaml   # it holds your secrets in plain text
+```
+
+```yaml
+# ~/.config/queryfolio/config.yml
+config_override_command: op document get queryfolio-config --vault development
+config_override_write_command: op document edit queryfolio-config --vault development -
+```
+
+Then edit it with **Config → Edit override config yaml**. Without `config_override_write_command`, the same window is copy only.
+
+If the YAML is in a *field* that you read with `op read "op://..."`, saving needs a small script, because the 1Password CLI has no command that writes a field from stdin. A ready-to-copy script is in [docs/settings.md](docs/settings.md#saving-the-override-yaml-from-the-app-config_override_write_command).
 
 The `ai:` section can live at the top level of the local config file, or at the top level of the YAML fetched by `config_override_command`. The fetched YAML wins (that is just the merge result) — so the API key can stay in 1Password together with the connection secrets.
 

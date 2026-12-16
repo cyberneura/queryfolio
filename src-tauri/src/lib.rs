@@ -580,8 +580,8 @@ async fn reset_connections(
     // The agent provider, its directories and the connections may all have changed: end the
     // running chat agents (the frontend drops its conversations on reload too)
     agent_process::stop_all_chats(&app);
-    // Editing the config can change whether config_override_command exists, so
-    // re-determine whether the menu item for the copy view (not saveable) is needed
+    // Editing the config can change whether config_override_command and
+    // config_override_write_command exist, so re-determine the menu item of the override YAML
     rebuild_menu(&app);
     Ok(())
 }
@@ -2542,11 +2542,22 @@ async fn test_config_override_command(command: String) -> Result<usize, AppError
     config::test_override_command(&command).await
 }
 
-/// Returns the raw YAML fetched by running config_override_command
-/// (for the copy view. It can be edited at the display destination but is not saved).
+/// Returns the raw YAML fetched by running config_override_command, for the override editor,
+/// and whether it can be saved (`save_override_config_yaml`).
 #[tauri::command]
-async fn read_override_config_yaml() -> Result<String, AppError> {
-    config::fetch_override_config_yaml().await
+async fn read_override_config_yaml() -> Result<config::OverrideConfig, AppError> {
+    config::fetch_override_config().await
+}
+
+/// Stores the edited override YAML through config_override_write_command. `read_command` and
+/// `original` are what the editor was opened with. The frontend reloads the config afterwards.
+#[tauri::command]
+async fn save_override_config_yaml(
+    read_command: String,
+    original: String,
+    content: String,
+) -> Result<(), AppError> {
+    config::save_override_config(&read_command, &original, &content).await
 }
 
 /// In the result table's Export, writes text to the path the user chose in the native save
@@ -2816,7 +2827,8 @@ fn third_party_notices() -> &'static str {
 /// default menu is not reused; the whole menu including the app menu is built ourselves and
 /// passed to Builder::menu from the first installation. On config change, it is rebuilt by this function.
 ///
-/// "View override config yaml (Copy only)" is shown only when config_override_command is set.
+/// The item for the override YAML is shown only when config_override_command is set, and is
+/// "Edit" instead of "View ... (Copy only)" when config_override_write_command is set too.
 ///
 /// The structure follows tauri's `Menu::default` (the app menu / View are macOS only, and
 /// File's quit is non-macOS only). However, Close Window is not placed; Close Tab
@@ -2835,7 +2847,11 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         MenuItemBuilder::with_id("edit_config_file", "Edit config.yml").build(app)?;
     let edit_source_item = MenuItemBuilder::with_id(
         "view_override_config",
-        "View override config yaml (Copy only)",
+        if config::has_config_override_write_command() {
+            "Edit override config yaml"
+        } else {
+            "View override config yaml (Copy only)"
+        },
     )
     .build(app)?;
     let show_source_item = config::has_config_override_command();
@@ -2968,7 +2984,8 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
 }
 
 /// Rebuilds the menu after the config is re-read.
-/// This is because the need for the copy view item changes when the presence of config_override_command changes.
+/// This is because the item for the override YAML depends on config_override_command and
+/// config_override_write_command.
 fn rebuild_menu(app: &tauri::AppHandle) {
     match build_menu(app).and_then(|menu| app.set_menu(menu)) {
         Ok(_) => {}
@@ -3479,6 +3496,7 @@ pub fn run() {
             write_config_file,
             add_file_connection,
             read_override_config_yaml,
+            save_override_config_yaml,
             get_general_settings,
             save_general_settings,
             test_config_override_command,

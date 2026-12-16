@@ -1,5 +1,6 @@
 #![cfg(target_os = "macos")]
 
+use std::io::Write;
 use std::process::{Command, Stdio};
 
 const FLAG: &str = queryfolio_lib::exec_disclaimed::EXEC_DISCLAIMED_FLAG;
@@ -23,6 +24,24 @@ fn passes_stdout_stderr_and_the_exit_code_through() {
     assert_eq!(output.stdout, b"out");
     assert_eq!(output.stderr, b"err");
     assert_eq!(output.status.code(), Some(3));
+}
+
+#[test]
+fn passes_stdin_to_the_command() {
+    // Arrange: config_override_write_command receives the YAML this way
+    let mut command = launcher();
+    command
+        .arg("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+
+    // Act
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"a: 1\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    // Assert
+    assert_eq!(output.stdout, b"a: 1\n");
 }
 
 #[test]
