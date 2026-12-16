@@ -23,8 +23,18 @@ subscription). No API key is configured in Queryfolio. See
   the statement at the cursor. The first message of a chat also carries the
   table and column names (up to 8,000 characters). The open file is saved
   before the message is sent, so the agent reads what the editor shows.
-- It does **not** get passwords or query results, and it has no database
-  connection: it edits files, and you run the SQL in Queryfolio. (An agent that
+- **The Queryfolio skill**, with the first message of a chat: the whole body of
+  [`skills/queryfolio/SKILL.md`](../skills/queryfolio/SKILL.md) (about 25 KB),
+  built into the app, so it matches the app version and does not have to be
+  installed. On SQL connections every message also repeats the short rule for
+  **Run and Log**: the agent puts a `-- 📝 <label>` marker above the statements
+  it writes, you run them one at a time, and it reads the result that Queryfolio writes below
+  them. (The AI field above the editor gets neither.)
+- It does **not** get passwords, and it has no database connection: it edits
+  files, and you run the SQL in Queryfolio. **Query results reach it only
+  through files**: what Run and Log wrote into a query file (or an `out=` file)
+  is readable by the agent, and what it reads is sent to its AI provider. Remove
+  the marker before you run a statement whose result must not go there. (An agent that
   is allowed to run commands could of course start a database client itself;
   that goes through the approval described below.)
 - Host and user names are not put into the prompt as such, but the agent can see
