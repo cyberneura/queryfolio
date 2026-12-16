@@ -1,17 +1,18 @@
 /**
   * Help text per data source.
  *
-  * The same text is used both for the help pane display and for the context passed to the AI chat
-  * (CYBERNEURA-DEV-407). To avoid maintaining two copies, the Markdown is distributed from this one place.
+  * The same text is used for the help pane display, for the context passed to the AI chat
+  * (CYBERNEURA-DEV-407) and as the engine references of the Queryfolio skill, so the Markdown lives in
+  * `skills/queryfolio/references/engines/`. Keep to what `render.ts` can display.
  *
   * `?raw` is a Vite feature that imports the contents of a file as a string.
  */
-import redisHelp from "./redis.md?raw";
-import elasticsearchHelp from "./elasticsearch.md?raw";
-import dynamodbHelp from "./dynamodb.md?raw";
-import duckdbHelp from "./duckdb.md?raw";
-import mssqlHelp from "./mssql.md?raw";
-import sqlHelp from "./sql.md?raw";
+import redisHelp from "../../../skills/queryfolio/references/engines/redis.md?raw";
+import elasticsearchHelp from "../../../skills/queryfolio/references/engines/elasticsearch.md?raw";
+import dynamodbHelp from "../../../skills/queryfolio/references/engines/dynamodb.md?raw";
+import duckdbHelp from "../../../skills/queryfolio/references/engines/duckdb.md?raw";
+import mssqlHelp from "../../../skills/queryfolio/references/engines/mssql.md?raw";
+import sqlHelp from "../../../skills/queryfolio/references/engines/sql.md?raw";
 
 /**
   * Engine name -> help text.
