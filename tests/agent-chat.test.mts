@@ -1,10 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   chatPrompt,
   MAX_STATEMENT_CHARS,
   oncePrompt,
   schemaSummary,
+  skillBody,
 } from "../src/lib/agentChat/context.ts";
 import type { AgentEditorContext } from "../src/lib/agentChat/context.ts";
 import { canDispatch, createQueued, mergeUp, takeNext } from "../src/lib/agentChat/queue.ts";
@@ -54,7 +56,7 @@ test("the schema summary fits its budget and counts what it left out", () => {
   assert.equal(schemaSummary(map, 40), "users(id, name)\norders(id, user_id)\n… and 1 more tables");
   // The schema goes into the prompt only when given (first message of a conversation)
   assert.ok(!chatPrompt("x", context).includes("Tables (name(columns))"));
-  assert.ok(chatPrompt("x", context, schemaSummary(map)).includes("Tables (name(columns)):\nusers(id, name)"));
+  assert.ok(chatPrompt("x", context, { schema: schemaSummary(map) }).includes("Tables (name(columns)):\nusers(id, name)"));
 });
 
 test("the one-shot prompt asks for an edit of the open file and a short reply", () => {
@@ -88,4 +90,41 @@ test("unsaved editor changes are pointed out to the agent", () => {
   assert.ok(!chatPrompt("x", { ...context, unsaved: false }).includes("Warning:"));
   // Without an open file there is nothing to warn about
   assert.ok(!chatPrompt("x", { ...context, filePath: null, unsaved: true }).includes("Warning:"));
+});
+
+const skill = skillBody(
+  readFileSync(new URL("../skills/queryfolio/SKILL.md", import.meta.url), "utf8"),
+);
+
+test("the shipped skill is sent whole, without its frontmatter", () => {
+  assert.ok(skill.startsWith("# Queryfolio query files"));
+  assert.ok(skill.includes("\n## Run and Log"));
+  assert.ok(skill.endsWith("`src/lib/components/SqlEditor.svelte`."));
+  // CRLF checkouts (Windows) and a file without frontmatter
+  assert.equal(skillBody("---\r\nname: x\r\n---\r\n\r\n# T\r\n\r\n---\r\nend"), "# T\r\n\r\n---\r\nend");
+  assert.equal(skillBody("# T\n\n---\n\nx\n\n---\n"), "# T\n\n---\n\nx\n\n---");
+});
+
+test("the skill goes in front of the context and the request stays last", () => {
+  const prompt = chatPrompt("hi", context, { schema: "users(id)", skill });
+  assert.ok(prompt.startsWith("<queryfolio-skill>"));
+  assert.ok(prompt.includes(skill));
+  assert.ok(prompt.indexOf("</queryfolio-skill>") < prompt.indexOf("<queryfolio-context>"));
+  assert.ok(prompt.endsWith("</queryfolio-context>\n\nhi"));
+  // A first message without an editor context still introduces the app
+  const bare = chatPrompt("hi", null, { skill });
+  assert.ok(bare.includes(skill));
+  assert.ok(bare.endsWith("</queryfolio-skill>\n\nhi"));
+  assert.ok(!chatPrompt("hi", context).includes("<queryfolio-skill>"));
+});
+
+test("the Run and Log rule needs an SQL connection but no editor context", () => {
+  assert.ok(chatPrompt("x", context, { runLog: true }).includes("`-- 📝 <short label>`"));
+  // A queued message sent after the user switched to another connection
+  const queued = chatPrompt("x", null, { runLog: true });
+  assert.ok(queued.includes("`-- 📝 <short label>`"));
+  assert.ok(!queued.includes("Connection:"));
+  assert.ok(queued.endsWith("</queryfolio-context>\n\nx"));
+  // Redis and Elasticsearch editors have no Run and Log
+  assert.ok(!chatPrompt("x", context, { runLog: false }).includes("📝"));
 });

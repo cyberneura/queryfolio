@@ -58,8 +58,9 @@ export class Conversation {
   /// Set by Stop and New chat so the queue does not start on its own
   queueHeld = $state(false);
   inFlight: InFlight | null = null;
-  /// Whether the agent has been sent a message in this session (the first one also carries the
-  /// table list)
+  /// Whether the agent has accepted a message in this session (the first one also carries the
+  /// table list and the Queryfolio skill). Set on acceptance, not when sending: after a rejected
+  /// first message the next one has to carry them
   introduced = false;
 
   constructor(connection: string, provider: ChatAgent) {
@@ -233,7 +234,11 @@ const start = async (c: Conversation, resume: string | null = null): Promise<voi
       }
     },
     turnStarted() {
-      if (live() && c.inFlight) {
+      if (!live()) {
+        return;
+      }
+      c.introduced = true;
+      if (c.inFlight) {
         c.inFlight.started = true;
       }
     },
@@ -466,7 +471,6 @@ const dispatch = (
       record.fail("The message was not sent: its connection is no longer available.");
       return;
     }
-    c.introduced = true;
     sentToAgent.add(record);
     await protocol.send(prompt);
   })().then(

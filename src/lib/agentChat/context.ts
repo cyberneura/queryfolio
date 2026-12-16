@@ -3,10 +3,11 @@
 /// that "fix this query" needs no explanation. Pure functions; tested with node.
 ///
 /// What is sent: the connection name, the engine, the active database, file paths, the SQL at
-/// the cursor, and (first message only) table and column names. Never sent: passwords or
-/// query results. Host and user names are not put into the prompt as such, but the default
-/// query folder name is built from them (it is part of the file path), and `_queryfolio.md`
-/// in that folder, which the agent can read, lists them.
+/// the cursor, and (first message only) table and column names and the Queryfolio skill. Never
+/// sent: passwords, and no query results are added here (but the agent reads the query file,
+/// and Run and Log writes results into it). Host and user names are not put into the prompt as
+/// such, but the default query folder name is built from them (it is part of the file path), and
+/// `_queryfolio.md` in that folder, which the agent can read, lists them.
 
 export interface AgentEditorContext {
   /// Connection name as shown in the app
@@ -95,21 +96,66 @@ const contextLines = (context: AgentEditorContext): string[] => {
   return lines;
 };
 
-/// The text sent to the chat agent for one user message. `schema` (the output of
-/// schemaSummary) is passed for the first message of a conversation only.
+/// The text of a SKILL.md without its YAML frontmatter (which is for the tools that pick a skill)
+export const skillBody = (file: string): string =>
+  file.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim();
+
+/// The skill is written for an agent outside the app; the note in front of it says what is
+/// different in the chat pane
+const skillLines = (skill: string): string[] => [
+  "<queryfolio-skill>",
+  "How Queryfolio keeps its files, and the Run and Log format. The text below is written for",
+  "agents outside the app. You are in the app's own chat pane, so edit the query file that is",
+  "open in the editor directly: you do not need `queryfolio write` / `queryfolio open` for it,",
+  "and the advice to prefer files that are not open does not apply.",
+  "",
+  skill,
+  "</queryfolio-skill>",
+  "",
+];
+
+/// Repeated with every message: the skill is sent once, and an agent that compacts a long
+/// conversation may drop it
+const RUN_LOG_LINES = [
+  "Run and Log: directly above every new statement you write, put the marker line",
+  "`-- 📝 <short label>` (add `out=<name>.tsv` to the label when the result will be large).",
+  "When the user runs that statement, Queryfolio writes the result below it as a",
+  "`/* 🗒️ <label> <time> ... */` block; with `out=` the rows go to that file next to the query",
+  "file and the block only names it. That is how you see query results: ask the user to run the",
+  "statement and tell you when it is done, then read the file again. Marked statements must be",
+  "run one at a time: running several selected statements together writes no results. When you",
+  "only change an existing statement, add a marker only if you need its result. Do not delete",
+  "existing result blocks.",
+];
+
+export interface ChatPromptExtras {
+  /// The output of schemaSummary (first message of a conversation only)
+  schema?: string;
+  /// The output of skillBody (first message of a conversation only)
+  skill?: string;
+  /// The conversation's connection has an SQL editor, the only kind where Run and Log works
+  runLog?: boolean;
+}
+
+/// The text sent to the chat agent for one user message. `context` is null when the
+/// conversation's connection is not the selected one (a queued message sent after a switch);
+/// the skill and the Run and Log rule do not depend on the editor, so they are sent anyway.
 export const chatPrompt = (
   request: string,
   context: AgentEditorContext | null,
-  schema = "",
+  { schema = "", skill = "", runLog = false }: ChatPromptExtras = {},
 ): string => {
-  if (!context) {
-    return request;
+  const intro = skill ? skillLines(skill) : [];
+  if (!context && !runLog) {
+    return [...intro, request].join("\n");
   }
   const lines = [
+    ...intro,
     "<queryfolio-context>",
     "The user is working in Queryfolio, a SQL client. Edits to the open query file appear in",
     "its editor (already saved to disk; the user runs the SQL there, you cannot run it).",
-    ...contextLines(context),
+    ...(runLog ? RUN_LOG_LINES : []),
+    ...(context ? contextLines(context) : []),
   ];
   if (schema) {
     lines.push("Tables (name(columns)):", schema);
