@@ -10,7 +10,12 @@ import {
   isBinaryDisplayValue,
   type AddedRow,
 } from "../src/lib/rowChanges.ts";
-import type { CellEdit } from "../src/lib/editableResult.ts";
+import {
+  buildUpdateStatements,
+  extractOriginalTable,
+  singleTableSelectTable,
+  type CellEdit,
+} from "../src/lib/editableResult.ts";
 
 const columns = ["id", "name", "score"];
 const rows = [
@@ -145,7 +150,7 @@ test("a deletion wins over cell edits of the same row", () => {
     ok: true,
     statements: [
       `DELETE FROM "users" WHERE "id" = 1`,
-      `UPDATE "users" SET "name" = 'y' WHERE "id" = 3`,
+      `UPDATE OR ABORT "users" SET "name" = 'y' WHERE "id" = 3`,
       `INSERT OR ABORT INTO "users" ("name", "score") VALUES ('carol', 30)`,
     ],
   });
@@ -259,4 +264,45 @@ test("rows whose primary key is an array or a binary value are not deleted or up
     deleted: new Set([0]),
   });
   assert.deepEqual(plain, { ok: true, statements: ['DELETE FROM "t" WHERE "id" = 1'] });
+});
+
+// CYBERNEURA-DEV-1571: a cell edit must not touch rows other than the edited one
+test("SQLite cell edits use UPDATE OR ABORT; MySQL and PostgreSQL use a plain UPDATE", () => {
+  const edits: CellEdit[] = [{ rowIndex: 0, column: "name", original: "alice", input: "z" }];
+  // A plain UPDATE to the value of another row's `UNIQUE ... ON CONFLICT REPLACE` column
+  // would delete that row
+  assert.deepEqual(buildUpdateStatements("sqlite", "users", ["id"], columns, rows, edits), [
+    `UPDATE OR ABORT "users" SET "name" = 'z' WHERE "id" = 1`,
+  ]);
+  assert.deepEqual(buildUpdateStatements("mysql", "users", ["id"], columns, rows, edits), [
+    "UPDATE `users` SET `name` = 'z' WHERE `id` = 1",
+  ]);
+  // No UPDATE ONLY on PostgreSQL: it matches no row of a partitioned table. Inheritance
+  // children sharing the key are stopped by the backend's affected-row check instead
+  assert.deepEqual(buildUpdateStatements("postgres", "users", ["id"], columns, rows, edits), [
+    `UPDATE "users" SET "name" = 'z' WHERE "id" = 1`,
+  ]);
+});
+
+test("a table name ending in $ keeps its spelling instead of falling back to lowercase", () => {
+  assert.equal(singleTableSelectTable("SELECT * FROM Users$ WHERE id = 1"), "Users$");
+  assert.equal(singleTableSelectTable("SELECT * FROM Users$"), "Users$");
+  assert.equal(singleTableSelectTable("SELECT id, name FROM app.Users$ ORDER BY id"), "app.Users$");
+  assert.equal(singleTableSelectTable("SELECT * FROM Users WHERE id = 1"), "Users");
+});
+
+test("a MySQL executable comment makes the result not editable", () => {
+  // MySQL reads `users$` aliased as `Users$`; stripping the comment would name `Users$`
+  assert.equal(singleTableSelectTable("SELECT * FROM /*!50000 users$ AS */ Users$"), null);
+  assert.equal(singleTableSelectTable("SELECT /*! STRAIGHT_JOIN */ * FROM users"), null);
+  // A plain block comment is still only a comment
+  assert.equal(singleTableSelectTable("SELECT /* note */ * FROM users"), "users");
+});
+
+test("extractOriginalTable returns null when the spelling cannot be found", () => {
+  assert.equal(extractOriginalTable("SELECT * FROM Users$ WHERE id = 1", "users$"), "Users$");
+  // The name continues past the match: not the same table
+  assert.equal(extractOriginalTable("SELECT * FROM Users$x", "users$"), null);
+  assert.equal(extractOriginalTable("SELECT * FROM Users_2", "users"), null);
+  assert.equal(extractOriginalTable("SELECT * FROM other", "users"), null);
 });

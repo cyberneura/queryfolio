@@ -2031,7 +2031,7 @@ async fn execute_statement(conn: &mut DbConnection, sql: &str) -> Result<u64, Ap
 /// (all-or-nothing; MySQL tables without transactions, such as MyISAM, keep what ran).
 /// So that this path does not become a back door for general execution, every entry must
 /// be a single UPDATE / DELETE / INSERT, the readonly / dangerous-statement guards apply
-/// just as in run_query, and a DELETE that removes more than one row fails the group.
+/// just as in run_query, and an UPDATE or DELETE that touches more than one row fails the group.
 /// Returns the total affected row count.
 pub async fn run_statements(
     pool: &DbPool,
@@ -2108,15 +2108,23 @@ pub async fn run_statements(
     for sql in statements {
         let sql = sql.trim();
         let result = execute_statement(&mut conn, sql).await.and_then(|affected| {
-            // A row deletion from the grid names one row by its primary key. Removing more
-            // than one row means the WHERE did not identify a single row (a hand-edited
-            // statement, a key the grid misread), so nothing is applied
-            if leading_keyword(sql) == "delete" && affected > 1 {
-                Err(AppError::Config(format!(
+            // A cell edit (UPDATE) and a row deletion (DELETE) from the grid each name one row
+            // by its primary key. Touching more than one row means the WHERE did not identify a
+            // single row, so nothing is applied: a hand-edited statement, a key the grid
+            // misread, a SQLite non-INTEGER primary key holding NULL in several rows, or a
+            // PostgreSQL inheritance child holding the same key as its parent (the parent's
+            // key constraint does not cover children). `UPDATE ONLY` is not used for the last
+            // case: on a partitioned table it matches no row at all. On MySQL, sqlx sets
+            // CLIENT_FOUND_ROWS, so an UPDATE reports the rows matched (without it, the rows
+            // changed, which never exceed them); either way > 1 is the right test
+            match leading_keyword(sql).as_str() {
+                "update" if affected > 1 => Err(AppError::Config(format!(
+                    "A cell edit would update {affected} rows, not one. Nothing was applied."
+                ))),
+                "delete" if affected > 1 => Err(AppError::Config(format!(
                     "A row deletion would remove {affected} rows, not one. Nothing was applied."
-                )))
-            } else {
-                Ok(affected)
+                ))),
+                _ => Ok(affected),
             }
         });
         match result {
@@ -5766,6 +5774,142 @@ mod tests {
             .unwrap();
         assert_eq!(result.rows.len(), 3);
         assert_eq!(result.rows[0][0], serde_json::json!("a"));
+    }
+
+    /// A cell edit (UPDATE) that touches more than one row rolls the whole group back:
+    /// a SQLite non-INTEGER primary key can hold NULL in several rows, and the grid's
+    /// `WHERE "a" IS NULL` matches all of them (CYBERNEURA-DEV-1571)
+    #[tokio::test]
+    async fn test_run_statements_update_of_several_rows_rolls_back() {
+        let pool = sqlite_mem_pool().await;
+        run_query(&pool, "CREATE TABLE t (a TEXT PRIMARY KEY, b TEXT)", 10, None, false, false)
+            .await
+            .unwrap();
+        run_query(
+            &pool,
+            "INSERT INTO t VALUES (NULL, 'x'), (NULL, 'y'), ('k', 'z')",
+            10,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let err = run_statements(
+            &pool,
+            &[
+                "UPDATE OR ABORT \"t\" SET \"b\" = 'k-edit' WHERE \"a\" = 'k'".into(),
+                "UPDATE OR ABORT \"t\" SET \"b\" = 'EDIT' WHERE \"a\" IS NULL".into(),
+            ],
+            ReadonlyGuard::Off,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("would update 2 rows"), "{err}");
+        let result = run_query(&pool, "SELECT b FROM t ORDER BY b", 10, None, false, false)
+            .await
+            .unwrap();
+        let values: Vec<_> = result.rows.iter().map(|r| r[0].clone()).collect();
+        assert_eq!(
+            values,
+            vec![serde_json::json!("x"), serde_json::json!("y"), serde_json::json!("z")]
+        );
+        // A single NULL-keyed row still edits
+        run_query(&pool, "DELETE FROM t WHERE b = 'y'", 10, None, false, false)
+            .await
+            .unwrap();
+        let affected = run_statements(
+            &pool,
+            &["UPDATE OR ABORT \"t\" SET \"b\" = 'EDIT' WHERE \"a\" IS NULL".into()],
+            ReadonlyGuard::Off,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(affected, 1);
+    }
+
+    /// SQLite `UNIQUE ... ON CONFLICT REPLACE`: a plain UPDATE to the value of another row
+    /// deletes that row (and the deleted row is not counted in the affected rows). The grid
+    /// sends `UPDATE OR ABORT`, which fails instead and leaves both rows (CYBERNEURA-DEV-1571)
+    #[tokio::test]
+    async fn test_run_statements_update_or_abort_keeps_conflicting_row() {
+        let pool = sqlite_mem_pool().await;
+        run_query(
+            &pool,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, u TEXT UNIQUE ON CONFLICT REPLACE)",
+            10,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        run_query(&pool, "INSERT INTO t VALUES (1, 'a'), (2, 'b')", 10, None, false, false)
+            .await
+            .unwrap();
+        run_statements(
+            &pool,
+            &["UPDATE OR ABORT \"t\" SET \"u\" = 'a' WHERE \"id\" = 2".into()],
+            ReadonlyGuard::Off,
+            false,
+        )
+        .await
+        .unwrap_err();
+        let result = run_query(&pool, "SELECT id, u FROM t ORDER BY id", 10, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.rows[1][1], serde_json::json!("b"));
+    }
+
+    /// PostgreSQL inheritance: the parent's primary key does not cover its children, so a
+    /// child can hold the same key. A cell edit made from the parent's result would update
+    /// both rows; it is refused and nothing changes (CYBERNEURA-DEV-1571).
+    /// Runs only with QUERYFOLIO_TEST_PG_URL.
+    #[tokio::test]
+    async fn test_run_statements_update_of_inherited_rows_rolls_back_postgres() {
+        let Ok(url) = std::env::var("QUERYFOLIO_TEST_PG_URL") else {
+            return;
+        };
+        let raw = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let parent = format!("qf_dev1571_parent_{}", std::process::id());
+        let child = format!("qf_dev1571_child_{}", std::process::id());
+        for sql in [
+            format!("CREATE TABLE {parent} (id INT PRIMARY KEY, v TEXT)"),
+            format!("CREATE TABLE {child} () INHERITS ({parent})"),
+            format!("INSERT INTO {parent} VALUES (1, 'p')"),
+            format!("INSERT INTO {child} VALUES (1, 'c')"),
+        ] {
+            sqlx::query(AssertSqlSafe(sql)).execute(&raw).await.unwrap();
+        }
+        let pool = DbPool::Postgres(raw.clone());
+        let update = format!("UPDATE \"{parent}\" SET \"v\" = 'EDIT' WHERE \"id\" = 1");
+        let err = run_statements(&pool, &[update], ReadonlyGuard::Off, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("would update 2 rows"), "{err}");
+        let result = run_query(
+            &pool,
+            &format!("SELECT v FROM {parent} ORDER BY v"),
+            10,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.rows[0][0], serde_json::json!("c"));
+        assert_eq!(result.rows[1][0], serde_json::json!("p"));
+        sqlx::query(AssertSqlSafe(format!("DROP TABLE {parent} CASCADE")))
+            .execute(&raw)
+            .await
+            .unwrap();
     }
 
     /// Several statements in one entry are refused even with both guards off
