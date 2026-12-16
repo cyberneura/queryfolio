@@ -28,6 +28,9 @@ function isPlainIdentifier(token: string): boolean {
   return parts.every((p) => /^[A-Za-z_][A-Za-z0-9_$]*$/.test(p));
 }
 
+/// Marker stripComments leaves in place of a MySQL executable comment.
+const EXECUTABLE_COMMENT = "\u0001";
+
 /// Strips comments (-- lines, /* */ blocks) from SQL. String literals are preserved.
 function stripComments(sql: string): string {
   let out = "";
@@ -62,6 +65,10 @@ function stripComments(sql: string): string {
       continue;
     }
     if (c === "/" && next === "*") {
+      // A MySQL executable comment (`/*! ... */`) is SQL that MySQL runs, so dropping it would
+      // misread the statement (`FROM /*! users$ AS */ Users$` reads `users$`). Leave a marker
+      // so that singleTableSelectTable refuses the statement
+      if (sql[i + 2] === "!") out += EXECUTABLE_COMMENT;
       i += 2;
       while (i < n && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
       i += 2;
@@ -79,7 +86,7 @@ function stripComments(sql: string): string {
 /// aliased) is treated as not editable and returns null (safe side).
 export function singleTableSelectTable(sql: string): string | null {
   const cleaned = stripComments(sql).trim();
-  if (!cleaned) return null;
+  if (!cleaned || cleaned.includes(EXECUTABLE_COMMENT)) return null;
 
   // Blank out string literals / quoted identifiers while tracking the parenthesis depth. Only positions at depth 0
   // are subject to keyword search (the insides of subqueries and function arguments are ignored).
@@ -167,13 +174,19 @@ export function singleTableSelectTable(sql: string): string | null {
 }
 
 /// Returns the actual spelling in the original SQL for a lowercased table name (preserving case).
-function extractOriginalTable(cleaned: string, lowerTable: string): string | null {
+/// The end of the name is checked against the identifier characters (`\b` does not hold after a
+/// trailing `$`). Returns null when the spelling cannot be found: falling back to the lowercased
+/// name would edit a different table on MySQL with case-sensitive table names (`Users$` vs `users$`).
+export function extractOriginalTable(
+  cleaned: string,
+  lowerTable: string,
+): string | null {
   const re = new RegExp(
-    `\\bfrom\\s+(${lowerTable.replace(/[.$]/g, "\\$&")})\\b`,
+    `\\bfrom\\s+(${lowerTable.replace(/[.$]/g, "\\$&")})(?![A-Za-z0-9_$])`,
     "i",
   );
   const m = re.exec(cleaned);
-  return m ? m[1] : lowerTable;
+  return m ? m[1] : null;
 }
 
 /// Normalizes the detected (unquoted, simple) table name according to the engine's folding rule for
@@ -311,6 +324,12 @@ export function buildUpdateStatements(
     byRow.set(e.rowIndex, list);
   }
   const qualifiedTable = quoteQualified(engine, table);
+  // SQLite: a column's `UNIQUE ... ON CONFLICT REPLACE` would make a plain UPDATE to another
+  // row's value delete that row, and the deleted row is not counted in the affected rows the
+  // backend checks. OR ABORT fails the statement instead (the same as the duplicated-row INSERT).
+  // The outer policy also overrides the ones inside triggers, so a trigger relying on
+  // `INSERT OR IGNORE` makes the edit fail: a loud failure, preferred to a silently lost row
+  const update = engine === "sqlite" ? "UPDATE OR ABORT" : "UPDATE";
   const statements: string[] = [];
   for (const rowIndex of [...byRow.keys()].sort((a, b) => a - b)) {
     const rowEdits = byRow.get(rowIndex)!;
@@ -323,7 +342,7 @@ export function buildUpdateStatements(
       .join(", ");
     const whereClause = primaryKeyWhere(engine, pkColumns, columns, row);
     statements.push(
-      `UPDATE ${qualifiedTable} SET ${setClause} WHERE ${whereClause}`,
+      `${update} ${qualifiedTable} SET ${setClause} WHERE ${whereClause}`,
     );
   }
   return statements;
