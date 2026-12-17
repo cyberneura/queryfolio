@@ -36,6 +36,8 @@ export class Conversation {
   items = $state<Item[]>([]);
   /// Working directory the agent reported / was started in
   cwd = $state("");
+  /// Where the backend wrote the files of the Queryfolio skill (null: not available)
+  skillDir: string | null = null;
   /// A directory chosen in the pane for this conversation (null: the configured one)
   chosenDirectory = $state<string | null>(null);
   process: number | null = null;
@@ -86,6 +88,7 @@ export type PromptBuilder = (
   connection: string,
   request: string,
   first: boolean,
+  skillDir: string | null,
 ) => Promise<string | null>;
 
 const conversations = new SvelteMap<string, Conversation>();
@@ -299,7 +302,7 @@ const start = async (c: Conversation, resume: string | null = null): Promise<voi
     // The backend builds the command line for the provider passed here, the same one whose
     // protocol was created above (the header lets the user pick another agent than the
     // configured one for this conversation)
-    const started = await invoke<{ cwd: string }>("agent_start", {
+    const started = await invoke<{ cwd: string; skillDir: string | null }>("agent_start", {
       id,
       generation,
       connection: c.connection,
@@ -311,6 +314,7 @@ const start = async (c: Conversation, resume: string | null = null): Promise<voi
       return;
     }
     c.cwd = started.cwd;
+    c.skillDir = started.skillDir;
     c.protocol.start();
   } catch (e) {
     if (c.process === id) {
@@ -462,7 +466,7 @@ const dispatch = (
   c.inFlight = record;
   const first = !c.introduced;
   return (async () => {
-    const prompt = await promptBuilder(c.connection, request, first);
+    const prompt = await promptBuilder(c.connection, request, first, c.skillDir);
     // Stop / New chat / a process exit while the context was being prepared: do not send
     if (c.inFlight !== record || c.protocol !== protocol || c.process !== process) {
       return;

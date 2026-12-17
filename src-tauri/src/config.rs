@@ -1,11 +1,14 @@
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 
 use crate::error::AppError;
 
-/// Timeout (seconds) for running config_override_command / password_command.
+/// Timeout (seconds) for running config_override_command / config_override_write_command /
+/// password_command.
 /// Required because a command that hangs forever waiting for authentication (1Password etc.) would
 /// freeze the caller.
 const SOURCE_COMMAND_TIMEOUT_SECS: u64 = 60;
@@ -63,6 +66,12 @@ servers: []
 # overridden this way, not just servers.
 #
 # config_override_command: op read "op://development/queryfolio/config-yaml"
+#
+# config_override_write_command saves that YAML back from the app: it receives
+# the edited YAML on stdin. Example for a 1Password Document item:
+#
+# config_override_command: op document get queryfolio-config --vault development
+# config_override_write_command: op document edit queryfolio-config --vault development -
 
 # Where query files are stored (default: ~/.config/queryfolio/sqlfiles).
 # A relative path is resolved against this config directory, not the current
@@ -709,6 +718,11 @@ impl From<&ServerConfig> for ConnectionInfo {
 /// The value is a command string; its stdout (YAML) is recursively merged into the whole config.
 pub const CONFIG_OVERRIDE_COMMAND_KEY: &str = "config_override_command";
 
+/// Top-level key for the command that stores the override YAML again (it receives the YAML on
+/// stdin). **Only the local config's value is used**: if the fetched YAML could set it, that YAML
+/// would decide where the secrets are sent on the next save.
+pub const CONFIG_OVERRIDE_WRITE_COMMAND_KEY: &str = "config_override_write_command";
+
 /// Info for display in the frontend. The result of config resolution (contains no secrets).
 #[derive(Debug, Serialize)]
 pub struct ConfigInfo {
@@ -725,6 +739,7 @@ pub struct ConfigInfo {
 /// - server_templates: templates for connection info
 /// - sqlfiles_dir: directory for saved query files (optional)
 /// - config_override_command: command that fetches a YAML to override the config (optional)
+/// - config_override_write_command: command that stores that YAML again (optional)
 ///
 /// `load` reads only the local file (synchronous). `load_merged` additionally runs
 /// config_override_command and returns the config with the fetched YAML recursively merged.
@@ -797,17 +812,21 @@ impl AppConfig {
         };
         let yaml = run_source_command(&command).await?;
         let overrides = parse_mapping(&yaml, &format!("{CONFIG_OVERRIDE_COMMAND_KEY}: {command}"))?;
-        merge_mapping(&mut config.doc, &overrides);
-        config.override_keys = crate::settings::override_key_paths(&overrides)
-            .into_iter()
-            .filter(|key| key != CONFIG_OVERRIDE_COMMAND_KEY)
-            .collect();
+        config.apply_override(&overrides, command);
+        Ok(config)
+    }
+
+    /// Merges the fetched YAML into the local config.
+    fn apply_override(&mut self, overrides: &serde_yaml::Mapping, command: String) {
+        merge_mapping(&mut self.doc, overrides);
+        self.override_keys = applied_override_keys(overrides);
         // Do not fetch recursively even if the fetched YAML has config_override_command.
         // Drop the key itself to indicate it has already been applied (the info display uses the
-        // local value, so removing it here does not affect the display).
-        config.doc.remove(CONFIG_OVERRIDE_COMMAND_KEY);
-        config.applied_override = Some(command);
-        Ok(config)
+        // local value, so removing it here does not affect the display). The write command is
+        // read from the local config only, so neither side's value may survive here
+        self.doc.remove(CONFIG_OVERRIDE_COMMAND_KEY);
+        self.doc.remove(CONFIG_OVERRIDE_WRITE_COMMAND_KEY);
+        self.applied_override = Some(command);
     }
 
     /// Prefers config.yml, then config.yaml; if neither exists,
@@ -864,16 +883,25 @@ impl AppConfig {
     /// Silently treating it as "unset" would let the app run on the local config without the
     /// override side's connection info or readonly applied, so the problem would go unnoticed.
     pub fn override_command(&self) -> Result<Option<String>, AppError> {
-        let Some(value) = self.doc.get(CONFIG_OVERRIDE_COMMAND_KEY) else {
+        self.command_setting(CONFIG_OVERRIDE_COMMAND_KEY)
+    }
+
+    /// Command that stores the override YAML again (None if unset). Invalid values are errors,
+    /// as for `override_command`. Meaningful only on the local config (`load`).
+    fn override_write_command(&self) -> Result<Option<String>, AppError> {
+        self.command_setting(CONFIG_OVERRIDE_WRITE_COMMAND_KEY)
+    }
+
+    fn command_setting(&self, key: &str) -> Result<Option<String>, AppError> {
+        let Some(value) = self.doc.get(key) else {
             return Ok(None);
         };
-        let command = value.as_str().map(str::trim).ok_or_else(|| {
-            AppError::Config(format!("{CONFIG_OVERRIDE_COMMAND_KEY} must be a string"))
-        })?;
+        let command = value
+            .as_str()
+            .map(str::trim)
+            .ok_or_else(|| AppError::Config(format!("{key} must be a string")))?;
         if command.is_empty() {
-            return Err(AppError::Config(format!(
-                "{CONFIG_OVERRIDE_COMMAND_KEY} is empty"
-            )));
+            return Err(AppError::Config(format!("{key} is empty")));
         }
         Ok(Some(command.to_string()))
     }
@@ -1304,21 +1332,191 @@ pub fn has_config_override_command() -> bool {
         .unwrap_or(false)
 }
 
-/// Runs config_override_command and returns the raw YAML it fetched.
-/// For the copy view (editable at the destination, but not saved). Errors if unset.
+/// Dotted paths of the values the fetched YAML overrides, without the two command keys, which
+/// are ignored there (`AppConfig::apply_override`).
+fn applied_override_keys(overrides: &serde_yaml::Mapping) -> Vec<String> {
+    crate::settings::override_key_paths(overrides)
+        .into_iter()
+        .filter(|key| {
+            key != CONFIG_OVERRIDE_COMMAND_KEY && key != CONFIG_OVERRIDE_WRITE_COMMAND_KEY
+        })
+        .collect()
+}
+
+/// Whether the override YAML can be saved from the app (config_override_write_command is set).
+/// Used for the menu label. false if the config cannot be read.
+pub fn has_config_override_write_command() -> bool {
+    AppConfig::load()
+        .map(|c| c.override_write_command().unwrap_or(None).is_some())
+        .unwrap_or(false)
+}
+
+/// The override YAML as the editor shows it.
+#[derive(Debug, Serialize)]
+pub struct OverrideConfig {
+    pub yaml: String,
+    /// Whether it can be saved (config_override_write_command is set). Otherwise copy only
+    pub can_save: bool,
+    /// The config_override_command that returned `yaml`; a save must still read the same place
+    pub read_command: String,
+}
+
+/// Runs config_override_command and returns the raw YAML it fetched, for the override editor.
+/// Errors if unset.
 ///
 /// It **intentionally does not go through** AppState's merged-config cache. This view is for
-/// checking, formatting and copying the current value in the storage location (1Password etc.),
+/// checking, editing and copying the current value in the storage location (1Password etc.),
 /// so it fetches the latest each time rather than the cache taken at startup. The command
 /// runs once per open (with 1Password, authentication may be required each time).
-pub async fn fetch_override_config_yaml() -> Result<String, AppError> {
+pub async fn fetch_override_config() -> Result<OverrideConfig, AppError> {
     let config = AppConfig::load()?;
-    match config.override_command()? {
-        Some(command) => run_source_command(&command).await,
-        None => Err(AppError::Config(format!(
+    let command = required_override_command(&config)?;
+    let can_save = config.override_write_command()?.is_some();
+    Ok(OverrideConfig {
+        yaml: run_source_command(&command).await?,
+        can_save,
+        read_command: command,
+    })
+}
+
+fn required_override_command(config: &AppConfig) -> Result<String, AppError> {
+    config.override_command()?.ok_or_else(|| {
+        AppError::Config(format!(
             "The config has no {CONFIG_OVERRIDE_COMMAND_KEY}"
-        ))),
+        ))
+    })
+}
+
+/// Saves the edited override YAML through config_override_write_command. `original` and
+/// `opened_with` are the text and the command `fetch_override_config` returned when the editor
+/// was opened.
+///
+/// The app cannot see where the command writes to, so the save is checked from both sides with
+/// config_override_command: nothing is written when the stored YAML is no longer `original`
+/// (edited elsewhere, e.g. on another machine), and the save only succeeds when reading it back
+/// returns the new text (a command that ignores stdin or writes to another item exits with 0).
+pub async fn save_override_config(
+    opened_with: &str,
+    original: &str,
+    content: &str,
+) -> Result<(), AppError> {
+    save_override_config_with(
+        AppConfig::load()?,
+        opened_with,
+        original,
+        content,
+        Duration::from_secs(SOURCE_COMMAND_TIMEOUT_SECS),
+    )
+    .await
+}
+
+async fn save_override_config_with(
+    mut config: AppConfig,
+    opened_with: &str,
+    original: &str,
+    content: &str,
+    write_timeout: Duration,
+) -> Result<(), AppError> {
+    let read_command = required_override_command(&config)?;
+    let write_command = config.override_write_command()?.ok_or_else(|| {
+        AppError::Config(format!(
+            "The config has no {CONFIG_OVERRIDE_WRITE_COMMAND_KEY}, so the YAML cannot be saved"
+        ))
+    })?;
+
+    // config.yml may have been edited outside the app meanwhile. Two places can hold the same
+    // YAML, so comparing the text would not notice that this save goes to the other one
+    if read_command != opened_with {
+        return Err(AppError::Config(format!(
+            "Not saved: {CONFIG_OVERRIDE_COMMAND_KEY} has changed since this window was opened. \
+             Copy your text, then close and reopen this window"
+        )));
     }
+
+    // The whole connection list can live in this YAML, so a text that would leave the app
+    // without connections is not stored
+    let overrides = parse_mapping(content, "the edited YAML")?;
+    config.apply_override(&overrides, read_command.clone());
+    config.resolve_servers().map_err(|e| {
+        AppError::Config(format!(
+            "Not saved: the config would not load with this YAML: {e}"
+        ))
+    })?;
+
+    // `op read` adds a line break of its own, so writing back what it printed would make the
+    // stored text one line longer on every save
+    let content = format!("{}\n", content.trim_end_matches(['\r', '\n']));
+    // Only a `|+` block at the very end: its line breaks are part of the value, and neither the
+    // text sent nor the comparisons below (same_yaml_text) keep their number
+    let with_blank_line = format!("{content}\n");
+    if parse_mapping(&content, "the edited YAML")? != overrides
+        || parse_mapping(&with_blank_line, "the edited YAML")? != overrides
+    {
+        return Err(AppError::Config(
+            "Not saved: the last value ends with line breaks that cannot be stored reliably. \
+             Use `|` instead of `|+`, or put another key after it"
+                .into(),
+        ));
+    }
+
+    let current = run_source_command(&read_command)
+        .await
+        .map_err(|e| AppError::Config(format!("Not saved: {e}")))?;
+    // Also the retry after a save whose outcome was unknown (timeout)
+    if same_yaml_text(&current, &content) {
+        return Ok(());
+    }
+    // The lossy decoding shows bytes that are not UTF-8 as U+FFFD; storing that would destroy them
+    if current.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(AppError::Config(
+            "Not saved: the stored YAML is not valid UTF-8 (or contains U+FFFD), \
+             so it cannot be edited here without losing data"
+                .into(),
+        ));
+    }
+    if !same_yaml_text(&current, original) {
+        return Err(AppError::Config(
+            "Not saved: the stored YAML has changed since this window was opened. \
+             Copy your text, then close and reopen this window to edit the latest version"
+                .into(),
+        ));
+    }
+
+    run_setting_command_with_input(
+        &write_command,
+        CONFIG_OVERRIDE_WRITE_COMMAND_KEY,
+        write_timeout,
+        Some(&content),
+    )
+    .await
+    .map_err(|e| {
+        AppError::Config(format!(
+            "{e}\nThe YAML may or may not have been stored. Saving again checks the stored \
+             text first"
+        ))
+    })?;
+
+    let stored = run_source_command(&read_command).await.map_err(|e| {
+        AppError::Config(format!(
+            "{CONFIG_OVERRIDE_WRITE_COMMAND_KEY} finished, but the result could not be \
+             read back: {e}"
+        ))
+    })?;
+    if !same_yaml_text(&stored, &content) {
+        return Err(AppError::Config(format!(
+            "{CONFIG_OVERRIDE_WRITE_COMMAND_KEY} finished, but {CONFIG_OVERRIDE_COMMAND_KEY} \
+             does not return the saved text. Check that both commands use the same place and \
+             that the write command reads stdin. Your text is still in this window"
+        )));
+    }
+    Ok(())
+}
+
+/// Compares two YAML texts, ignoring what the commands themselves add: trailing line breaks
+/// (`op read` prints one) and CRLF (Windows tools; the editor works with LF).
+fn same_yaml_text(a: &str, b: &str) -> bool {
+    let normalize = |text: &str| text.replace("\r\n", "\n").trim_end_matches('\n').to_string();
+    normalize(a) == normalize(b)
 }
 
 /// Runs a `config_override_command` typed into the Settings window (it does not have to be
@@ -1329,10 +1527,7 @@ pub async fn test_override_command(command: &str) -> Result<usize, AppError> {
     crate::settings::validate_command(command).map_err(AppError::Config)?;
     let yaml = run_source_command(command.trim()).await?;
     let overrides = parse_mapping(&yaml, &format!("{CONFIG_OVERRIDE_COMMAND_KEY}: {command}"))?;
-    Ok(crate::settings::override_key_paths(&overrides)
-        .iter()
-        .filter(|key| key.as_str() != CONFIG_OVERRIDE_COMMAND_KEY)
-        .count())
+    Ok(applied_override_keys(&overrides).len())
 }
 
 /// A connection template as the Settings window lists it (read-only).
@@ -1811,8 +2006,19 @@ fn no_output_error(setting: &str, command: &str) -> AppError {
     AppError::Config(format!("{setting} produced no output: {command}"))
 }
 
-/// Runs a command written in the config (config_override_command / password_command) and
-/// returns its stdout. `setting` names the setting in error messages.
+/// Runs a command written in the config without any input (`run_setting_command_with_input`).
+async fn run_setting_command(
+    command: &str,
+    setting: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, AppError> {
+    run_setting_command_with_input(command, setting, timeout, None).await
+}
+
+/// Runs a command written in the config (config_override_command /
+/// config_override_write_command / password_command) and returns its stdout. `setting` names the
+/// setting in error messages. `input` is written to the command's stdin; stdout is then
+/// discarded (a tool may print the item it stored) and the result is empty.
 ///
 /// Splits into argv with shlex and runs without a shell. Even if shell metacharacters slip in
 /// they are not interpreted, so there is no room for command injection. In exchange,
@@ -1820,10 +2026,11 @@ fn no_output_error(setting: &str, command: &str) -> AppError {
 ///
 /// Error messages carry the command and stderr but **never stdout** (the stdout of
 /// password_command is the password). Whether empty output is an error is up to the caller.
-async fn run_setting_command(
+async fn run_setting_command_with_input(
     command: &str,
     setting: &str,
     timeout: Duration,
+    input: Option<&str>,
 ) -> Result<Vec<u8>, AppError> {
     let argv = shlex::split(command).ok_or_else(|| {
         AppError::Config(format!(
@@ -1834,18 +2041,47 @@ async fn run_setting_command(
         return Err(AppError::Config(format!("{setting} is empty")));
     }
 
-    let output = tokio::time::timeout(
-        timeout,
-        crate::exec_disclaimed::setting_command(&argv[0], &argv[1..])
-            // The PATH of a GUI launched from Finder / Dock is minimal (/usr/bin:/bin etc.) and
-            // Homebrew's op / aws etc. would not be found, so add the usual paths
-            .env("PATH", supplemented_path())
-            // Do not leave the child process behind when the future is dropped on timeout
-            // (prevents an `op` hung waiting for authentication from becoming an orphan and being
-            // launched multiple times by retries)
-            .kill_on_drop(true)
-            .output(),
-    )
+    let mut process = crate::exec_disclaimed::setting_command(&argv[0], &argv[1..]);
+    process
+        // The PATH of a GUI launched from Finder / Dock is minimal (/usr/bin:/bin etc.) and
+        // Homebrew's op / aws etc. would not be found, so add the usual paths
+        .env("PATH", supplemented_path())
+        // Do not leave the child process behind when the future is dropped on timeout
+        // (prevents an `op` hung waiting for authentication from becoming an orphan and being
+        // launched multiple times by retries)
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(timeout, async {
+        let Some(input) = input else {
+            return process.output().await;
+        };
+        #[cfg(unix)]
+        process.process_group(0);
+        let mut child = process
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        #[cfg(unix)]
+        let mut group = KillGroupOnDrop(child.id());
+        let stdin = child.stdin.take();
+        // At the same time as reading stderr: a command that prints while it still reads would
+        // otherwise block on a full pipe, and so would this side
+        let write = async move {
+            if let Some(mut stdin) = stdin {
+                // Fails when the command exits without reading everything. Its exit code and the
+                // caller's check of the result tell more than the broken pipe does
+                let _ = stdin.write_all(input.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let (_, output) = tokio::join!(write, child.wait_with_output());
+        #[cfg(unix)]
+        {
+            group.0 = None;
+        }
+        output
+    })
     .await
     .map_err(|_| {
         AppError::Config(format!(
@@ -1865,6 +2101,24 @@ async fn run_setting_command(
         )));
     }
     Ok(output.stdout)
+}
+
+/// Kills the process group of a write command that is abandoned (timeout). kill_on_drop reaches
+/// only the process that was started; an `op` run by a script would go on and could store the old
+/// text after a later save.
+#[cfg(unix)]
+struct KillGroupOnDrop(Option<u32>);
+
+#[cfg(unix)]
+impl Drop for KillGroupOnDrop {
+    fn drop(&mut self) {
+        let Some(pid) = self.0.and_then(|pid| libc::pid_t::try_from(pid).ok()) else {
+            return;
+        };
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
 }
 
 /// Returns PATH with usual directories such as Homebrew's added.
@@ -2290,13 +2544,7 @@ server_templates:
     fn merged_from(local_yaml: &str, fetched_yaml: &str) -> AppConfig {
         let mut config = config_from_yaml(local_yaml);
         let overrides = parse_mapping(fetched_yaml, "test override").unwrap();
-        merge_mapping(&mut config.doc, &overrides);
-        config.override_keys = crate::settings::override_key_paths(&overrides)
-            .into_iter()
-            .filter(|key| key != CONFIG_OVERRIDE_COMMAND_KEY)
-            .collect();
-        config.doc.remove(CONFIG_OVERRIDE_COMMAND_KEY);
-        config.applied_override = Some("test-command".to_string());
+        config.apply_override(&overrides, "test-command".to_string());
         config
     }
 
@@ -2435,6 +2683,336 @@ servers:
         assert!(config.override_command().unwrap().is_none());
         // The applied command remains for the info display
         assert!(config.info().unwrap().source.contains("test-command"));
+    }
+
+    #[test]
+    fn test_write_command_is_not_taken_from_the_fetched_yaml() {
+        let config = merged_from(
+            "servers: []\nconfig_override_command: r\nconfig_override_write_command: local\n",
+            "config_override_write_command: fetched\ndefault_limit: 1\n",
+        );
+        assert!(config.override_write_command().unwrap().is_none());
+        assert_eq!(config.override_keys(), ["default_limit"]);
+    }
+
+    #[test]
+    fn test_invalid_override_write_command_is_error() {
+        for (value, expected) in [("\"  \"", "is empty"), ("[op, read]", "must be a string")] {
+            let config = config_from_yaml(&format!("config_override_write_command: {value}\n"));
+            let err = config.override_write_command().unwrap_err().to_string();
+            assert!(err.contains("config_override_write_command"), "{err}");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    /// A file standing in for the place the YAML is kept (1Password etc.).
+    #[cfg(unix)]
+    struct Store(PathBuf);
+
+    #[cfg(unix)]
+    impl Store {
+        fn new(name: &str, yaml: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "queryfolio-override-{name}-{}",
+                std::process::id()
+            ));
+            std::fs::write(&path, yaml).unwrap();
+            Self(path)
+        }
+
+        fn text(&self) -> String {
+            std::fs::read_to_string(&self.0).unwrap()
+        }
+
+        /// Local config that reads the store like `op read` (adds a line break) and writes with
+        /// `write` (a shell script; `$F` is the store)
+        fn config(&self, write: &str) -> AppConfig {
+            let file = self.0.display();
+            let mut config = config_from_yaml("servers: []\n");
+            for (key, script) in [
+                (CONFIG_OVERRIDE_COMMAND_KEY, "cat \"$F\"; echo"),
+                (CONFIG_OVERRIDE_WRITE_COMMAND_KEY, write),
+            ] {
+                config.doc.insert(
+                    key.into(),
+                    format!("/bin/sh -c 'F={file}; {script}'").into(),
+                );
+            }
+            config
+        }
+
+        async fn save(&self, write: &str, original: &str, content: &str) -> Result<(), String> {
+            self.save_within(Duration::from_secs(60), write, original, content)
+                .await
+        }
+
+        async fn save_within(
+            &self,
+            write_timeout: Duration,
+            write: &str,
+            original: &str,
+            content: &str,
+        ) -> Result<(), String> {
+            let config = self.config(write);
+            let opened_with = config.override_command().unwrap().unwrap();
+            save_override_config_with(config, &opened_with, original, content, write_timeout)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_override_passes_the_yaml_unchanged_on_stdin() {
+        // Arrange: characters a shell or an argument list would damage, and more text than a
+        // pipe buffer holds while the command prints it all to stderr
+        let store = Store::new("roundtrip", "default_limit: 1");
+        let content = format!(
+            "# $HOME `id` \"q\" 'q' \\n 日本語\npadding: {}\n",
+            "x".repeat(300_000)
+        );
+
+        // Act
+        store
+            .save("tee \"$F\" >&2", "default_limit: 1\n", &content)
+            .await
+            .unwrap();
+
+        // Assert
+        assert_eq!(store.text(), content);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_override_does_not_grow_by_a_line_each_time() {
+        let store = Store::new("newline", "default_limit: 1");
+        for n in 2..5 {
+            // What the editor is opened with: the stored text plus the line break of the reader
+            let shown = format!("{}\n", store.text());
+            let edited = shown.replace(&format!(": {}", n - 1), &format!(": {n}"));
+            store.save("cat > \"$F\"", &shown, &edited).await.unwrap();
+            assert_eq!(store.text(), format!("default_limit: {n}\n"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_override_refuses_when_the_store_changed() {
+        let store = Store::new("conflict", "default_limit: 99\n");
+        let err = store
+            .save("cat > \"$F\"", "default_limit: 1\n", "default_limit: 2\n")
+            .await
+            .unwrap_err();
+        assert!(err.contains("has changed since"), "{err}");
+        assert_eq!(store.text(), "default_limit: 99\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_override_retry_succeeds_when_already_stored() {
+        // The earlier attempt was stored but looked like a failure; the write command must not
+        // run again (it would fail here)
+        let store = Store::new("retry", "default_limit: 2\n");
+        store
+            .save("exit 1", "default_limit: 1\n", "default_limit: 2\n")
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_override_detects_a_command_that_stores_nothing() {
+        // Exits with 0 without reading stdin (also covers the broken pipe)
+        let store = Store::new("ignored", "default_limit: 1\n");
+        let content = format!("default_limit: 2\npadding: {}\n", "x".repeat(300_000));
+        let err = store
+            .save("true", "default_limit: 1\n", &content)
+            .await
+            .unwrap_err();
+        assert!(err.contains("does not return the saved text"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_override_reports_a_failing_command() {
+        let store = Store::new("fails", "default_limit: 1\n");
+        let err = store
+            .save(
+                "cat; echo no such item >&2; exit 4",
+                "default_limit: 1\n",
+                "default_limit: 2\nai: {api_key: sk-hunter2}\n",
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("config_override_write_command"), "{err}");
+        assert!(err.contains("no such item"), "{err}");
+        assert!(!err.contains("sk-hunter2"), "{err}");
+        assert_eq!(store.text(), "default_limit: 1\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_override_timeout_says_the_outcome_is_unknown() {
+        let store = Store::new("timeout", "default_limit: 1\n");
+        let err = store
+            .save_within(
+                Duration::from_millis(200),
+                "exec sleep 10",
+                "default_limit: 1\n",
+                "default_limit: 2\n",
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(err.contains("may or may not have been stored"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_override_timeout_stops_what_the_command_started() {
+        // Arrange: a child of the command stores the text after the timeout. `started` proves
+        // that it was running by then
+        let store = Store::new("orphan", "default_limit: 1\n");
+        let started = Store::new("orphan-started", "");
+        let write = format!(
+            "(echo up > \"{}\"; sleep 4; echo late > \"$F\") & wait",
+            started.0.display()
+        );
+
+        // Act
+        let err = store
+            .save_within(
+                Duration::from_secs(2),
+                &write,
+                "default_limit: 1\n",
+                "default_limit: 2\n",
+            )
+            .await
+            .unwrap_err();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+
+        // Assert
+        assert!(err.contains("timed out"), "{err}");
+        assert_eq!(started.text(), "up\n");
+        assert_eq!(store.text(), "default_limit: 1\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_override_refuses_when_the_read_command_changed() {
+        // Both places hold the same text, so only the command tells them apart
+        let store = Store::new("moved", "default_limit: 1\n");
+        let err = save_override_config_with(
+            store.config("cat > \"$F\""),
+            "op read op://other/item/field",
+            "default_limit: 1\n",
+            "default_limit: 2\n",
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("config_override_command has changed"), "{err}");
+        assert_eq!(store.text(), "default_limit: 1\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_override_refuses_line_breaks_that_belong_to_the_value() {
+        let store = Store::new("keep", "note: |+\n  text\n\n");
+        let write = "cat > \"$F\"";
+        // Removing the blank line changes the value, but the stored text only differs at its end
+        let err = store
+            .save(write, "note: |+\n  text\n\n\n", "note: |+\n  text\n")
+            .await
+            .unwrap_err();
+        assert!(err.contains("ends with line breaks"), "{err}");
+        std::fs::write(&store.0, "default_limit: 1\n").unwrap();
+        let err = store
+            .save(write, "default_limit: 1\n", "note: |+\n  text\n\n\n")
+            .await
+            .unwrap_err();
+        assert!(err.contains("ends with line breaks"), "{err}");
+        assert_eq!(store.text(), "default_limit: 1\n");
+        // Blank lines after an ordinary value mean nothing
+        store
+            .save(write, "default_limit: 1\n", "note: text\n\n\n")
+            .await
+            .unwrap();
+        assert_eq!(store.text(), "note: text\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_override_does_not_destroy_bytes_that_are_not_utf8() {
+        let store = Store::new("bytes", "");
+        let bytes = b"default_limit: 1 # \xff\n";
+        std::fs::write(&store.0, bytes).unwrap();
+        let shown = String::from_utf8_lossy(bytes).to_string();
+        let err = store
+            .save("cat > \"$F\"", &shown, &shown.replace('1', "2"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        assert_eq!(std::fs::read(&store.0).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_override_command_test_does_not_count_the_ignored_command_keys() {
+        let count = test_override_command(
+            "/usr/bin/printf 'default_limit: 1\\nconfig_override_command: a\\nconfig_override_write_command: b\\n'",
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_override_rejects_yaml_that_would_break_the_config() {
+        let store = Store::new("invalid", "default_limit: 1\n");
+        for content in [
+            "",
+            "a: [",
+            "- list\n",
+            "sql_servers: []\n",
+            "servers: {name: x}\n",
+            "servers:\n  - engine: mysql\n",
+        ] {
+            let result = store
+                .save("cat > \"$F\"", "default_limit: 1\n", content)
+                .await;
+            assert!(result.is_err(), "{content:?}");
+            assert_eq!(store.text(), "default_limit: 1\n", "{content:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_override_needs_the_write_command() {
+        let store = Store::new("unset", "default_limit: 1\n");
+        let mut config = store.config("true");
+        config.doc.remove(CONFIG_OVERRIDE_WRITE_COMMAND_KEY);
+        let opened_with = config.override_command().unwrap().unwrap();
+        let err = save_override_config_with(
+            config,
+            &opened_with,
+            "default_limit: 1\n",
+            "default_limit: 2\n",
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no config_override_write_command"), "{err}");
     }
 
     #[test]

@@ -183,7 +183,15 @@ pub fn resolve_directories(
 /// (`--permission-prompt-tool stdio`; Codex asks through app-server requests). With
 /// `auto_accept_edits` Claude Code is started in `acceptEdits` mode, which stops asking for file
 /// edits inside the working directories only.
-pub fn chat_argv(config: &AgentConfig, dirs: &AgentDirectories) -> Vec<String> {
+///
+/// `skill_dir` holds the reference files of the Queryfolio skill (skill_files.rs). Claude Code asks
+/// before it reads outside its working directories, so reading there is allowed up front; a
+/// `--add-dir` would also make it writable. Codex reads files without asking.
+pub fn chat_argv(
+    config: &AgentConfig,
+    dirs: &AgentDirectories,
+    skill_dir: Option<&Path>,
+) -> Vec<String> {
     let mut argv: Vec<String> = match config.provider {
         Provider::Claude => [
             "claude",
@@ -206,6 +214,9 @@ pub fn chat_argv(config: &AgentConfig, dirs: &AgentDirectories) -> Vec<String> {
         Provider::Claude => {
             if config.auto_accept_edits {
                 argv.extend(["--permission-mode".into(), "acceptEdits".into()]);
+            }
+            if let Some(skill_dir) = skill_dir {
+                argv.extend(["--allowedTools".into(), claude_read_rule(skill_dir)]);
             }
             if let Some(query_dir) = &dirs.query_dir {
                 argv.extend(["--add-dir".into(), path_arg(query_dir)]);
@@ -293,6 +304,17 @@ pub fn once_argv(
         }
     }
     argv
+}
+
+/// Claude Code permission rule for reading everything below an absolute directory. The rule wants
+/// `//` in front of an absolute path and `/` separators (`C:\\x` is `//c/x`)
+fn claude_read_rule(dir: &Path) -> String {
+    let path = path_arg(dir).replace('\\', "/");
+    let path = match path.split_once(":/") {
+        Some((drive, rest)) if drive.len() == 1 => format!("/{}/{rest}", drive.to_lowercase()),
+        _ => path,
+    };
+    format!("Read(/{path}/**)")
 }
 
 fn path_arg(path: &Path) -> String {
@@ -478,30 +500,44 @@ mod tests {
     fn chat_agents_route_approvals_to_the_pane_and_never_bypass_them() {
         for provider in [Provider::Claude, Provider::Codex] {
             for auto in [true, false] {
-                let argv = chat_argv(&agent(provider, auto), &dirs(Some("/q")));
+                let argv = chat_argv(&agent(provider, auto), &dirs(Some("/q")), None);
                 assert!(!argv.iter().any(|a| a.contains("dangerously")), "{argv:?}");
                 assert!(!argv.iter().any(|a| a == "bypassPermissions"), "{argv:?}");
             }
         }
-        let claude = chat_argv(&agent(Provider::Claude, true), &dirs(None));
+        let claude = chat_argv(&agent(Provider::Claude, true), &dirs(None), None);
         assert!(claude.windows(2).any(|w| w == ["--permission-prompt-tool", "stdio"]));
         assert!(claude.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
         assert!(!claude.contains(&"--add-dir".to_string()));
-        let asking = chat_argv(&agent(Provider::Claude, false), &dirs(Some("/q")));
+        let asking = chat_argv(&agent(Provider::Claude, false), &dirs(Some("/q")), None);
         assert!(!asking.contains(&"--permission-mode".to_string()));
         assert!(asking.windows(2).any(|w| w == ["--add-dir", "/q"]));
         assert_eq!(
-            chat_argv(&agent(Provider::Codex, true), &dirs(None)),
+            chat_argv(&agent(Provider::Codex, true), &dirs(None), Some(Path::new("/s"))),
             ["codex", "app-server"]
         );
         assert_eq!(
-            chat_argv(&agent(Provider::Codex, true), &dirs(Some("/q \"x\""))),
+            chat_argv(&agent(Provider::Codex, true), &dirs(Some("/q \"x\"")), None),
             [
                 "codex",
                 "app-server",
                 "-c",
                 "sandbox_workspace_write.writable_roots=[\"/q \\\"x\\\"\"]"
             ]
+        );
+    }
+
+    #[test]
+    fn claude_may_read_the_skill_but_not_write_it() {
+        let skill = Path::new("/home/me/.config/queryfolio/skill");
+        let argv = chat_argv(&agent(Provider::Claude, true), &dirs(None), Some(skill));
+        assert!(argv
+            .windows(2)
+            .any(|w| w == ["--allowedTools", "Read(//home/me/.config/queryfolio/skill/**)"]));
+        assert!(!argv.contains(&"--add-dir".to_string()));
+        assert_eq!(
+            claude_read_rule(Path::new(r"C:\Users\me\skill")),
+            "Read(//c/Users/me/skill/**)"
         );
     }
 

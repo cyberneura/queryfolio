@@ -137,6 +137,7 @@ async fn build_client(server: &ServerConfig) -> Result<DynamoClient, AppError> {
     // Pinned instead of latest(), which changes with SDK upgrades. v2026_11_10 and later send
     // a failed request up to 4 times instead of 3, and a PartiQL UPDATE that was applied before
     // the error would be applied once more
+    #[allow(deprecated)]
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::v2026_01_12())
         .region(region.clone())
         .http_client(http_client.clone())

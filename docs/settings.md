@@ -19,6 +19,7 @@ in the repository root.
 - [Connection groups](#connection-groups)
 - [Connection templates](#connection-templates)
 - [Overriding config from an external source (`config_override_command`)](#overriding-config-from-an-external-source-config_override_command)
+- [Saving the override YAML from the app (`config_override_write_command`)](#saving-the-override-yaml-from-the-app-config_override_write_command)
 - [Fetching a password at connect time (`password_command`)](#fetching-a-password-at-connect-time-password_command)
 - [AI features (`ai`)](#ai-features-ai)
 - [Coding agent (`agent`)](#coding-agent-agent)
@@ -630,8 +631,127 @@ Notes:
 - Menu bar **Config → View override config yaml (Copy only)** appears when
   this key is set. It runs the command every time and shows the fetched YAML for
   inspection/copying. You can edit the text in the modal (handy for reformatting
-  before copying it into 1Password), but those edits stay in memory only — there
-  is no Save, so the changes are never written back.
+  before copying it into 1Password), but those edits stay in memory only, unless
+  you also set `config_override_write_command` (next section).
+
+## Saving the override YAML from the app (`config_override_write_command`)
+
+`config_override_write_command` is the other direction: a command that receives
+the edited YAML on **stdin** and stores it where `config_override_command` reads
+it. With both keys set, the menu item becomes **Config → Edit override config
+yaml** and the window has a **Save** button.
+
+### Example: 1Password Document item (recommended)
+
+A Document item holds a whole file, and `op document edit` reads it from stdin,
+so no script is needed.
+
+1. Store your YAML as a Document item once:
+
+   ```shell
+   op document create override.yaml --title queryfolio-config --vault development
+   rm override.yaml   # it holds your secrets in plain text
+   ```
+
+2. Put both commands in `~/.config/queryfolio/config.yml`:
+
+   ```yaml
+   config_override_command: op document get queryfolio-config --vault development
+   config_override_write_command: op document edit queryfolio-config --vault development -
+   ```
+
+   The last `-` means "read from stdin".
+
+3. **Config → Reload config file**, then **Config → Edit override config yaml**.
+
+### Example: a field of a 1Password item (`op read`)
+
+If the YAML is in a field that you read with `op read "op://..."`, the write side
+needs a small script: `op item edit` accepts only the item's JSON on stdin, not
+the plain field value. (There is no `op write`, and `op item edit 'field=value'`
+would show your secrets to other processes on the machine.)
+
+1. Save this as `~/.config/queryfolio/write-override.sh` and change the first
+   three values. It needs `jq`, which comes with macOS 15 or later
+   (`brew install jq` otherwise).
+
+   ```sh
+   #!/bin/sh
+   # Reads YAML from stdin and stores it in one field of a 1Password item.
+   set -eu
+   vault=development
+   item=queryfolio
+   field=config-yaml
+
+   exec 3<&0
+   json=$(op item get "$item" --vault "$vault" --format json --reveal </dev/null)
+   json=$(printf '%s' "$json" | jq --rawfile yaml /dev/fd/3 --arg field "$field" '
+     if ([.fields[] | select(.label == $field)] | length) == 1
+     then (.fields[] | select(.label == $field)).value = ($yaml | rtrimstr("\n"))
+     else error("expected exactly one field named " + $field) end')
+   printf '%s' "$json" | op item edit "$item" --vault "$vault" >/dev/null
+   ```
+
+2. Put both commands in `config.yml`. Write the script's full path, because `~`
+   is not expanded:
+
+   ```yaml
+   config_override_command: op read "op://development/queryfolio/config-yaml"
+   config_override_write_command: /bin/sh /Users/you/.config/queryfolio/write-override.sh
+   ```
+
+> **Use an item that holds only this YAML.** The script sends the whole item back
+> as JSON, and 1Password
+> [overwrites a passkey](https://developer.1password.com/docs/cli/item-edit)
+> when an item is edited that way.
+
+### Other tools
+
+Any command that stores what it reads from stdin works. For example,
+[pass](https://www.passwordstore.org/):
+
+```yaml
+config_override_command: pass show queryfolio/config
+config_override_write_command: pass insert --multiline --force queryfolio/config
+```
+
+### What Save does
+
+1. Checks that the text is a YAML mapping and that your connections still load
+   with it. Otherwise nothing is written.
+2. Runs `config_override_command` again. If the stored YAML is not the one you
+   opened (for example, you edited it on another machine), nothing is written.
+3. Runs `config_override_write_command` with the YAML on stdin.
+4. Runs `config_override_command` once more and compares. If the saved text does
+   not come back, you get an error: a command that ignores stdin, or writes to
+   another item, would otherwise look like a success.
+5. Reloads the config, like **Reload config file** (editor tabs are closed).
+
+If a step fails, the window stays open with your text, so you can fix the problem
+and save again, or copy it. If only step 5 fails, the YAML is already stored, and
+saving again just retries the reload.
+
+Notes:
+
+- **Only the local `config.yml` can set this key.** A
+  `config_override_write_command` in the fetched YAML is ignored; otherwise that
+  YAML could choose where your secrets are sent.
+- The command receives every secret in the YAML. Point it only at a place you
+  trust.
+- It runs like `config_override_command`: no shell, the same `PATH`, and a
+  60-second timeout. After a timeout, the command and what it started are stopped
+  (on macOS / Linux), but the app cannot know whether the YAML was stored, and
+  says so. Saving again checks the stored text first.
+- If the command fails, its stderr is shown in the window (its stdout never is).
+- One save runs the read command three times (steps 2, 4 and 5), so 1Password may
+  ask you to approve more than once.
+- The check in step 2 is not a lock: an edit made elsewhere between steps 2 and 3
+  is overwritten. `op` also caches items, so it can miss a very recent edit from
+  another machine; add `--cache=false` to the read command if that matters to you.
+- The text is sent with exactly one line break at the end. A last value whose
+  trailing line breaks matter (a `|+` block) is refused.
+- The Settings window and the connection editor still show overridden values as
+  read-only. Edit them in this window.
 
 ## Fetching a password at connect time (`password_command`)
 
@@ -719,7 +839,7 @@ Rules:
   there.
 - These errors are reported when you connect, like the other per-connection
   setting errors. They do not hide the rest of the connection list.
-- **Config → View override config yaml (Copy only)** runs only
+- **Config → Edit / View override config yaml** runs only
   `config_override_command`, never `password_command`.
 
 > [!WARNING]

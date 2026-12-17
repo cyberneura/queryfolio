@@ -72,11 +72,11 @@
   /// would lose the edits because the #key rebuilds it, so refuse that.
   function openConfigEditor(mode: "config" | "source") {
     if (configEditorMode !== null && configEditorMode !== mode && configEditorDirty) {
-      // source mode has no Save, so the wording is split to avoid suggesting an action that cannot be done
+      // source mode has a Save only with config_override_write_command, so do not promise one
       toast.warning(
         configEditorMode === "config"
           ? "Save or discard your changes first"
-          : "Discard your edits first (they cannot be saved)",
+          : "Finish or discard your edits first",
       );
       return;
     }
@@ -688,7 +688,7 @@
     // connection, the open query file, the statement at the cursor; the table list and the
     // Queryfolio skill with the first message). Built when the message is actually sent, which
     // can be later than when it was typed (queued messages)
-    setPromptBuilder(async (connection, request, first) => {
+    setPromptBuilder(async (connection, request, first, skillDir) => {
       const snapshot = await appStore.agentEditorContext(
         connection,
         editor?.getCurrentStatement() ?? "",
@@ -699,6 +699,7 @@
       return chatPrompt(request, snapshot?.context ?? null, {
         schema: first ? snapshot?.schema : "",
         skill: first ? QUERYFOLIO_SKILL : "",
+        skillDir,
         runLog: info?.capabilities.editor_language === "sql",
       });
     });
@@ -1192,8 +1193,8 @@
   />
 {/if}
 
-<!-- Editor for the config file (opened from the menu). mode switches between config, which can
-     be saved, and source, which can be edited but not saved.
+<!-- Editor for the config file (opened from the menu). mode switches between config (config.yml)
+     and source (the YAML of config_override_command).
      The native menu can be used even while a modal is shown, so rebuild with #key when mode
      changes (because the reload is settled at mount time) -->
 {#if configEditorMode !== null}

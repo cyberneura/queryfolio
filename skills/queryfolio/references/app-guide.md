@@ -1,0 +1,110 @@
+# Using the app
+
+Cmd is Ctrl on Windows. Which engine has what is in the table in [SKILL.md](../SKILL.md).
+
+## Window
+
+Connections on the left, next to them FILES / TABLES / HISTORY of the selected connection, the editor
+and the results in the middle. Toolbar: search, the **Read-only | Writable** switch, **Run** / Cancel, process list, chat,
+help, settings. The panes can be resized by dragging their borders.
+
+- The help pane explains how to query the selected engine.
+- **Processes** (MySQL / PostgreSQL) lists running queries and lock waits; right-click a row to cancel
+  a query or kill a connection (needs Writable on).
+- The tabs of the last session come back at the next launch.
+
+## Shortcuts
+
+| Keys | Action |
+|---|---|
+| Cmd+Enter | Run the statement at the cursor, or each selected statement in turn |
+| Cmd+K | Search connections, query files and loaded tables |
+| Cmd+W | Close the editor tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | Switch editor tabs, last used first |
+| Cmd+, | Settings |
+| Cmd+F | Find in the editor, or filter the rows when the results have the focus |
+| Cmd+D, Cmd+Shift+L, Cmd+L | Editor: add next match, select all matches, select line |
+| Alt+click, Shift+Alt+drag | Editor: add a cursor, select a rectangle |
+| Space | Results: show the selected row as a vertical list |
+| Cmd+C | Results: copy the selected cells in the chosen format |
+| Delete, Cmd+D | Results: mark rows for deletion, duplicate rows |
+
+There is no save shortcut to remember: query files are saved automatically.
+
+## Running queries
+
+- The **Read-only | Writable** switch in the toolbar is set to Read-only at every launch and after
+  switching to another connection: only reading statements run. Click **Writable** to allow writes. On a
+  `readonly: true` connection there is a lock on it and Writable cannot be clicked.
+- `DROP`, `TRUNCATE`, and `UPDATE` / `DELETE` without `WHERE` also need
+  `allow_dangerous_statements: true` on the connection, and ask before they run.
+- A `SELECT` without `LIMIT` gets 500 rows (`default_limit`); the result header says so. With a larger `LIMIT` of
+  your own, the table still shows only that many. Copy and Export
+  fetch all rows again when the statement only reads.
+- Several selected statements run one after the other, with one summary line each. Run a single
+  statement to see its rows.
+- Queries on different connections run at the same time, on one connection one at a time.
+- **Change the database**: the Database field above the editor (MySQL, PostgreSQL, SQL Server, and the
+  database number of Redis), or `\c name` / `USE name` (not Redis).
+
+## Transactions (MySQL / PostgreSQL / SQLite)
+
+**Auto** (default): every statement commits by itself, and a typed `BEGIN` / `COMMIT` / `ROLLBACK` is
+refused, because each statement may use another connection. Click **Auto** above the editor to switch to
+**Manual**: a transaction starts, all statements of this connection run in it, and **Commit** /
+**Rollback** buttons appear. Clicking **Manual** goes back to Auto and rolls back. MySQL commits by
+itself on `CREATE` / `ALTER` / `DROP`.
+
+## Parameters
+
+In SQL (not DynamoDB), `:name` is filled in when the statement runs. Define a value in the file, or
+the app asks for it:
+
+```sql
+-- @set user_id = 42
+-- @set since = '2026-01-01'
+SELECT * FROM orders WHERE user_id = :user_id AND created_at >= :since;
+```
+
+The `@set` value is inserted as written, so quote strings. A value typed into the dialog becomes a
+string unless **raw** is checked.
+
+## Looking at the database
+
+- **TABLES** pane: tables and columns; click a name to insert it. Right-click a table for **Show
+  definition** (indexes, foreign keys, `CREATE` statement; not SQL Server) and **Dump** (MySQL /
+  PostgreSQL).
+- `\l` databases, `\dt` tables, `\dv` views, `\d users` columns, `\d+ users` definition.
+- **Explain** shows the plan of the statement at the cursor, as a tree on PostgreSQL and MySQL. On
+  PostgreSQL it uses `ANALYZE`, so the `SELECT` really runs.
+- Completion offers tables after `FROM` / `JOIN` and the columns of the tables in the statement. After
+  changes made by another client, use the reload button of the TABLES pane.
+
+## Results
+
+- Click the arrow in a column header to sort, Cmd+F to filter. Both work on the fetched rows only.
+- Copy / Export as TSV, CSV, JSON, Markdown or SQL `INSERT` (`INSERT`: MySQL / PostgreSQL / SQLite, from a
+  `SELECT` on one table).
+- **Edit cells, delete and duplicate rows** (MySQL / PostgreSQL / SQLite, Writable on): the result must come
+  from a `SELECT` on one table that includes the primary key. **Preview** shows the statements, **Submit**
+  runs them in one transaction.
+- The arrow in a foreign key cell opens the referenced row (MySQL / PostgreSQL / SQLite).
+- Pin a result tab to keep it; otherwise the next run reuses it.
+
+## Dump (MySQL / PostgreSQL)
+
+Right-click a table or database in TABLES, or the download button in its header. Queryfolio runs the
+installed `mysqldump` / `pg_dump` with the connection's settings and tunnel. `pg_dump` must not be older
+than the server. There is no restore function; use `mysql` / `psql` / `pg_restore`.
+
+## Formatting
+
+**Format** lays out `SELECT`, `WITH`, `UPDATE`, `DELETE` and `INSERT`. A statement it cannot handle
+safely (for example with `--` comments inside) stays as it is.
+
+## Install and update
+
+macOS: `brew install --cask cyberneura/tap/queryfolio`, or the dmg from the
+[releases](https://github.com/cyberneura/queryfolio/releases). Windows: the installer from the same page
+(not signed). The menu item **Check for Updates…** looks for a new version.
+**Install Command Line Tools…** (macOS) adds the `queryfolio` command.

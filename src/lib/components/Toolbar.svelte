@@ -28,6 +28,9 @@
     onToggleHelp,
   }: Props = $props();
 
+  const readonlyByConfig = $derived(appStore.selectedConnectionReadonly);
+  const writable = $derived(appStore.writable && !readonlyByConfig);
+
   // While running, switch the Run button to a Cancel button,
   // which cancels the query of the running tab (one per connection)
   const cancelRunningQuery = () => {
@@ -72,37 +75,54 @@
       <span class="text-zinc-500">⌘K</span>
     </button>
     <!--
-      Writable switch. When OFF (default), only side-effect-free statements such as SELECT/SHOW
-      can be run (enforced by the backend). For connections with readonly: true in the config,
-      the switch cannot unlock it, so it is shown as locked.
+      Writable switch, as two segments so that the current mode is the highlighted one. A single
+      button labelled with the current mode reads as the action it performs.
+      In Read-only (default), only side-effect-free statements such as SELECT/SHOW can be run
+      (enforced by the backend). A connection with readonly: true in the config stays there:
+      the lock and the disabled Writable segment tell it apart from the switch being off.
     -->
-    {#if appStore.selectedConnectionReadonly}
-      <span
-        class="flex items-center gap-1 rounded border border-zinc-700 px-2 py-1 text-xs text-zinc-500"
-        title="This connection is read-only (readonly: true in config)"
-        data-annotate="writable-locked"
-      >
-        <i class="bi bi-lock-fill" aria-hidden="true"></i> Read-only
-      </span>
-    {:else}
+    <span
+      class="inline-flex overflow-hidden rounded border text-xs {writable
+        ? 'border-amber-500'
+        : 'border-zinc-600'}"
+      role="group"
+      aria-label="Write mode"
+      title={readonlyByConfig
+        ? "This connection is read-only (readonly: true in config)"
+        : undefined}
+      data-annotate="toggle-writable"
+    >
       <button
-        class="flex items-center gap-1 rounded border px-2 py-1 text-xs transition-colors {appStore.writable
-          ? 'border-amber-500 bg-amber-600/20 text-amber-300 hover:bg-amber-600/30'
-          : 'border-zinc-600 text-zinc-400 hover:bg-zinc-800'}"
-        title={appStore.writable
-          ? "Writable: write statements (INSERT/UPDATE/DELETE etc.) are allowed. Click to switch to read-only."
-          : "Read-only: only SELECT/SHOW and other side-effect-free statements run. Click to allow writes."}
-        aria-pressed={appStore.writable}
-        data-annotate="toggle-writable"
-        onclick={() => appStore.toggleWritable()}
+        class="flex items-center gap-1 px-2 py-1 transition-colors {writable
+          ? 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'
+          : 'bg-zinc-600 text-zinc-100'}"
+        title={readonlyByConfig
+          ? undefined
+          : "Only SELECT/SHOW and other side-effect-free statements run"}
+        aria-pressed={!writable}
+        data-annotate="button-mode-readonly"
+        onclick={() => appStore.setWritable(false)}
       >
-        {#if appStore.writable}
-          <i class="bi bi-unlock-fill" aria-hidden="true"></i> Writable
-        {:else}
-          <i class="bi bi-lock-fill" aria-hidden="true"></i> Read-only
+        {#if readonlyByConfig}
+          <i class="bi bi-lock-fill" aria-hidden="true"></i>
         {/if}
+        Read-only
       </button>
-    {/if}
+      <button
+        class="border-l px-2 py-1 transition-colors disabled:cursor-not-allowed disabled:text-zinc-600 {writable
+          ? 'border-amber-500 bg-amber-600/30 text-amber-200'
+          : 'border-zinc-600 text-zinc-400 enabled:hover:bg-zinc-800 enabled:hover:text-zinc-200'}"
+        title={readonlyByConfig
+          ? undefined
+          : "Write statements (INSERT/UPDATE/DELETE etc.) are allowed too"}
+        aria-pressed={writable}
+        disabled={readonlyByConfig}
+        data-annotate="button-mode-writable"
+        onclick={() => appStore.setWritable(true)}
+      >
+        Writable
+      </button>
+    </span>
     {#if appStore.selectedConnectionRunningTab}
       <button
         class="rounded bg-red-800 px-3 py-1 text-xs text-white hover:bg-red-700"

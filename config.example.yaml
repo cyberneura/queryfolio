@@ -294,8 +294,18 @@ servers:
 # password_command entries in the fetched YAML are run too, so whoever can edit its source can
 # run commands on this machine: keep the source as trusted as this file.
 #
-# Example of fetching from 1Password:
+# Example of fetching from 1Password (a Document item):
+# config_override_command: op document get queryfolio-config --vault development
+#
+# config_override_write_command saves the YAML back from Config > Edit override config yaml.
+# It receives the edited YAML on stdin. It is read only from this file, never from the fetched
+# YAML.
+# config_override_write_command: op document edit queryfolio-config --vault development -
+#
+# Example of fetching a field of a 1Password item. Saving it back needs a small script
+# (see docs/settings.md):
 # config_override_command: op read "op://development/queryfolio/config-yaml"
+# config_override_write_command: /bin/sh /Users/you/.config/queryfolio/write-override.sh
 
 # --- Connection templates ---
 # In servers, specify template: <name> to inherit from one.
