@@ -160,10 +160,13 @@ servers:
 Credentials, first match wins:
 
 1. `user` = access key ID and `password` = secret access key (both or neither),
-2. `aws_profile` = a profile in `~/.aws` with static keys or `credential_process` (SSO profiles
-   do not work yet),
-3. the default AWS chain: environment variables, the `default` profile, instance metadata. An app
-   started from Finder / Dock does not see variables exported in a shell.
+2. `aws_profile` = a profile in `~/.aws`: static keys, `credential_process`, `role_arn`, or one
+   signed in with `aws login` / `aws sso login` (an SSO profile needs `sso_account_id` and
+   `sso_role_name`). When the session has ended, connecting fails until the user signs in again
+   with the AWS CLI,
+3. the default AWS chain: environment variables, the `AWS_PROFILE` or `default` profile, web
+   identity, ECS, instance metadata. An app started from Finder / Dock does not see variables
+   exported in a shell.
 
 Temporary keys with a session token cannot be written into `user` / `password`; put them in a
 profile. The IAM identity needs `dynamodb:PartiQLSelect` (and `PartiQLInsert` / `PartiQLUpdate` /

@@ -30,6 +30,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 
+use aws_sdk_dynamodb::error::ProvideErrorMetadata;
 use aws_sdk_dynamodb::types::{AttributeValue, KeyType};
 
 use crate::config::ServerConfig;
@@ -131,9 +132,15 @@ async fn build_client(server: &ServerConfig) -> Result<DynamoClient, AppError> {
             )
         })?;
 
-    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
-        .region(aws_config::Region::new(region.to_string()))
-        .http_client(build_http_client())
+    let region = aws_config::Region::new(region.to_string());
+    let http_client = build_http_client();
+    // Pinned instead of latest(), which changes with SDK upgrades. v2026_11_10 and later send
+    // a failed request up to 4 times instead of 3, and a PartiQL UPDATE that was applied before
+    // the error would be applied once more
+    #[allow(deprecated)]
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::v2026_01_12())
+        .region(region.clone())
+        .http_client(http_client.clone())
         .timeout_config(
             aws_config::timeout::TimeoutConfig::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
@@ -143,7 +150,8 @@ async fn build_client(server: &ServerConfig) -> Result<DynamoClient, AppError> {
 
     // Credential resolution order: user / password (static access key ID / secret) ->
     // aws_profile (a profile in ~/.aws) -> the default credentials chain
-    // (environment variables -> default profile -> IMDS).
+    // (environment variables -> AWS_PROFILE or the default profile -> web identity ->
+    // ECS -> IMDS).
     // user / password is a queryfolio-specific extension that can be written with the
     // same keys as other engines (dummy values are fine for dynamodb-local).
     let user = server.user.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -178,9 +186,18 @@ async fn build_client(server: &ServerConfig) -> Result<DynamoClient, AppError> {
                 // environment variable provider (AWS_ACCESS_KEY_ID etc.) still wins first.
                 // When aws_profile is given, set up an explicit profile provider so that the
                 // priority "user/password -> aws_profile -> default chain" holds regardless of
-                // the environment
+                // the environment.
+                // An explicit provider does not inherit the loader's HTTP client and region,
+                // and the SDK's default HTTP client is compiled out. Without them, profiles
+                // that call an AWS API for their credentials fail (token refresh of
+                // `aws login` / SSO sessions, STS for role_arn)
+                let provider_config =
+                    aws_config::provider_config::ProviderConfig::without_region()
+                        .with_region(Some(region))
+                        .with_http_client(http_client);
                 loader = loader.credentials_provider(
                     aws_config::profile::ProfileFileCredentialsProvider::builder()
+                        .configure(&provider_config)
                         .profile_name(profile)
                         .build(),
                 );
@@ -222,9 +239,11 @@ pub async fn connect(server: &ServerConfig) -> Result<DynamoClient, AppError> {
             // reachability are correct but permission is missing", so the connection itself
             // is treated as successful (the permission error is shown again when the TABLES
             // pane is opened). Invalid credentials (UnrecognizedClient etc.) and network
-            // errors are connection errors as before
-            let text = format!("{:?}", e);
-            if text.contains("AccessDenied") {
+            // errors are connection errors as before.
+            // code() is only set when DynamoDB itself answered. Searching the error text would
+            // also match a denial from the APIs that issue the credentials (an ended
+            // `aws login` session, STS refusing role_arn)
+            if e.code().is_some_and(|c| c.contains("AccessDenied")) {
                 return Ok(client);
             }
             Err(sdk_error("Failed to connect to DynamoDB", e))
@@ -1445,6 +1464,324 @@ mod tests {
         .unwrap();
         let err = build_client(&server).await.unwrap_err();
         assert!(err.to_string().contains("both user"), "{err}");
+    }
+
+    // ---- aws_profile credentials that the SDK has to fetch over HTTP ----
+    //
+    // The SDK finds ~/.aws only through environment variables, and those are shared by every
+    // test thread. So the connection runs in a child process (this test binary again) that
+    // gets a temporary home and endpoints pointing at a local mock of the AWS APIs.
+
+    const PROFILE_CHILD_ENV: &str = "QUERYFOLIO_TEST_AWS_PROFILE_CHILD";
+
+    /// A P-256 key in SEC1 form whose private scalar is 0x0101...01 (the DPoP key of the login cache).
+    /// The PEM parser requires lines of exactly 64 characters.
+    const DUMMY_EC_KEY_BASE64: &str =
+        "MDECAQEEIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBoAoGCCqGSM49\nAwEH";
+
+    /// Read one HTTP request and return (request line + headers in lowercase, body).
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
+        use std::io::Read;
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            data.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&data);
+            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                continue;
+            };
+            let head = head.to_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map_or(0, |v| v.trim().parse().unwrap());
+            if body.len() >= length {
+                return Some((head, body.to_string()));
+            }
+        }
+    }
+
+    /// The mock's reply: every credential API hands out the access key `ASIAFETCHED`.
+    fn mock_aws_reply(head: &str, body: &str) -> &'static str {
+        let path = head.split_whitespace().nth(1).unwrap_or_default();
+        if head.contains("x-amz-target: dynamodb_20120810.listtables") {
+            r#"{"TableNames":[]}"#
+        } else if path.starts_with("/v1/token") {
+            r#"{"accessToken":{"accessKeyId":"ASIAFETCHED","secretAccessKey":"s","sessionToken":"t"},"tokenType":"aws_sigv4","expiresIn":900,"refreshToken":"r2"}"#
+        } else if path.starts_with("/token") {
+            r#"{"accessToken":"sso-refreshed","expiresIn":900,"refreshToken":"r2","tokenType":"Bearer"}"#
+        } else if path.starts_with("/federation/credentials") {
+            r#"{"roleCredentials":{"accessKeyId":"ASIAFETCHED","secretAccessKey":"s","sessionToken":"t","expiration":4102444800000}}"#
+        } else if body.contains("Action=AssumeRole") {
+            "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleResult>\
+             <AssumedRoleUser><AssumedRoleId>A:s</AssumedRoleId><Arn>arn:aws:sts::123456789012:assumed-role/r/s</Arn></AssumedRoleUser>\
+             <Credentials><AccessKeyId>ASIAFETCHED</AccessKeyId><SecretAccessKey>s</SecretAccessKey>\
+             <SessionToken>t</SessionToken><Expiration>2100-01-01T00:00:00Z</Expiration></Credentials>\
+             </AssumeRoleResult></AssumeRoleResponse>"
+        } else {
+            "{}"
+        }
+    }
+
+    /// The mock's AccessDenied reply (status and body), in the form of the API that was called.
+    fn mock_aws_denial(head: &str, body: &str) -> (&'static str, &'static str) {
+        if body.contains("Action=AssumeRole") {
+            let xml = "<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code>\
+             <Message>denied</Message></Error></ErrorResponse>";
+            ("403 Forbidden", xml)
+        } else if head.starts_with("post /v1/token ") {
+            let json = r#"{"__type":"AccessDeniedException","error":"TOKEN_EXPIRED","message":"denied"}"#;
+            ("401 Unauthorized", json)
+        } else {
+            let json = r#"{"__type":"AccessDeniedException","message":"denied"}"#;
+            ("400 Bad Request", json)
+        }
+    }
+
+    struct ProfileRun {
+        connected: bool,
+        stderr: String,
+        /// Headers of the requests the mock received.
+        requests: Vec<String>,
+        /// The `aws login` cache file after the run.
+        login_cache: serde_json::Value,
+    }
+
+    /// Connect with `profile` in a child process. The mock denies the requests whose headers
+    /// or body contain `denied`.
+    fn connect_with_profile(profile: &str, denied: Option<&'static str>) -> ProfileRun {
+        use std::io::Write;
+
+        let home = tempfile::tempdir().unwrap();
+        let write = |path: &str, content: String| {
+            let path = home.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(
+            ".aws/config",
+            "[profile login]\n\
+             login_session = arn:aws:iam::123456789012:user/tester\n\
+             [profile sso]\n\
+             sso_session = test-session\n\
+             sso_account_id = 123456789012\n\
+             sso_role_name = reader\n\
+             [sso-session test-session]\n\
+             sso_region = eu-west-1\n\
+             sso_start_url = https://example.awsapps.com/start\n\
+             [profile assume]\n\
+             role_arn = arn:aws:iam::123456789012:role/r\n\
+             source_profile = static\n\
+             [profile static]\n\
+             aws_access_key_id = AKIASTATIC\n\
+             aws_secret_access_key = s\n"
+                .into(),
+        );
+        // Both cached tokens are expired, so they have to be refreshed.
+        // The file names are sha256(login_session) and sha1(sso_session)
+        let login_cache = ".aws/login/cache/e7f273a526dc3fecde60d8aa8b95a74455e64010cd8eef142513b9e2334d1bb1.json";
+        write(
+            login_cache,
+            serde_json::json!({
+                "accessToken": {
+                    "accessKeyId": "ASIAEXPIRED",
+                    "secretAccessKey": "s",
+                    "sessionToken": "t",
+                    "accountId": "123456789012",
+                    "expiresAt": "2020-01-01T00:00:00Z",
+                },
+                "tokenType": "aws_sigv4",
+                "refreshToken": "r1",
+                "clientId": "arn:aws:signin:::devtools/same-device",
+                "signInRegion": "us-west-2",
+                "dpopKey": format!(
+                    "-----BEGIN EC {0}-----\n{DUMMY_EC_KEY_BASE64}\n-----END EC {0}-----\n",
+                    "PRIVATE KEY"
+                ),
+            })
+            .to_string(),
+        );
+        write(
+            ".aws/sso/cache/70780fa17c57df49aa7c7f603fde6ea7a14148f2.json",
+            serde_json::json!({
+                "accessToken": "sso-expired",
+                "expiresAt": "2020-01-01T00:00:00Z",
+                "refreshToken": "r1",
+                "clientId": "c",
+                "clientSecret": "s",
+                "registrationExpiresAt": "2100-01-01T00:00:00Z",
+                "region": "eu-west-1",
+                "startUrl": "https://example.awsapps.com/start",
+            })
+            .to_string(),
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let Some((head, body)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                let (status, reply) = match denied {
+                    Some(d) if head.contains(d) || body.contains(d) => {
+                        mock_aws_denial(&head, &body)
+                    }
+                    _ => ("200 OK", mock_aws_reply(&head, &body)),
+                };
+                seen.lock().unwrap().push(head);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        for (name, _) in std::env::vars_os() {
+            // Windows treats the names as case-insensitive
+            if name.to_string_lossy().to_uppercase().starts_with("AWS_") {
+                child.env_remove(name);
+            }
+        }
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let output = child
+            .args(["--exact", "engines::dynamodb::tests::aws_profile_child", "--nocapture"])
+            .env("HOME", home.path())
+            .env("AWS_ENDPOINT_URL", endpoint)
+            .env(PROFILE_CHILD_ENV, profile)
+            .output()
+            .unwrap();
+        let requests = requests.lock().unwrap().clone();
+        let login_cache = std::fs::read(home.path().join(login_cache)).unwrap();
+        ProfileRun {
+            connected: output.status.success(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            requests,
+            login_cache: serde_json::from_slice(&login_cache).unwrap(),
+        }
+    }
+
+    /// The child side of `connect_with_profile`. Does nothing in a normal test run.
+    #[tokio::test]
+    async fn aws_profile_child() {
+        let Ok(profile) = std::env::var(PROFILE_CHILD_ENV) else {
+            return;
+        };
+        let server: ServerConfig = serde_yaml::from_str(&format!(
+            "name: x\nengine: dynamodb\nschema: ap-northeast-1\naws_profile: {profile}\n"
+        ))
+        .unwrap();
+        connect(&server).await.unwrap();
+    }
+
+    /// Profiles whose credentials come from an AWS API must be able to call that API:
+    /// `aws login` and SSO sessions refresh their expired token, and role_arn calls STS.
+    #[test]
+    fn test_connect_with_profiles_that_fetch_credentials() {
+        for (profile, credential_request) in [
+            ("login", "post /v1/token "),
+            // A failed refresh is not an error for the SDK (it goes on with the expired
+            // token), so look for the refreshed token
+            ("sso", "x-amz-sso_bearer_token: sso-refreshed"),
+            // STS is signed for the region of the connection
+            ("assume", "/ap-northeast-1/sts/aws4_request"),
+        ] {
+            let ProfileRun { connected, stderr, requests, .. } =
+                connect_with_profile(profile, None);
+
+            assert!(connected, "{profile}: {stderr}");
+            assert!(
+                requests.iter().any(|r| r.contains(credential_request)),
+                "{profile}: {requests:#?}"
+            );
+            let list_tables = requests.last().unwrap();
+            assert!(list_tables.contains("listtables"), "{profile}: {list_tables}");
+            assert!(
+                list_tables.contains("credential=asiafetched/"),
+                "{profile}: {list_tables}"
+            );
+        }
+    }
+
+    /// The login cache is shared with the AWS CLI, which needs signInRegion to refresh the
+    /// session (refresh tokens are bound to the region of the login).
+    #[test]
+    fn test_login_refresh_keeps_the_sign_in_region_in_the_shared_cache() {
+        let run = connect_with_profile("login", None);
+
+        assert!(run.connected, "{}", run.stderr);
+        assert_eq!(run.login_cache["refreshToken"], "r2");
+        assert_eq!(run.login_cache["signInRegion"], "us-west-2");
+    }
+
+    /// Only a denied ListTables counts as connected. A denial while the credentials are being
+    /// fetched (an ended `aws login` session, a role that cannot be assumed) is a failure.
+    #[test]
+    fn test_connect_tells_denied_credentials_from_denied_list_tables() {
+        for (profile, denied, expected) in [
+            ("login", "/v1/token", false),
+            ("assume", "Action=AssumeRole", false),
+            ("assume", "dynamodb_20120810.listtables", true),
+        ] {
+            let ProfileRun { connected, stderr, requests, .. } =
+                connect_with_profile(profile, Some(denied));
+
+            assert_eq!(connected, expected, "{profile} / {denied}: {stderr}");
+            if !expected {
+                assert!(
+                    stderr.contains("Failed to connect to DynamoDB")
+                        && stderr.contains("AccessDenied"),
+                    "{profile} / {denied}: {stderr}"
+                );
+            }
+            assert_eq!(
+                requests.iter().any(|r| r.contains("listtables")),
+                expected,
+                "{profile} / {denied}: {requests:#?}"
+            );
+        }
+    }
+
+    /// Retries also resend write statements, so an SDK upgrade must not raise their number.
+    #[tokio::test]
+    async fn test_failed_request_is_sent_three_times() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                if read_http_request(&mut stream).is_none() {
+                    continue;
+                }
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\n\
+                      content-length: 2\r\nconnection: close\r\n\r\n{}",
+                );
+            }
+        });
+        let server: ServerConfig = serde_yaml::from_str(&format!(
+            "name: x\nengine: dynamodb\nschema: us-east-1\n\
+             host: 127.0.0.1\nport: {port}\nuser: a\npassword: b\n"
+        ))
+        .unwrap();
+
+        let result = connect(&server).await;
+
+        assert!(result.is_err());
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     /// Client-side cancel: cancelling a running query against an endpoint that never

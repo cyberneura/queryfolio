@@ -181,7 +181,7 @@ servers:
 | `tls` | no | For HTTP-based engines (Elasticsearch, and the DynamoDB endpoint override) use `https`. For SQL engines (MySQL / PostgreSQL / SQL Server) it makes the default `ssl_mode` `verify-full` — TLS is required and the certificate is verified. Default `false` (queryfolio extension). See [TLS for SQL engines](#tls-for-sql-engines). |
 | `ssl_mode` | no | MySQL / PostgreSQL / SQL Server only (queryfolio extension): `disable` / `prefer` / `require` / `verify-ca` / `verify-full`. Takes precedence over `tls`. See [TLS for SQL engines](#tls-for-sql-engines). |
 | `ssl_root_cert` | no | MySQL / PostgreSQL only (queryfolio extension): path to a root CA certificate (PEM) used for verification (`~` is expanded). |
-| `aws_profile` | no | DynamoDB only (queryfolio extension): the AWS profile name (`~/.aws/config` / `credentials`) used for credentials. Ignored when `user` / `password` are set. SSO-based profiles (`sso_session` etc.) are not supported yet — use static keys or the default credential chain. |
+| `aws_profile` | no | DynamoDB only (queryfolio extension): the AWS profile name (`~/.aws/config` / `credentials`) used for credentials. Ignored when `user` / `password` are set. Static keys, `credential_process`, `aws login` sessions, SSO (`aws sso login`) and `role_arn` profiles work; an expired session has to be renewed with the AWS CLI. |
 | `readonly` | no | See [Safety guards](#safety-guards). Default `false`. |
 | `allow_dangerous_statements` | no | See [Safety guards](#safety-guards). Default `false`. |
 | `folder_name` | no | Override the query-file folder name. See [Query file storage](#query-file-storage-sqlfiles_dir-folder_name). |
@@ -312,9 +312,15 @@ servers:
   **AWS region** (required). Credentials are resolved in this order:
   1. `user` / `password` as a static access key ID / secret access key,
   2. `aws_profile` (queryfolio extension) naming a profile in `~/.aws`
-     (static-key profiles only; SSO-based profiles are not supported yet),
-  3. the default AWS credentials chain (environment variables → `default`
-     profile → IMDS).
+     (static keys, `credential_process`, `role_arn`, and sessions started with
+     `aws login` or `aws sso login`. Queryfolio refreshes the short-lived token
+     of a session by itself; when the session ends, sign in again with the AWS
+     CLI — Queryfolio does not open the sign-in page. SSO profiles need
+     `sso_account_id` and `sso_role_name`, and only those with an `sso_session`
+     are refreshed; the older form with `sso_start_url` in the profile itself
+     needs a new `aws sso login` when its token expires),
+  3. the default AWS credentials chain (environment variables → the profile in
+     `AWS_PROFILE`, or `default` → web identity → ECS → IMDS).
   `host` / `port` override the endpoint for
   [dynamodb-local](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.html)
   (`tls: true` for https; dynamodb-local does not verify credentials, so

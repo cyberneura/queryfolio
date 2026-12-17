@@ -306,7 +306,8 @@ pub struct ServerConfig {
     pub ssl_root_cert: Option<String>,
     /// queryfolio extension (for dynamodb): AWS profile name passed to aws-config
     /// (~/.aws/config / credentials). If omitted, the default credentials chain
-    /// (environment variables -> default profile -> IMDS). Ignored by other engines.
+    /// (environment variables -> AWS_PROFILE or the default profile -> web identity ->
+    /// ECS -> IMDS). Ignored by other engines.
     #[serde(default)]
     pub aws_profile: Option<String>,
     /// queryfolio extension: if true, refuse to run statements that return no rows (INSERT /

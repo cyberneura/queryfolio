@@ -2527,8 +2527,11 @@ Used by:
 License: Apache License 2.0
 
 Used by:
-  aws-sdk-dynamodb 1.117.0 (https://github.com/awslabs/aws-sdk-rust)
-  aws-sdk-sts 1.113.0 (https://github.com/awslabs/aws-sdk-rust)
+  aws-sdk-dynamodb 1.143.0 (https://github.com/awslabs/aws-sdk-rust)
+  aws-sdk-signin 1.40.0 (https://github.com/awslabs/aws-sdk-rust)
+  aws-sdk-sso 1.125.0 (https://github.com/awslabs/aws-sdk-rust)
+  aws-sdk-ssooidc 1.127.0 (https://github.com/awslabs/aws-sdk-rust)
+  aws-sdk-sts 1.133.0 (https://github.com/awslabs/aws-sdk-rust)
 
                                 Apache License
                            Version 2.0, January 2004
@@ -2947,23 +2950,23 @@ Apache License
 License: Apache License 2.0
 
 Used by:
-  aws-config 1.9.0 (https://github.com/smithy-lang/smithy-rs)
-  aws-credential-types 1.3.0 (https://github.com/smithy-lang/smithy-rs)
-  aws-runtime 1.9.1 (https://github.com/smithy-lang/smithy-rs)
-  aws-sigv4 1.5.1 (https://github.com/smithy-lang/smithy-rs)
-  aws-smithy-async 1.3.0 (https://github.com/smithy-lang/smithy-rs)
-  aws-smithy-http-client 1.2.0 (https://github.com/smithy-lang/smithy-rs)
-  aws-smithy-http 0.64.0 (https://github.com/smithy-lang/smithy-rs)
-  aws-smithy-json 0.63.0 (https://github.com/smithy-lang/smithy-rs)
-  aws-smithy-observability 0.3.0 (https://github.com/awslabs/smithy-rs)
-  aws-smithy-query 0.62.0 (https://github.com/smithy-lang/smithy-rs)
-  aws-smithy-runtime-api-macros 1.1.0 (https://github.com/smithy-lang/smithy-rs)
-  aws-smithy-runtime-api 1.15.0 (https://github.com/smithy-lang/smithy-rs)
-  aws-smithy-runtime 1.14.0 (https://github.com/smithy-lang/smithy-rs)
-  aws-smithy-schema 0.2.0 (https://github.com/smithy-lang/smithy-rs)
-  aws-smithy-types 1.6.2 (https://github.com/smithy-lang/smithy-rs)
-  aws-smithy-xml 0.62.0 (https://github.com/smithy-lang/smithy-rs)
-  aws-types 1.5.0 (https://github.com/smithy-lang/smithy-rs)
+  aws-config 1.14.0 (https://github.com/smithy-lang/smithy-rs)
+  aws-credential-types 1.3.2 (https://github.com/smithy-lang/smithy-rs)
+  aws-runtime 1.11.0 (https://github.com/smithy-lang/smithy-rs)
+  aws-sigv4 1.7.0 (https://github.com/smithy-lang/smithy-rs)
+  aws-smithy-async 1.3.1 (https://github.com/smithy-lang/smithy-rs)
+  aws-smithy-http-client 1.6.0 (https://github.com/smithy-lang/smithy-rs)
+  aws-smithy-http 0.64.3 (https://github.com/smithy-lang/smithy-rs)
+  aws-smithy-json 0.65.2 (https://github.com/smithy-lang/smithy-rs)
+  aws-smithy-observability 0.3.1 (https://github.com/awslabs/smithy-rs)
+  aws-smithy-query 0.64.1 (https://github.com/smithy-lang/smithy-rs)
+  aws-smithy-runtime-api-macros 1.2.0 (https://github.com/smithy-lang/smithy-rs)
+  aws-smithy-runtime-api 1.22.2 (https://github.com/smithy-lang/smithy-rs)
+  aws-smithy-runtime 1.17.0 (https://github.com/smithy-lang/smithy-rs)
+  aws-smithy-schema 1.3.0 (https://github.com/smithy-lang/smithy-rs)
+  aws-smithy-types 1.10.0 (https://github.com/smithy-lang/smithy-rs)
+  aws-smithy-xml 0.64.2 (https://github.com/smithy-lang/smithy-rs)
+  aws-types 1.8.0 (https://github.com/smithy-lang/smithy-rs)
   dunce 1.0.5 (https://gitlab.com/kornelski/dunce)
   ryu 1.0.23 (https://github.com/dtolnay/ryu)
   sync_wrapper 1.0.2 (https://github.com/Actyx/sync_wrapper)
@@ -3503,6 +3506,7 @@ DEALINGS IN THE SOFTWARE.
 License: MIT License
 
 Used by:
+  sha1 0.10.7 (https://github.com/RustCrypto/hashes)
   sha2 0.10.9 (https://github.com/RustCrypto/hashes)
 
 Copyright (c) 2006-2009 Graydon Hoare
@@ -3863,6 +3867,40 @@ Used by:
 
 Copyright (c) 2014 Steve "Sc00bz" Thomas (steve at tobtu dot com)
 Copyright (c) 2021-2025 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+License: MIT License
+
+Used by:
+  base16ct 1.0.0 (https://github.com/RustCrypto/formats)
+
+Copyright (c) 2014 Steve "Sc00bz" Thomas (steve at tobtu dot com)
+Copyright (c) 2022-2025 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -4690,7 +4728,7 @@ SOFTWARE.
 License: MIT License
 
 Used by:
-  indexmap 2.14.0 (https://github.com/indexmap-rs/indexmap)
+  indexmap 2.14.2 (https://github.com/indexmap-rs/indexmap)
 
 Copyright (c) 2016--2017
 
@@ -5172,7 +5210,6 @@ DEALINGS IN THE SOFTWARE.
 License: MIT License
 
 Used by:
-  http 0.2.12 (https://github.com/hyperium/http)
   http 1.5.0 (https://github.com/hyperium/http)
 
 Copyright (c) 2017 http-rs authors
@@ -5375,39 +5412,6 @@ Used by:
   smallvec 1.15.2 (https://github.com/servo/rust-smallvec)
 
 Copyright (c) 2018 The Servo Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-================================================================================
-License: MIT License
-
-Used by:
-  pin-utils 0.1.0 (https://github.com/rust-lang-nursery/pin-utils)
-
-Copyright (c) 2018 The pin-utils authors
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -5690,6 +5694,8 @@ DEALINGS IN THE SOFTWARE.
 License: MIT License
 
 Used by:
+  ecdsa 0.17.1 (https://github.com/RustCrypto/signatures)
+  rfc6979 0.6.0 (https://github.com/RustCrypto/signatures)
   signature 3.0.0 (https://github.com/RustCrypto/traits)
 
 Copyright (c) 2018-2026 RustCrypto Developers
@@ -5826,39 +5832,6 @@ Used by:
   slab 0.4.12 (https://github.com/tokio-rs/slab)
 
 Copyright (c) 2019 Carl Lerche
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-================================================================================
-License: MIT License
-
-Used by:
-  http-body 0.4.6 (https://github.com/hyperium/http-body)
-
-Copyright (c) 2019 Hyper Contributors
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -6190,10 +6163,77 @@ DEALINGS IN THE SOFTWARE.
 License: MIT License
 
 Used by:
+  primeorder 0.14.0 (https://github.com/RustCrypto/elliptic-curves)
+
+Copyright (c) 2020-2023 RustCrypto Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+License: MIT License
+
+Used by:
   cpufeatures 0.2.17 (https://github.com/RustCrypto/utils)
   cpufeatures 0.3.0 (https://github.com/RustCrypto/utils)
 
 Copyright (c) 2020-2025 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+License: MIT License
+
+Used by:
+  elliptic-curve 0.14.3 (https://github.com/RustCrypto/traits)
+  p256 0.14.0 (https://github.com/RustCrypto/elliptic-curves)
+
+Copyright (c) 2020-2026 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -6393,6 +6433,7 @@ License: MIT License
 Used by:
   crypto-bigint 0.7.11 (https://github.com/RustCrypto/crypto-bigint)
   pkcs1 0.8.0 (https://github.com/RustCrypto/formats)
+  sec1 0.8.1 (https://github.com/RustCrypto/formats)
   spki 0.8.1 (https://github.com/RustCrypto/formats)
 
 Copyright (c) 2021-2026 The RustCrypto Project Developers
@@ -6695,9 +6736,76 @@ SOFTWARE.
 License: MIT License
 
 Used by:
+  primefield 0.14.0 (https://github.com/RustCrypto/elliptic-curves)
+
+Copyright (c) 2024-2026 RustCrypto Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+License: MIT License
+
+Used by:
   ctutils 0.4.8 (https://github.com/RustCrypto/utils)
 
 Copyright (c) 2025-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+License: MIT License
+
+Used by:
+  wnaf 0.14.1 (https://github.com/RustCrypto/elliptic-curves)
+
+Copyright (c) 2026 RustCrypto Developers
+Copyright (c) 2018-2025 `group` crate developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -6944,7 +7052,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 License: MIT License
 
 Used by:
-  rand 0.10.2 (https://github.com/rust-random/rand)
+  rand 0.10.5 (https://github.com/rust-random/rand)
   rand 0.9.5 (https://github.com/rust-random/rand)
   rand_chacha 0.9.0 (https://github.com/rust-random/rand)
   rand_core 0.9.5 (https://github.com/rust-random/rand)
@@ -8561,6 +8669,7 @@ Used by:
   event-listener-strategy 0.5.4 (https://github.com/smol-rs/event-listener-strategy)
   event-listener 5.4.2 (https://github.com/smol-rs/event-listener)
   fastrand 2.5.0 (https://github.com/smol-rs/fastrand)
+  group 0.14.0 (https://github.com/zkcrypto/group)
   itoa 1.0.18 (https://github.com/dtolnay/itoa)
   lexical-core 1.0.6 (https://github.com/Alexhuszagh/rust-lexical)
   lexical-parse-float 1.0.6 (https://github.com/Alexhuszagh/rust-lexical)
@@ -9044,6 +9153,35 @@ Used by:
 The MIT License (MIT)
 
 Copyright (c) 2017 Andrew Gallant
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+
+================================================================================
+License: MIT License
+
+Used by:
+  ff 0.14.0 (https://github.com/zkcrypto/ff)
+
+The MIT License (MIT)
+
+Copyright (c) 2017 Sean Bowe
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

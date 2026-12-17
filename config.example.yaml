@@ -126,8 +126,10 @@ servers:
   # DELETE. PartiQL has no LIMIT clause; the row count is capped by an app-side limit).
   # schema = AWS region (required). Authentication is resolved in this order:
   #   1. user / password (static access key ID / secret access key)
-  #   2. aws_profile (queryfolio extension; a profile name in ~/.aws)
-  #   3. the default credentials chain (environment variables -> default profile -> IMDS)
+  #   2. aws_profile (queryfolio extension; a profile name in ~/.aws. Profiles signed in
+  #      with `aws login` / `aws sso login` work too)
+  #   3. the default credentials chain (environment variables ->
+  #      AWS_PROFILE or the default profile -> web identity -> ECS -> IMDS)
   - name: aws-dynamodb
     description: "AWS の DynamoDB (ap-northeast-1)"
     engine: dynamodb
