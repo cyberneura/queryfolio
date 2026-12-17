@@ -9,6 +9,7 @@ connections see [connections.md](connections.md).
 | `notify_long_query_seconds` | `20` | OS notification when a query that took this long ends while the window is in the background. `0` turns it off |
 | `sqlfiles_dir` | `~/.config/queryfolio/sqlfiles` | Where query files are kept. A relative path starts at `~/.config/queryfolio` |
 | `config_override_command` | – | See [secrets-tls-ssh.md](secrets-tls-ssh.md) |
+| `config_override_write_command` | – | See [secrets-tls-ssh.md](secrets-tls-ssh.md) |
 | `server_templates` | – | See [connections.md](connections.md) |
 | `ai` | – | Built-in AI features |
 | `agent` | – | Claude Code / Codex in the chat pane |

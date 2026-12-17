@@ -340,7 +340,7 @@
         <div class="flex items-center gap-2 border-b border-zinc-800 px-4 py-2 text-xs text-amber-400" data-annotate="text-connections-readonly">
           <span class="flex-1">Read-only: {view.readonly_reason}</span>
           {#if view.servers_overridden}
-            <button class={small} data-annotate="button-view-override-yaml" title="Show the YAML config_override_command returns, to edit and copy it back to 1Password" onclick={onViewOverride}>
+            <button class={small} data-annotate="button-view-override-yaml" title="Show the YAML config_override_command returns, where these connections are edited" onclick={onViewOverride}>
               View override YAML
             </button>
           {/if}

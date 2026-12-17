@@ -1,5 +1,5 @@
-//! Runs commands from the config (config_override_command / password_command) so that macOS
-//! privacy checks (TCC) judge the command itself, not Queryfolio.
+//! Runs commands from the config (config_override_command / config_override_write_command /
+//! password_command) so that macOS privacy checks (TCC) judge the command itself, not Queryfolio.
 //!
 //! macOS attributes a child process to its "responsible" app. `op` reads 1Password's group
 //! container to find the desktop app integration; with Queryfolio as the responsible app the

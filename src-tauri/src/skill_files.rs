@@ -165,6 +165,7 @@ mod tests {
         "servers",
         "server_templates",
         "config_override_command",
+        "config_override_write_command",
         "default_limit",
         "notify_long_query_seconds",
         "sqlfiles_dir",

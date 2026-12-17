@@ -27,6 +27,19 @@ Three ways, from the safest:
    Mappings are merged key by key; lists (also `servers`) and single values are replaced. The
    result is kept until the config is reloaded. Config → View override config yaml shows it.
 
+   To edit that YAML in the app and save it back, add `config_override_write_command`, which gets
+   the edited YAML on stdin. The menu item is then Config → Edit override config yaml. It works
+   only in the local `config.yml`. With a 1Password Document item:
+
+   ```yaml
+   config_override_command: op document get <item> --vault <vault>
+   config_override_write_command: op document edit <item> --vault <vault> -
+   ```
+
+   There is no `op write`, and `op item edit` takes only JSON on stdin, so a field read with
+   `op read` needs a small script:
+   [docs/settings.md](https://github.com/cyberneura/queryfolio/blob/main/docs/settings.md#saving-the-override-yaml-from-the-app-config_override_write_command)
+
 3. **`password`** in plain text. The app keeps `config.yml` readable only by the owner.
 
 Both commands run **without a shell**: no pipes, redirects or `$VARIABLES`; put those in a script.
