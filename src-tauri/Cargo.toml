@@ -83,15 +83,18 @@ duckdb = { version = "=1.10504.0", features = ["bundled"] }
 # default-features = false: do not use the default HTTPS client (rustls + aws-lc); build
 # a ring-based client explicitly, the same as the existing dependencies (reqwest / rustls)
 # (avoids adding a native build of aws-lc-sys; see engines/dynamodb.rs).
-aws-config = { version = "=1.9.0", default-features = false, features = [
+aws-config = { version = "=1.14.0", default-features = false, features = [
   "behavior-version-latest",
   "rt-tokio",
   "credentials-process",
+  # Profiles signed in with `aws login` / `aws sso login`
+  "credentials-login",
+  "sso",
 ] }
-aws-sdk-dynamodb = { version = "=1.117.0", default-features = false, features = [
+aws-sdk-dynamodb = { version = "=1.143.0", default-features = false, features = [
   "rt-tokio",
 ] }
-aws-smithy-http-client = { version = "=1.2.0", default-features = false, features = [
+aws-smithy-http-client = { version = "=1.6.0", default-features = false, features = [
   "rustls-ring",
 ] }
 # Client for the Microsoft SQL Server engine (pure Rust implementation of the TDS protocol.
