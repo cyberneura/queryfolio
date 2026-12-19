@@ -80,6 +80,13 @@ string unless **raw** is checked.
 - `\l` databases, `\dt` tables, `\dv` views, `\d users` columns, `\d+ users` definition.
 - **Explain** shows the plan of the statement at the cursor, as a tree on PostgreSQL and MySQL. On
   PostgreSQL it uses `ANALYZE`, so the `SELECT` really runs.
+- **HISTORY** pane: statements run on the connection, newest first, each with the database it ran on
+  and how long it took. Click a row to insert the statement into the editor. A row whose database
+  differs from the current one is shown in amber, and inserting it shows a toast naming both
+  databases — **inserting does not switch the database**; switch it yourself before running. Type
+  `db:name` in the search box (or `db:"a b"` for a name with spaces, `""` for a literal quote) to
+  show only statements run on databases whose name contains it; the rest of the text still
+  searches the SQL.
 - Completion offers tables after `FROM` / `JOIN` and the columns of the tables in the statement. After
   changes made by another client, use the reload button of the TABLES pane.
 

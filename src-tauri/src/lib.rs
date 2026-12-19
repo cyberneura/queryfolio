@@ -1151,12 +1151,14 @@ async fn cancel_ai_chat(
 fn list_query_history(
     connection: String,
     search: Option<String>,
+    schema: Option<String>,
     limit: Option<usize>,
 ) -> Result<Vec<history::HistoryEntry>, AppError> {
     history::list_history(
         &history::default_history_dir()?,
         &connection,
         search.as_deref(),
+        schema.as_deref(),
         limit.unwrap_or(history::DEFAULT_LIST_LIMIT),
     )
 }
