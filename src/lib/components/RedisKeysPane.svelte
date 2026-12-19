@@ -203,11 +203,7 @@
         data-annotate="input-key-pattern"
         disabled={!appStore.selectedConnection}
         onkeydown={(e) => {
-          // WebKit can deliver the Enter that commits an IME composition after compositionend,
-          // with isComposing already false; keyCode 229 still marks it as an IME key
-          if (e.isComposing || e.keyCode === 229) {
-            return;
-          }
+          // IME keys never get here: lib/imeGuard.ts stops them in a window capture listener
           if (e.key === "Enter") {
             e.preventDefault();
             applyPattern();
