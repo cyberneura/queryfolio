@@ -48,10 +48,10 @@ pub fn translate(engine: Engine, input: &str) -> Result<Option<MetaCommand>, App
     }
     let mut parts = trimmed.split_whitespace();
     let command = parts.next().unwrap_or("");
-    let arg = parts.next();
 
     // \c is handled first, common to all engines (it changes connection state instead of converting to SQL)
     if matches!(command, "\\c" | "\\connect") {
+        let arg = parts.next();
         // arg has been consumed, so what remains are tokens after the database name
         let extra: Vec<&str> = parts.collect();
         return Ok(Some(MetaCommand::Connect(parse_connect_arg(
@@ -59,6 +59,10 @@ pub fn translate(engine: Engine, input: &str) -> Result<Option<MetaCommand>, App
         )?)));
     }
 
+    // The rest of the line is the argument: a quoted table name may contain spaces
+    // (`\d+ "Order Details"`). parse_table_ref refuses anything after the name
+    let rest = trimmed[command.len()..].trim();
+    let arg = (!rest.is_empty()).then_some(rest);
     let sql = match engine {
         Engine::Postgres => postgres_meta(command, arg)?,
         Engine::MySql => mysql_meta(command, arg)?,
@@ -241,7 +245,7 @@ fn parse_connect_arg(
 ///
 /// It is a value passed to the connection options and is not embedded in SQL, but only a valid
 /// identifier shape is accepted so that a typo does not break the pool.
-/// Unlike validate_relation_name, which allows the schema.table form, dots are not allowed.
+/// Dots are not allowed (a table name may be `schema.table`, a database name is one part).
 fn validate_database_name(name: &str) -> Result<&str, AppError> {
     let mut chars = name.chars();
     let valid = matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric() || c == '_')
@@ -254,25 +258,204 @@ fn validate_database_name(name: &str) -> Result<&str, AppError> {
     Ok(name)
 }
 
-/// Validates a table name argument. It is embedded in SQL, so only characters safe as an identifier are allowed.
-/// Quoted identifiers (with spaces or symbols) are not supported.
-/// Used for \d and also for validating table names in the schema browser (schema_info).
-pub(crate) fn validate_relation_name(name: &str) -> Result<&str, AppError> {
-    let parts: Vec<&str> = name.split('.').collect();
-    let valid = !parts.is_empty()
-        && parts.len() <= 2
-        && parts.iter().all(|part| {
-            let mut chars = part.chars();
-            matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-        });
-    if !valid {
-        return Err(AppError::Config(format!(
-            "Invalid table name: {name} \
-             (only simple identifiers like schema.table are supported)"
-        )));
+/// One part (schema or table) of a table name, as the catalog spells it: quotes are removed
+/// and doubled quote characters are undone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamePart {
+    pub text: String,
+    /// Written in quotes. PostgreSQL folds an unquoted part to lower case (pg_name); the other
+    /// engines do not look at this.
+    pub quoted: bool,
+}
+
+impl NamePart {
+    /// The name PostgreSQL means by this part: an unquoted identifier is folded to lower case.
+    /// Like PostgreSQL's downcase_identifier in a multibyte encoding, only ASCII letters are
+    /// folded (`USERS` → `users`, `Ä` stays), so this is done here rather than with `lower()`,
+    /// which follows the database's locale.
+    pub fn pg_name(&self) -> String {
+        if self.quoted {
+            self.text.clone()
+        } else {
+            self.text.to_ascii_lowercase()
+        }
     }
-    Ok(name)
+}
+
+/// A table name read by parse_table_ref: `table` or `schema.table`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TableRef {
+    pub schema: Option<NamePart>,
+    pub table: NamePart,
+}
+
+/// The identifier quote characters parse_table_ref reads for an engine.
+fn table_ref_quotes(engine: Engine) -> &'static [char] {
+    match engine {
+        Engine::MySql => &['`'],
+        // SQLite accepts MySQL-style backquotes as well
+        Engine::Sqlite => &['"', '`'],
+        // SQL Server: [bracketed] as the TABLES pane shows its names, or "quoted"
+        Engine::MsSql => &['[', '"'],
+        _ => &['"'],
+    }
+}
+
+/// Reads a table name given to `\d` / `\d+` or to the column / key lookups of schema_info
+/// (the TABLES pane passes its qualified_name, cell editing the name from the SELECT).
+///
+/// A part is either quoted (`"Order Details"`, `` `order-items` `` on MySQL, `[Order Details]`
+/// on SQL Server; a doubled closing quote inside is a literal one) or unquoted, in which case it runs to the next dot and may hold
+/// any character but whitespace and quotes (`order-items`, `顧客`). At most `schema.table`.
+/// Control characters are refused anywhere. The result is never pasted into SQL as is: the
+/// lookups bind it, and the meta commands that must embed it go through quote_identifier /
+/// the literal functions below.
+pub(crate) fn parse_table_ref(engine: Engine, input: &str) -> Result<TableRef, AppError> {
+    let invalid = || {
+        AppError::Config(format!(
+            "Invalid table name: {input} \
+             (write [schema.]table; quote a name with spaces or quotes in it)"
+        ))
+    };
+    let name = input.trim();
+    if name.is_empty() || name.chars().count() > 1024 || name.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let quotes = table_ref_quotes(engine);
+    let mut parts: Vec<NamePart> = Vec::new();
+    let mut chars = name.chars().peekable();
+    loop {
+        let part = match chars.peek().copied() {
+            Some(open) if quotes.contains(&open) => {
+                chars.next();
+                let q = if open == '[' { ']' } else { open };
+                let mut text = String::new();
+                loop {
+                    match chars.next() {
+                        None => return Err(invalid()),
+                        Some(c) if c == q => {
+                            if chars.peek() == Some(&q) {
+                                chars.next();
+                                text.push(q);
+                            } else {
+                                break;
+                            }
+                        }
+                        Some(c) => text.push(c),
+                    }
+                }
+                NamePart { text, quoted: true }
+            }
+            _ => {
+                let mut text = String::new();
+                while let Some(&c) = chars.peek() {
+                    if c == '.' {
+                        break;
+                    }
+                    if c.is_whitespace() || matches!(c, '"' | '`' | '\'' | '[' | ']') {
+                        return Err(invalid());
+                    }
+                    text.push(c);
+                    chars.next();
+                }
+                NamePart {
+                    text,
+                    quoted: false,
+                }
+            }
+        };
+        if part.text.is_empty() {
+            return Err(invalid());
+        }
+        parts.push(part);
+        match chars.next() {
+            None => break,
+            Some('.') if parts.len() < 2 => continue,
+            Some(_) => return Err(invalid()),
+        }
+    }
+    let table = parts.pop().ok_or_else(invalid)?;
+    Ok(TableRef {
+        schema: parts.pop(),
+        table,
+    })
+}
+
+/// Quotes an identifier with `quote`, doubling the quote character inside (`"a""b"`,
+/// `` `a``b` ``). Valid for PostgreSQL / SQLite / DuckDB (`"`) and MySQL (`` ` ``).
+pub(crate) fn quote_identifier(name: &str, quote: char) -> String {
+    let doubled: String = [quote, quote].iter().collect();
+    format!("{quote}{}{quote}", name.replace(quote, &doubled))
+}
+
+/// `schema.table` with every part quoted.
+fn quote_table_ref(table: &TableRef, quote: char) -> String {
+    match &table.schema {
+        Some(schema) => format!(
+            "{}.{}",
+            quote_identifier(&schema.text, quote),
+            quote_identifier(&table.table.text, quote)
+        ),
+        None => quote_identifier(&table.table.text, quote),
+    }
+}
+
+/// A string literal for SQLite / DuckDB: neither reads backslash escapes in '…', so doubling
+/// the quote is the whole escaping.
+fn sqlite_string_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// A PostgreSQL text literal. With standard_conforming_strings = off a backslash in '…' is an
+/// escape, so a value with one is written as E'…' with doubled backslashes, which reads the
+/// same in either mode (the frontend's quoteString does the same).
+pub(crate) fn pg_string_literal(s: &str) -> String {
+    let quoted = s.replace('\'', "''");
+    if s.contains('\\') {
+        format!("E'{}'", quoted.replace('\\', "\\\\"))
+    } else {
+        format!("'{quoted}'")
+    }
+}
+
+/// An SQL expression for the oid of the relation a TableRef names in PostgreSQL, NULL if there
+/// is none. `table` / `schema` are SQL text expressions holding NamePart::pg_name of the two
+/// parts (`$1::text` when they are bound, pg_string_literal otherwise).
+///
+/// The catalog is read with the names as values, the way PostgreSQL resolves the identifiers:
+/// quoted parts as written, unquoted ones folded (so `\d USERS` finds `users`, and `"User"`,
+/// which earlier went through `'User'::regclass` and became `user`, finds the table created as
+/// `"User"`). Without a schema, only a relation visible on the search_path counts, as with an
+/// unqualified name in SQL. Nothing is parsed as an identifier, so no name needs to be a
+/// simple one.
+pub(crate) fn pg_relation_oid_sql(table: &str, schema: Option<&str>) -> String {
+    let schema_match = match schema {
+        None => "pg_catalog.pg_table_is_visible(c.oid)".to_string(),
+        Some(schema) => format!("n.nspname = {schema}"),
+    };
+    format!(
+        "(SELECT c.oid FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relname = {table} AND {schema_match} LIMIT 1)"
+    )
+}
+
+/// pg_relation_oid_sql with the names embedded as literals (the meta commands run as plain
+/// SQL). When nothing is found, the name as typed is cast to regclass so the result is
+/// PostgreSQL's own "relation does not exist" error instead of an empty result. The cast is of
+/// a text value, evaluated only when COALESCE gets to it; a literal `'x'::regclass` would be
+/// resolved when the statement is parsed and fail even when the lookup succeeds.
+fn pg_meta_relation_oid(table: &TableRef, input: &str) -> String {
+    let name = pg_string_literal(&table.table.pg_name());
+    let schema = table
+        .schema
+        .as_ref()
+        .map(|s| pg_string_literal(&s.pg_name()));
+    let lookup = pg_relation_oid_sql(&name, schema.as_deref());
+    format!(
+        "COALESCE({lookup}, CAST({}::text AS regclass))",
+        pg_string_literal(input.trim())
+    )
 }
 
 /// `\\d+` without a table name. psql lists all relations with extra columns there; here
@@ -300,7 +483,7 @@ fn postgres_meta(command: &str, arg: Option<&str>) -> Result<String, AppError> {
         ("\\dv", _) => relation_list_sql("('v','m')"),
         ("\\d", None) => relation_list_sql("('r','p','v','m','S')"),
         ("\\d", Some(name)) => {
-            let name = validate_relation_name(name)?;
+            let rel = pg_meta_relation_oid(&parse_table_ref(Engine::Postgres, name)?, name);
             format!(
                 "SELECT a.attname AS column, \
                  pg_catalog.format_type(a.atttypid, a.atttypmod) AS type, \
@@ -309,12 +492,14 @@ fn postgres_meta(command: &str, arg: Option<&str>) -> Result<String, AppError> {
                  FROM pg_catalog.pg_attribute a \
                  LEFT JOIN pg_catalog.pg_attrdef d \
                    ON a.attrelid = d.adrelid AND a.attnum = d.adnum \
-                 WHERE a.attrelid = '{name}'::regclass \
+                 WHERE a.attrelid = {rel} \
                    AND a.attnum > 0 AND NOT a.attisdropped \
                  ORDER BY a.attnum"
             )
         }
-        ("\\d+", Some(name)) => postgres_definition_sql(validate_relation_name(name)?),
+        ("\\d+", Some(name)) => {
+            postgres_definition_sql(&parse_table_ref(Engine::Postgres, name)?, name)
+        }
         ("\\d+", None) => return Err(definition_needs_table()),
         ("\\dn", _) => "SELECT n.nspname AS name, \
              pg_catalog.pg_get_userbyid(n.nspowner) AS owner \
@@ -345,21 +530,14 @@ fn postgres_meta(command: &str, arg: Option<&str>) -> Result<String, AppError> {
 /// assembled from the catalog functions psql itself uses (pg_get_indexdef /
 /// pg_get_constraintdef / pg_get_viewdef). The columns are what `\d <table>` already shows.
 ///
-/// The name is resolved exactly as written first (every part double-quoted): the TABLES pane
-/// passes the stored name, and a table created as "Users" must not be confused with a
-/// `users` that also exists. If there is no such relation, it is resolved the way psql and
-/// `\d <table>` do (unquoted, folded to lower case), so `\d+ USERS` typed by hand still works.
-/// The fallback is a cast of a text value, not of a literal: `'x'::regclass` is resolved when
-/// the statement is parsed and would fail even when the first lookup succeeds, while the
-/// text cast runs only when COALESCE gets to it (and then reports the missing relation).
-/// `name` has passed validate_relation_name, so it contains neither quotes nor `;` and is
-/// safe to embed.
-fn postgres_definition_sql(name: &str) -> String {
-    let quoted = quote_parts(name, '"');
+/// The relation is looked up by pg_meta_relation_oid the way psql reads the name: a quoted part
+/// as written (the TABLES pane quotes every part, so a table created as "Users" is not confused
+/// with a `users` that also exists), an unquoted one folded (`\d+ USERS` finds `users`).
+fn postgres_definition_sql(table: &TableRef, input: &str) -> String {
+    let rel = pg_meta_relation_oid(table, input);
     format!(
         "SELECT d.kind, d.name, d.definition \
-         FROM (SELECT COALESCE(pg_catalog.to_regclass('{quoted}'), \
-           CAST('{name}'::text AS regclass)) AS rel) t \
+         FROM (SELECT {rel} AS rel) t \
          CROSS JOIN LATERAL (\
            SELECT 0 AS ord, 'view' AS kind, c.relname::text AS name, \
              pg_catalog.pg_get_viewdef(c.oid, true) AS definition \
@@ -387,15 +565,6 @@ fn postgres_definition_sql(name: &str) -> String {
     )
 }
 
-/// Quotes every part of a validated `schema.table` name with `quote` (`"a"."b"`).
-/// Only for names that passed validate_relation_name (no quote character can occur in them).
-fn quote_parts(name: &str, quote: char) -> String {
-    name.split('.')
-        .map(|part| format!("{quote}{part}{quote}"))
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
 /// Postgres relation listing SQL (narrowed by a set of relkind).
 fn relation_list_sql(relkinds: &str) -> String {
     format!(
@@ -420,15 +589,17 @@ fn mysql_meta(command: &str, arg: Option<&str>) -> Result<String, AppError> {
         ("\\d", None) => "SHOW TABLES".to_string(),
         ("\\dv", _) => "SHOW FULL TABLES WHERE Table_type = 'VIEW'".to_string(),
         ("\\d", Some(name)) => {
-            let name = validate_relation_name(name)?;
             // Quote schema.table as `schema`.`table`
-            format!("DESCRIBE {}", quote_parts(name, '`'))
+            format!(
+                "DESCRIBE {}",
+                quote_table_ref(&parse_table_ref(Engine::MySql, name)?, '`')
+            )
         }
         // The CREATE statement carries the indexes and foreign keys (for a view: CREATE VIEW)
-        ("\\d+", Some(name)) => {
-            let name = validate_relation_name(name)?;
-            format!("SHOW CREATE TABLE {}", quote_parts(name, '`'))
-        }
+        ("\\d+", Some(name)) => format!(
+            "SHOW CREATE TABLE {}",
+            quote_table_ref(&parse_table_ref(Engine::MySql, name)?, '`')
+        ),
         ("\\d+", None) => return Err(definition_needs_table()),
         ("\\du", _) => {
             "SELECT User AS user, Host AS host FROM mysql.user ORDER BY 1, 2".to_string()
@@ -457,10 +628,13 @@ fn sqlite_meta(command: &str, arg: Option<&str>) -> Result<String, AppError> {
              ORDER BY type, name"
             .to_string(),
         ("\\d", Some(name)) => {
-            let name = validate_relation_name(name)?;
-            format!("PRAGMA table_info(\"{name}\")")
+            let table = parse_table_ref(Engine::Sqlite, name)?;
+            format!(
+                "SELECT * FROM {}",
+                sqlite_pragma_call("pragma_table_info", &table)
+            )
         }
-        ("\\d+", Some(name)) => sqlite_definition_sql(validate_relation_name(name)?),
+        ("\\d+", Some(name)) => sqlite_definition_sql(&parse_table_ref(Engine::Sqlite, name)?),
         ("\\d+", None) => return Err(definition_needs_table()),
         _ => {
             return Err(unsupported(
@@ -482,25 +656,19 @@ fn sqlite_meta(command: &str, arg: Option<&str>) -> Result<String, AppError> {
 /// NOCASE, as SQLite itself does. `pragma_foreign_key_list` returns one row per column, so
 /// the rows of one constraint (same `id`) are put back together in `seq` order: a composite
 /// key is one foreign key, not several.
-fn sqlite_definition_sql(name: &str) -> String {
-    let (schema, table) = match name.split_once('.') {
-        Some((schema, table)) => (Some(schema), table),
-        None => (None, name),
-    };
-    let master = match schema {
-        Some(schema) => format!("\"{schema}\".sqlite_master"),
+fn sqlite_definition_sql(table: &TableRef) -> String {
+    let master = match &table.schema {
+        Some(schema) => format!("{}.sqlite_master", quote_identifier(&schema.text, '"')),
         None => "sqlite_master".to_string(),
     };
-    let foreign_keys = match schema {
-        Some(schema) => format!("pragma_foreign_key_list('{table}', '{schema}')"),
-        None => format!("pragma_foreign_key_list('{table}')"),
-    };
+    let foreign_keys = sqlite_pragma_call("pragma_foreign_key_list", table);
+    let name = sqlite_string_literal(&table.table.text);
     format!(
         "SELECT d.kind, d.name, d.definition FROM (\
            SELECT CASE m.type WHEN 'table' THEN 0 WHEN 'view' THEN 0 WHEN 'index' THEN 1 \
                ELSE 2 END AS ord, \
              m.type AS kind, m.name AS name, m.sql AS definition \
-           FROM {master} m WHERE m.tbl_name = '{table}' COLLATE NOCASE \
+           FROM {master} m WHERE m.tbl_name = {name} COLLATE NOCASE \
            UNION ALL \
            SELECT 3, 'foreign key', group_concat(f.\"from\", ', '), \
              'FOREIGN KEY (' || group_concat(f.\"from\", ', ') || ') REFERENCES ' || \
@@ -513,8 +681,22 @@ fn sqlite_definition_sql(name: &str) -> String {
     )
 }
 
+/// A call of an SQLite pragma table-valued function on a table (`pragma_table_info('t')`,
+/// `pragma_table_info('t', 'aux')`); the schema is its own argument, a "schema.table" name
+/// would be read as one table name.
+fn sqlite_pragma_call(function: &str, table: &TableRef) -> String {
+    let name = sqlite_string_literal(&table.table.text);
+    match &table.schema {
+        Some(schema) => format!(
+            "{function}({name}, {})",
+            sqlite_string_literal(&schema.text)
+        ),
+        None => format!("{function}({name})"),
+    }
+}
+
 /// DuckDB has both information_schema and PRAGMA (sqlite-compatible).
-/// Listings use information_schema and column definitions use PRAGMA table_info.
+/// Listings use information_schema and column definitions use pragma_table_info (a SELECT, so the agent guard accepts it).
 fn duckdb_meta(command: &str, arg: Option<&str>) -> Result<String, AppError> {
     let sql = match (command, arg) {
         ("\\l" | "\\list", _) => "PRAGMA database_list".to_string(),
@@ -534,10 +716,14 @@ fn duckdb_meta(command: &str, arg: Option<&str>) -> Result<String, AppError> {
              ORDER BY 1, 2"
             .to_string(),
         ("\\d", Some(name)) => {
-            let name = validate_relation_name(name)?;
-            format!("PRAGMA table_info('{name}')")
+            // table_info parses its argument as a (quoted) qualified name
+            let table = parse_table_ref(Engine::DuckDb, name)?;
+            format!(
+                "SELECT * FROM pragma_table_info({})",
+                sqlite_string_literal(&quote_table_ref(&table, '"'))
+            )
         }
-        ("\\d+", Some(name)) => duckdb_definition_sql(validate_relation_name(name)?),
+        ("\\d+", Some(name)) => duckdb_definition_sql(&parse_table_ref(Engine::DuckDb, name)?),
         ("\\d+", None) => return Err(definition_needs_table()),
         _ => {
             return Err(unsupported(
@@ -559,14 +745,13 @@ fn duckdb_meta(command: &str, arg: Option<&str>) -> Result<String, AppError> {
 /// name). Only the current database is searched (an attached database can hold a table of
 /// the same name). DuckDB identifiers are case-insensitive while the catalog functions
 /// return them as created, so the names are compared in lower case.
-fn duckdb_definition_sql(name: &str) -> String {
-    let (schema, table) = match name.split_once('.') {
-        Some((schema, table)) => (schema, table),
-        None => ("main", name),
-    };
-    let scope =
-        format!("database_name = current_database() AND lower(schema_name) = lower('{schema}')");
-    let table = format!("lower('{table}')");
+fn duckdb_definition_sql(table: &TableRef) -> String {
+    let schema = table.schema.as_ref().map_or("main", |s| s.text.as_str());
+    let scope = format!(
+        "database_name = current_database() AND lower(schema_name) = lower({})",
+        sqlite_string_literal(schema)
+    );
+    let table = format!("lower({})", sqlite_string_literal(&table.table.text));
     format!(
         "SELECT d.kind, d.name, d.definition FROM (\
            SELECT 0 AS ord, 'table' AS kind, table_name AS name, sql AS definition \
@@ -587,8 +772,8 @@ fn duckdb_definition_sql(name: &str) -> String {
 
 /// SQL Server has both INFORMATION_SCHEMA (ANSI) and the sys.* catalogs.
 /// Listings use INFORMATION_SCHEMA; database / schema / principal listings use sys.*.
-/// The name for \d <table> is only an identifier that has passed validate_relation_name,
-/// so it can be embedded as a string literal (no quotes or `;` are included).
+/// The name for \d <table> may be bracketed (`[dbo].[Order Details]`, as the TABLES pane shows
+/// it); its parts are embedded as N'…' literals with the quote doubled.
 fn mssql_meta(command: &str, arg: Option<&str>) -> Result<String, AppError> {
     let sql = match (command, arg) {
         ("\\l" | "\\list", _) => "SELECT name, database_id, create_date, state_desc \
@@ -607,15 +792,17 @@ fn mssql_meta(command: &str, arg: Option<&str>) -> Result<String, AppError> {
              LOWER(TABLE_TYPE) AS type FROM INFORMATION_SCHEMA.TABLES ORDER BY 1, 2"
             .to_string(),
         ("\\d", Some(name)) => {
-            let name = validate_relation_name(name)?;
-            let (schema, table) = crate::engines::mssql::split_qualified(name);
+            let table = parse_table_ref(Engine::MsSql, name)?;
+            let literal = |s: &str| format!("N'{}'", s.replace('\'', "''"));
+            let schema = literal(table.schema.as_ref().map_or("dbo", |s| s.text.as_str()));
+            let table = literal(&table.table.text);
             format!(
                 "SELECT COLUMN_NAME AS [column], DATA_TYPE AS [type], \
                  CHARACTER_MAXIMUM_LENGTH AS [length], NUMERIC_PRECISION AS [precision], \
                  NUMERIC_SCALE AS [scale], IS_NULLABLE AS [nullable], \
                  COLUMN_DEFAULT AS [default] \
                  FROM INFORMATION_SCHEMA.COLUMNS \
-                 WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{table}' \
+                 WHERE TABLE_SCHEMA = {schema} AND TABLE_NAME = {table} \
                  ORDER BY ORDINAL_POSITION"
             )
         }
@@ -650,7 +837,7 @@ mod tests {
         let sql = sql_of(Engine::Postgres, "\\dt;");
         assert!(sql.contains("pg_catalog.pg_class"));
         let sql = sql_of(Engine::Postgres, "\\d users;");
-        assert!(sql.contains("'users'::regclass"));
+        assert!(sql.contains("c.relname = 'users'"), "{sql}");
         let sql = sql_of(Engine::MySql, "\\l ;;");
         assert_eq!(sql, "SHOW DATABASES");
     }
@@ -670,9 +857,15 @@ mod tests {
         let sql = sql_of(Engine::Postgres, "\\dt");
         assert!(sql.contains("('r','p')"));
         let sql = sql_of(Engine::Postgres, "\\d users");
-        assert!(sql.contains("'users'::regclass"));
+        assert!(sql.contains("c.relname = 'users'"), "{sql}");
+        assert!(
+            sql.contains("pg_catalog.pg_table_is_visible(c.oid)"),
+            "{sql}"
+        );
         let sql = sql_of(Engine::Postgres, "\\d public.users");
-        assert!(sql.contains("'public.users'::regclass"));
+        assert!(sql.contains("n.nspname = 'public'"), "{sql}");
+        // A literal regclass cast would be resolved at parse time
+        assert!(!sql.contains("'::regclass"), "{sql}");
         let sql = sql_of(Engine::Postgres, "\\du");
         assert!(sql.contains("pg_roles"));
         let sql = sql_of(Engine::Postgres, "\\dn");
@@ -711,7 +904,11 @@ mod tests {
         assert!(sql.contains("ESCAPE"));
         assert_eq!(
             sql_of(Engine::Sqlite, "\\d users"),
-            "PRAGMA table_info(\"users\")"
+            "SELECT * FROM pragma_table_info('users')"
+        );
+        assert_eq!(
+            sql_of(Engine::Sqlite, "\\d aux.\"it's\""),
+            "SELECT * FROM pragma_table_info('it''s', 'aux')"
         );
     }
 
@@ -727,7 +924,11 @@ mod tests {
         assert!(sql.contains("schemata"));
         assert_eq!(
             sql_of(Engine::DuckDb, "\\d users"),
-            "PRAGMA table_info('users')"
+            "SELECT * FROM pragma_table_info('\"users\"')"
+        );
+        assert_eq!(
+            sql_of(Engine::DuckDb, "\\d raw.\"it's \"\"x\"\"\""),
+            "SELECT * FROM pragma_table_info('\"raw\".\"it''s \"\"x\"\"\"')"
         );
         // Reject arguments that could lead to injection
         assert!(translate(Engine::DuckDb, "\\d users'; DROP TABLE x; --").is_err());
@@ -752,7 +953,7 @@ mod tests {
         // Unqualified names are narrowed to dbo; schema.table is narrowed to that schema
         let sql = sql_of(Engine::MsSql, "\\d users");
         assert!(
-            sql.contains("TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'users'"),
+            sql.contains("TABLE_SCHEMA = N'dbo' AND TABLE_NAME = N'users'"),
             "{sql}"
         );
         // Wrap all column aliases in square brackets (PRECISION etc. are T-SQL reserved words)
@@ -769,12 +970,17 @@ mod tests {
         }
         let sql = sql_of(Engine::MsSql, "\\d sales.orders");
         assert!(
-            sql.contains("TABLE_SCHEMA = 'sales' AND TABLE_NAME = 'orders'"),
+            sql.contains("TABLE_SCHEMA = N'sales' AND TABLE_NAME = N'orders'"),
+            "{sql}"
+        );
+        // Bracketed names as the TABLES pane shows them, with `]]` and a quote inside
+        let sql = sql_of(Engine::MsSql, "\\d [dbo].[Order's [x]]]");
+        assert!(
+            sql.contains("TABLE_SCHEMA = N'dbo' AND TABLE_NAME = N'Order''s [x]'"),
             "{sql}"
         );
         // Reject arguments that could lead to injection
         assert!(translate(Engine::MsSql, "\\d users'; DROP TABLE x; --").is_err());
-        assert!(translate(Engine::MsSql, "\\d [users]").is_err());
         // \c and USE switch the database. Bracket quotes are stripped too
         assert!(matches!(
             translate(Engine::MsSql, "\\c reporting").unwrap(),
@@ -818,7 +1024,7 @@ mod tests {
         // Arguments that could lead to SQL injection are rejected
         assert!(translate(Engine::Postgres, "\\d users'; DROP TABLE x; --").is_err());
         assert!(translate(Engine::Postgres, "\\d users'||x").is_err());
-        assert!(translate(Engine::MySql, "\\d `users`").is_err());
+        assert!(translate(Engine::MySql, "\\d \"users\"").is_err());
         assert!(translate(Engine::Sqlite, "\\d a\"b").is_err());
         assert!(translate(Engine::Postgres, "\\d a.b.c").is_err());
     }
@@ -981,18 +1187,33 @@ mod tests {
     #[test]
     fn test_definition_postgres() {
         let sql = sql_of(Engine::Postgres, "\\d+ users");
-        // Resolved as written (case-sensitive) first, then the way psql folds it
-        assert!(sql.contains("COALESCE(pg_catalog.to_regclass('\"users\"'), "));
-        assert!(sql.contains("CAST('users'::text AS regclass)) AS rel"));
+        assert!(sql.contains("c.relname = 'users'"), "{sql}");
+        // Not found: the name as typed is cast at execution time for the usual error
+        assert!(
+            sql.contains("CAST('users'::text AS regclass)) AS rel"),
+            "{sql}"
+        );
         // A literal regclass cast would be resolved at parse time, whatever COALESCE picks
         assert!(!sql.contains("'::regclass"));
         assert!(sql.contains("pg_get_indexdef"));
         assert!(sql.contains("pg_get_constraintdef"));
         assert!(sql.contains("pg_get_viewdef"));
         assert!(sql.contains("con.confrelid = t.rel"));
-        let sql = sql_of(Engine::Postgres, "\\d+ sales.Orders;");
-        assert!(sql.contains("to_regclass('\"sales\".\"Orders\"'), "));
-        assert!(sql.contains("CAST('sales.Orders'::text AS regclass)"));
+        // Unquoted parts are folded the way PostgreSQL folds identifiers (ASCII only)
+        let sql = sql_of(Engine::Postgres, "\\d+ Sales.ÄOrders;");
+        assert!(sql.contains("c.relname = 'Äorders'"), "{sql}");
+        assert!(sql.contains("n.nspname = 'sales'"), "{sql}");
+        // Not found: the name as typed goes to the regclass cast for PostgreSQL's own error
+        assert!(
+            sql.contains("CAST('Sales.ÄOrders'::text AS regclass)"),
+            "{sql}"
+        );
+        // Quoted parts are matched exactly (no folding), spaces and quotes included
+        let sql = sql_of(Engine::Postgres, "\\d+ \"Public\".\"Order Details\"");
+        assert!(sql.contains("c.relname = 'Order Details'"), "{sql}");
+        assert!(sql.contains("n.nspname = 'Public'"), "{sql}");
+        let sql = sql_of(Engine::Postgres, "\\d+ \"it's\\x\"");
+        assert!(sql.contains("c.relname = E'it''s\\\\x'"), "{sql}");
         // `\d <table>` keeps listing the columns
         assert!(sql_of(Engine::Postgres, "\\d users").contains("pg_attribute"));
     }
@@ -1008,6 +1229,15 @@ mod tests {
             "SHOW CREATE TABLE `shop`.`order_items`"
         );
         assert_eq!(sql_of(Engine::MySql, "\\d users"), "DESCRIBE `users`");
+        assert_eq!(
+            sql_of(Engine::MySql, "\\d+ `order items`"),
+            "SHOW CREATE TABLE `order items`"
+        );
+        assert_eq!(
+            sql_of(Engine::MySql, "\\d+ order-items"),
+            "SHOW CREATE TABLE `order-items`"
+        );
+        assert_eq!(sql_of(Engine::MySql, "\\d `a``b`"), "DESCRIBE `a``b`");
     }
 
     #[test]
@@ -1018,6 +1248,11 @@ mod tests {
         let sql = sql_of(Engine::Sqlite, "\\d+ aux.users");
         assert!(sql.contains("FROM \"aux\".sqlite_master m WHERE m.tbl_name = 'users'"));
         assert!(sql.contains("FROM pragma_foreign_key_list('users', 'aux') ORDER BY id, seq"));
+        let sql = sql_of(Engine::Sqlite, "\\d+ \"a\"\"b\".\"it's\"");
+        assert!(
+            sql.contains("FROM \"a\"\"b\".sqlite_master m WHERE m.tbl_name = 'it''s'"),
+            "{sql}"
+        );
     }
 
     #[test]
@@ -1041,7 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn test_definition_rejects_unsafe_names() {
+    fn test_definition_rejects_unreadable_names() {
         let engines = [
             Engine::Postgres,
             Engine::MySql,
@@ -1050,15 +1285,18 @@ mod tests {
         ];
         let names = [
             "users'",
-            "\"users\"",
-            "`users`",
-            "users;DROP",
-            "users;--",
             "a.b.c",
-            "users)",
-            "1users",
-            "us-ers",
+            "a..b",
+            ".users",
+            "users.",
+            "\"unclosed",
+            "\"\"",
             "users'||(SELECT/**/1)||'",
+            "users\u{7}",
+            // A second statement after the name is not silently dropped into the SQL either
+            "users; DROP TABLE users",
+            "\"users\" extra",
+            "\"x\"; DROP TABLE y; --\"",
         ];
         for engine in engines {
             for name in names {
@@ -1068,9 +1306,43 @@ mod tests {
                     "{name}: {err}"
                 );
             }
-            // A second statement after the name is not silently dropped into the SQL either
-            let err = translate(engine, "\\d+ users; DROP TABLE users").unwrap_err();
-            assert!(err.to_string().contains("Invalid table name"), "{err}");
+        }
+    }
+
+    /// Names that are not simple identifiers are accepted, and whatever they contain stays
+    /// inside a quoted identifier / literal: the SQL is still one read-only statement
+    #[test]
+    fn test_unusual_names_stay_inside_quotes() {
+        let cases = [
+            (Engine::Postgres, "\"x'; DROP TABLE y; --\""),
+            (Engine::Postgres, "\"a\\\\'; DROP TABLE y; --\""),
+            (Engine::Postgres, "public.\"User\""),
+            (Engine::Postgres, "顧客"),
+            (Engine::MySql, "`x``; DROP TABLE y; --`"),
+            (Engine::MySql, "shop.order-items"),
+            (Engine::Sqlite, "\"x'); DROP TABLE y; --\""),
+            (Engine::Sqlite, "aux.\"Order Details\""),
+            (Engine::Sqlite, "order-items"),
+            (Engine::DuckDb, "\"x'); DROP TABLE y; --\""),
+            (Engine::DuckDb, "raw.\"顧客 一覧\""),
+        ];
+        for (engine, name) in cases {
+            for command in ["\\d", "\\d+"] {
+                let input = format!("{command} {name}");
+                let Ok(Some(MetaCommand::Sql(sql))) = translate(engine, &input) else {
+                    panic!("not translated: {input}");
+                };
+                assert!(crate::db::is_readonly_allowed(&sql, engine), "{sql}");
+                assert!(crate::db::dangerous_reason(&sql, engine).is_none(), "{sql}");
+                assert!(
+                    !crate::db::contains_multiple_statements(&sql, engine),
+                    "{sql}"
+                );
+                assert!(
+                    crate::db::agent_rejection_reason(&sql, engine).is_none(),
+                    "{sql}"
+                );
+            }
         }
     }
 
