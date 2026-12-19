@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, HashMap};
 use serde::Serialize;
 use sqlx::{AssertSqlSafe, Row};
 
-use crate::db::DbPool;
+use crate::db::{DbPool, Engine};
 use crate::error::AppError;
-use crate::meta_commands::validate_relation_name;
+use crate::meta_commands::{parse_table_ref, pg_relation_oid_sql, quote_identifier, TableRef};
 
 /// Table / view info (for tree nodes in the schema browser).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -40,6 +40,66 @@ fn build_qualified_name(schema: Option<&str>, name: &str) -> String {
     }
 }
 
+/// The name the TABLES pane shows and passes back to list_columns (`TableInfo.qualified_name`).
+/// Unlike build_qualified_name (the completion map keys, read by the frontend's SQL completion),
+/// a part that is not a plain identifier is quoted the way the engine writes it — `"User"` on
+/// PostgreSQL (which folds unquoted names), `"Order Details"`, `` `order-items` `` on MySQL —
+/// so the name means the same table when it comes back (parse_table_ref) and when it is pasted
+/// into SQL. PostgreSQL's public schema is left out, as in build_qualified_name.
+pub(crate) fn table_info_name(engine: Engine, schema: Option<&str>, name: &str) -> String {
+    let quote = if engine == Engine::MySql { '`' } else { '"' };
+    let part = |part: &str| {
+        let mut chars = part.chars();
+        let plain = match chars.next() {
+            Some(c) if engine == Engine::Postgres => {
+                (c.is_ascii_lowercase() || c == '_')
+                    && chars.all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$'
+                    })
+            }
+            Some(c) => {
+                (c.is_ascii_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            }
+            None => false,
+        };
+        if plain {
+            part.to_string()
+        } else {
+            quote_identifier(part, quote)
+        }
+    };
+    match schema {
+        Some(s) if !(engine == Engine::Postgres && s == "public") => {
+            format!("{}.{}", part(s), part(name))
+        }
+        _ => part(name),
+    }
+}
+
+/// PostgreSQL: the oid lookup of pg_relation_oid_sql with the names bound ($1 = table,
+/// $2 = schema), and the values to bind in that order.
+fn pg_bound_relation(table: &TableRef) -> (String, Vec<String>) {
+    let mut binds = vec![table.table.pg_name()];
+    let schema = table.schema.as_ref().map(|s| {
+        binds.push(s.pg_name());
+        "$2::text"
+    });
+    (pg_relation_oid_sql("$1::text", schema), binds)
+}
+
+/// SQLite: a pragma table-valued function on the table with the names bound (`?1` = table,
+/// `?2` = schema; the schema is the function's own argument), and the values to bind.
+fn sqlite_bound_pragma(function: &str, table: &TableRef) -> (String, Vec<String>) {
+    match &table.schema {
+        Some(schema) => (
+            format!("{function}(?1, ?2)"),
+            vec![table.table.text.clone(), schema.text.clone()],
+        ),
+        None => (format!("{function}(?1)"), vec![table.table.text.clone()]),
+    }
+}
+
 /// Returns the list of tables / views on the connection.
 /// The catalog queries are equivalent to \dt / \dv in meta_commands.
 pub async fn fetch_tables(pool: &DbPool) -> Result<Vec<TableInfo>, AppError> {
@@ -63,7 +123,7 @@ pub async fn fetch_tables(pool: &DbPool) -> Result<Vec<TableInfo>, AppError> {
                     let name: String = row.try_get(1).unwrap_or_default();
                     let kind: String = row.try_get(2).unwrap_or_else(|_| "table".into());
                     TableInfo {
-                        qualified_name: build_qualified_name(Some(&schema), &name),
+                        qualified_name: table_info_name(Engine::Postgres, Some(&schema), &name),
                         name,
                         schema: Some(schema),
                         kind,
@@ -90,7 +150,7 @@ pub async fn fetch_tables(pool: &DbPool) -> Result<Vec<TableInfo>, AppError> {
                         "table"
                     };
                     TableInfo {
-                        qualified_name: name.clone(),
+                        qualified_name: table_info_name(Engine::MySql, None, &name),
                         name,
                         schema: None,
                         kind: kind.to_string(),
@@ -113,7 +173,7 @@ pub async fn fetch_tables(pool: &DbPool) -> Result<Vec<TableInfo>, AppError> {
                     let name: String = row.try_get(0).unwrap_or_default();
                     let kind: String = row.try_get(1).unwrap_or_else(|_| "table".into());
                     TableInfo {
-                        qualified_name: name.clone(),
+                        qualified_name: table_info_name(Engine::Sqlite, None, &name),
                         name,
                         schema: None,
                         kind,
@@ -135,12 +195,12 @@ pub async fn fetch_tables(pool: &DbPool) -> Result<Vec<TableInfo>, AppError> {
     }
 }
 
-/// Returns the list of columns of a table.
-/// The table name is embedded in SQL (PG regclass / SQLite PRAGMA), so it goes through the
-/// same identifier validation as meta_commands (SQL injection protection).
+/// Returns the list of columns of a table. `table` is read by parse_table_ref (the TABLES pane
+/// passes its qualified_name) and the names are bound into the catalog queries, never
+/// embedded, so any table name works.
 pub async fn fetch_columns(pool: &DbPool, table: &str) -> Result<Vec<ColumnInfo>, AppError> {
-    // Elasticsearch index names (hyphens, dots, etc.) do not fit the SQL identifier rules
-    // (validate_relation_name), so use the module's own validation
+    // Elasticsearch index names (hyphens, dots, etc.) are not SQL names (parse_table_ref would
+    // split them at the dots), so use the module's own validation
     // (a character set safe as a URL path) and return the mapping fields
     if let DbPool::Elasticsearch(client) = pool {
         return crate::engines::elasticsearch::fetch_index_columns(client, table).await;
@@ -150,30 +210,29 @@ pub async fn fetch_columns(pool: &DbPool, table: &str) -> Result<Vec<ColumnInfo>
     if let DbPool::DynamoDb(client) = pool {
         return crate::engines::dynamodb::fetch_columns(client, table).await;
     }
-    // SQL Server table names may contain spaces or symbols (`Order Details`), so they do not go
-    // through the SQL identifier rules (validate_relation_name). The module queries
-    // INFORMATION_SCHEMA with @P1 / @P2 bindings and never embeds the name in SQL
+    // SQL Server table names come bracketed (`[dbo].[Order Details]`); the module reads them
+    // and queries INFORMATION_SCHEMA with @P1 / @P2 bindings
     if let DbPool::MsSql(handle) = pool {
         return crate::engines::mssql::fetch_columns(handle, table).await;
     }
-    let table = validate_relation_name(table)?;
     // DuckDB queries information_schema with the table name bound
-    // (the identifier validation uses the same rules as the SQL engines)
     if let DbPool::DuckDb(handle) = pool {
         return crate::engines::duckdb::fetch_columns(handle, table).await;
     }
     let columns: Vec<ColumnInfo> = match pool {
         DbPool::Postgres(p) => {
+            let r = parse_table_ref(Engine::Postgres, table)?;
+            let (rel, binds) = pg_bound_relation(&r);
             let sql = format!(
                 "SELECT a.attname AS name, \
                  pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, \
                  NOT a.attnotnull AS nullable \
                  FROM pg_catalog.pg_attribute a \
-                 WHERE a.attrelid = '{table}'::regclass \
+                 WHERE a.attrelid = {rel} \
                    AND a.attnum > 0 AND NOT a.attisdropped \
                  ORDER BY a.attnum"
             );
-            sqlx::query(AssertSqlSafe(sql.as_str()))
+            bind_all(sqlx::query(AssertSqlSafe(sql.as_str())), binds)
                 .fetch_all(p)
                 .await?
                 .iter()
@@ -185,11 +244,9 @@ pub async fn fetch_columns(pool: &DbPool, table: &str) -> Result<Vec<ColumnInfo>
                 .collect()
         }
         DbPool::MySql(p) => {
-            // For the db.table form, also narrow by TABLE_SCHEMA (safe because it is bound)
-            let (schema_part, table_part) = match table.split_once('.') {
-                Some((s, t)) => (Some(s.to_string()), t),
-                None => (None, table),
-            };
+            // For the db.table form, also narrow by TABLE_SCHEMA
+            let r = parse_table_ref(Engine::MySql, table)?;
+            let (schema_part, table_part) = (r.schema.map(|s| s.text), r.table.text);
             sqlx::query(
                 "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE \
                  FROM information_schema.COLUMNS \
@@ -212,13 +269,15 @@ pub async fn fetch_columns(pool: &DbPool, table: &str) -> Result<Vec<ColumnInfo>
             .collect()
         }
         DbPool::Sqlite(p) => {
-            let sql = format!("PRAGMA table_info(\"{table}\")");
-            sqlx::query(AssertSqlSafe(sql.as_str()))
+            let r = parse_table_ref(Engine::Sqlite, table)?;
+            let (info, binds) = sqlite_bound_pragma("pragma_table_info", &r);
+            let sql = format!("SELECT {SQLITE_TABLE_INFO_COLUMNS} FROM {info}");
+            bind_all(sqlx::query(AssertSqlSafe(sql.as_str())), binds)
                 .fetch_all(p)
                 .await?
                 .iter()
                 .map(|row| ColumnInfo {
-                    // PRAGMA table_info: (cid, name, type, notnull, dflt_value, pk)
+                    // SQLITE_TABLE_INFO_COLUMNS: (cid, name, type, notnull, dflt_value, pk)
                     name: row.try_get(1).unwrap_or_default(),
                     data_type: row.try_get(2).unwrap_or_default(),
                     nullable: row.try_get::<i64, _>(3).map(|v| v == 0).unwrap_or(true),
@@ -235,8 +294,8 @@ pub async fn fetch_columns(pool: &DbPool, table: &str) -> Result<Vec<ColumnInfo>
             unreachable!()
         }
     };
-    // MySQL / SQLite return empty rather than an error for a nonexistent table,
-    // so raise an explicit error here (PG errors earlier on regclass resolution)
+    // The catalogs return empty rather than an error for a nonexistent table,
+    // so raise an explicit error here
     if columns.is_empty() {
         return Err(AppError::Config(format!("Table not found: {table}")));
     }
@@ -246,24 +305,20 @@ pub async fn fetch_columns(pool: &DbPool, table: &str) -> Result<Vec<ColumnInfo>
 /// Returns the column names that make up the table's primary key (PRIMARY KEY).
 /// Used to build the WHERE clause of UPDATE for cell edits in the result grid.
 /// Returns empty for tables without a primary key (the caller makes them non-editable).
-/// The table name is embedded in SQL in some places, so it goes through the same identifier
-/// validation as fetch_columns (SQL injection protection).
+/// The names are bound, as in fetch_columns. A table that does not exist has no keys.
 pub async fn fetch_primary_keys(pool: &DbPool, table: &str) -> Result<Vec<String>, AppError> {
-    // Elasticsearch has no concept of a primary key (cell editing is also unsupported).
-    // Index names do not fit the SQL identifier validation, so return before validating
+    // Elasticsearch has no concept of a primary key (cell editing is also unsupported)
     if matches!(pool, DbPool::Elasticsearch(_)) {
         return Ok(vec![]);
     }
-    // DynamoDB key schema (PK / SK). Table names do not fit the SQL identifier validation,
-    // so delegate to the module (validated by DynamoDB naming rules) before validation
+    // DynamoDB key schema (PK / SK), validated by the module (DynamoDB naming rules)
     if let DbPool::DynamoDb(client) = pool {
         return crate::engines::dynamodb::fetch_primary_keys(client, table).await;
     }
-    // SQL Server queries with bindings, so it skips identifier validation (same as fetch_columns)
+    // SQL Server reads its bracketed names and binds them (same as fetch_columns)
     if let DbPool::MsSql(handle) = pool {
         return crate::engines::mssql::fetch_primary_keys(handle, table).await;
     }
-    let table = validate_relation_name(table)?;
     if let DbPool::DuckDb(handle) = pool {
         return crate::engines::duckdb::fetch_primary_keys(handle, table).await;
     }
@@ -271,15 +326,17 @@ pub async fn fetch_primary_keys(pool: &DbPool, table: &str) -> Result<Vec<String
         DbPool::Postgres(p) => {
             // Look up the columns of the primary key index via pg_index.indisprimary.
             // The order of a composite primary key does not affect building the WHERE, so attnum order is fine.
+            let r = parse_table_ref(Engine::Postgres, table)?;
+            let (rel, binds) = pg_bound_relation(&r);
             let sql = format!(
                 "SELECT a.attname \
                  FROM pg_catalog.pg_index i \
                  JOIN pg_catalog.pg_attribute a \
                    ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
-                 WHERE i.indrelid = '{table}'::regclass AND i.indisprimary \
+                 WHERE i.indrelid = {rel} AND i.indisprimary \
                  ORDER BY a.attnum"
             );
-            sqlx::query(AssertSqlSafe(sql.as_str()))
+            bind_all(sqlx::query(AssertSqlSafe(sql.as_str())), binds)
                 .fetch_all(p)
                 .await?
                 .iter()
@@ -287,11 +344,9 @@ pub async fn fetch_primary_keys(pool: &DbPool, table: &str) -> Result<Vec<String
                 .collect()
         }
         DbPool::MySql(p) => {
-            // For the db.table form, also narrow by TABLE_SCHEMA (safe because it is bound)
-            let (schema_part, table_part) = match table.split_once('.') {
-                Some((s, t)) => (Some(s.to_string()), t),
-                None => (None, table),
-            };
+            // For the db.table form, also narrow by TABLE_SCHEMA
+            let r = parse_table_ref(Engine::MySql, table)?;
+            let (schema_part, table_part) = (r.schema.map(|s| s.text), r.table.text);
             sqlx::query(
                 "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
                  WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
@@ -307,22 +362,25 @@ pub async fn fetch_primary_keys(pool: &DbPool, table: &str) -> Result<Vec<String
             .collect()
         }
         DbPool::Sqlite(p) => {
-            // PRAGMA table_info: (cid, name, type, notnull, dflt_value, pk).
+            // SQLITE_TABLE_INFO_COLUMNS: (cid, name, type, notnull, dflt_value, pk).
             // pk > 0 marks the primary key columns (the value is the 1-based order).
-            let sql = format!("PRAGMA table_info(\"{table}\")");
-            let mut rows: Vec<(i64, String)> = sqlx::query(AssertSqlSafe(sql.as_str()))
-                .fetch_all(p)
-                .await?
-                .iter()
-                .filter_map(|row| {
-                    let pk: i64 = row.try_get(5).unwrap_or(0);
-                    if pk > 0 {
-                        Some((pk, row.try_get::<String, _>(1).unwrap_or_default()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let r = parse_table_ref(Engine::Sqlite, table)?;
+            let (info, binds) = sqlite_bound_pragma("pragma_table_info", &r);
+            let sql = format!("SELECT {SQLITE_TABLE_INFO_COLUMNS} FROM {info}");
+            let mut rows: Vec<(i64, String)> =
+                bind_all(sqlx::query(AssertSqlSafe(sql.as_str())), binds)
+                    .fetch_all(p)
+                    .await?
+                    .iter()
+                    .filter_map(|row| {
+                        let pk: i64 = row.try_get(5).unwrap_or(0);
+                        if pk > 0 {
+                            Some((pk, row.try_get::<String, _>(1).unwrap_or_default()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
             rows.sort_by_key(|(pk, _)| *pk);
             rows.into_iter().map(|(_, name)| name).collect()
         }
@@ -355,8 +413,7 @@ pub struct ForeignKeyInfo {
 /// Returns the single-column foreign keys of a table (MySQL / PostgreSQL / SQLite; empty for
 /// the other engines). A column that is the source of several single-column foreign keys keeps
 /// the first one (by constraint name), so each column has at most one target.
-/// The table name goes through the same identifier validation as fetch_columns, because the
-/// PostgreSQL / SQLite queries embed it.
+/// The names are bound, as in fetch_columns.
 pub async fn fetch_foreign_keys(
     pool: &DbPool,
     table: &str,
@@ -367,10 +424,11 @@ pub async fn fetch_foreign_keys(
     ) {
         return Ok(vec![]);
     }
-    let table = validate_relation_name(table)?;
     let mut keys: Vec<ForeignKeyInfo> = match pool {
         DbPool::Postgres(p) => {
             // conkey / confkey of a single-column foreign key have exactly one element
+            let r = parse_table_ref(Engine::Postgres, table)?;
+            let (rel, binds) = pg_bound_relation(&r);
             let sql = format!(
                 "SELECT a.attname, rn.nspname, rc.relname, ra.attname \
                  FROM pg_catalog.pg_constraint con \
@@ -380,11 +438,11 @@ pub async fn fetch_foreign_keys(
                  JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace \
                  JOIN pg_catalog.pg_attribute ra \
                    ON ra.attrelid = con.confrelid AND ra.attnum = con.confkey[1] \
-                 WHERE con.conrelid = '{table}'::regclass AND con.contype = 'f' \
+                 WHERE con.conrelid = {rel} AND con.contype = 'f' \
                    AND cardinality(con.conkey) = 1 \
                  ORDER BY a.attnum, con.conname"
             );
-            sqlx::query(AssertSqlSafe(sql.as_str()))
+            bind_all(sqlx::query(AssertSqlSafe(sql.as_str())), binds)
                 .fetch_all(p)
                 .await?
                 .iter()
@@ -397,10 +455,8 @@ pub async fn fetch_foreign_keys(
                 .collect()
         }
         DbPool::MySql(p) => {
-            let (schema_part, table_part) = match table.split_once('.') {
-                Some((s, t)) => (Some(s.to_string()), t),
-                None => (None, table),
-            };
+            let r = parse_table_ref(Engine::MySql, table)?;
+            let (schema_part, table_part) = (r.schema.map(|s| s.text), r.table.text);
             // A constraint with more than one KEY_COLUMN_USAGE row is a composite key
             sqlx::query(
                 "SELECT k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, \
@@ -427,7 +483,9 @@ pub async fn fetch_foreign_keys(
             })
             .collect()
         }
-        DbPool::Sqlite(p) => fetch_sqlite_foreign_keys(p, table).await?,
+        DbPool::Sqlite(p) => {
+            fetch_sqlite_foreign_keys(p, &parse_table_ref(Engine::Sqlite, table)?).await?
+        }
         _ => unreachable!(),
     };
     // One target per column (the first by the ORDER BY above)
@@ -443,59 +501,50 @@ pub async fn fetch_foreign_keys(
 /// (`REFERENCES parent`), so resolve it from the parent's single-column primary key.
 async fn fetch_sqlite_foreign_keys(
     p: &sqlx::SqlitePool,
-    table: &str,
+    table: &TableRef,
 ) -> Result<Vec<ForeignKeyInfo>, AppError> {
-    let (schema, name) = match table.split_once('.') {
-        Some((s, t)) => (Some(s), t),
-        None => (None, table),
-    };
-    let list = match schema {
-        Some(schema) => format!("pragma_foreign_key_list('{name}', '{schema}')"),
-        None => format!("pragma_foreign_key_list('{name}')"),
-    };
+    let schema = table.schema.as_ref().map(|s| s.text.as_str());
+    let (list, binds) = sqlite_bound_pragma("pragma_foreign_key_list", table);
     let sql = format!(
         "SELECT f.\"from\", f.\"table\", f.\"to\" FROM {list} f \
          WHERE f.id IN (SELECT id FROM {list} GROUP BY id HAVING COUNT(*) = 1) \
          ORDER BY f.id"
     );
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query(AssertSqlSafe(sql.as_str()))
-        .fetch_all(p)
-        .await?
-        .iter()
-        .map(|row| {
-            (
-                row.try_get(0).unwrap_or_default(),
-                row.try_get(1).unwrap_or_default(),
-                row.try_get::<Option<String>, _>(2).ok().flatten(),
-            )
-        })
-        .collect();
+    let rows: Vec<(String, String, Option<String>)> =
+        bind_all(sqlx::query(AssertSqlSafe(sql.as_str())), binds)
+            .fetch_all(p)
+            .await?
+            .iter()
+            .map(|row| {
+                (
+                    row.try_get(0).unwrap_or_default(),
+                    row.try_get(1).unwrap_or_default(),
+                    row.try_get::<Option<String>, _>(2).ok().flatten(),
+                )
+            })
+            .collect();
     let mut keys = Vec::new();
     for (column, ref_table, to) in rows {
         let ref_column = match to {
             Some(to) if !to.is_empty() => to,
             _ => {
                 // The implicit target is the parent's primary key; only a single-column one
-                // fits. pragma_table_info takes the schema as its own argument (a "schema.table"
-                // name would be read as one literal table name and find nothing). Both names
-                // are embedded, so they go through the identifier validation first
-                if validate_relation_name(&ref_table).is_err()
-                    || schema.is_some_and(|s| validate_relation_name(s).is_err())
-                {
-                    continue;
-                }
-                let info = match schema {
-                    Some(schema) => format!("pragma_table_info('{ref_table}', '{schema}')"),
-                    None => format!("pragma_table_info('{ref_table}')"),
+                // fits. The parent lives in the same database as the child
+                let parent = TableRef {
+                    schema: table.schema.clone(),
+                    table: crate::meta_commands::NamePart {
+                        text: ref_table.clone(),
+                        quoted: true,
+                    },
                 };
-                let pk: Vec<String> = sqlx::query(AssertSqlSafe(format!(
-                    "SELECT name FROM {info} WHERE pk > 0 ORDER BY pk"
-                )))
-                .fetch_all(p)
-                .await?
-                .iter()
-                .map(|row| row.try_get::<String, _>(0).unwrap_or_default())
-                .collect();
+                let (info, binds) = sqlite_bound_pragma("pragma_table_info", &parent);
+                let sql = format!("SELECT name FROM {info} WHERE pk > 0 ORDER BY pk");
+                let pk: Vec<String> = bind_all(sqlx::query(AssertSqlSafe(sql.as_str())), binds)
+                    .fetch_all(p)
+                    .await?
+                    .iter()
+                    .map(|row| row.try_get::<String, _>(0).unwrap_or_default())
+                    .collect();
                 match pk.as_slice() {
                     [only] => only.clone(),
                     _ => continue,
@@ -510,6 +559,23 @@ async fn fetch_sqlite_foreign_keys(
         });
     }
     Ok(keys)
+}
+
+/// The columns pragma_table_info returns, in the order of `PRAGMA table_info`.
+const SQLITE_TABLE_INFO_COLUMNS: &str = "cid, name, type, \"notnull\", dflt_value, pk";
+
+/// Binds `values` in order (the names of a table reference).
+fn bind_all<'q, DB: sqlx::Database>(
+    mut query: sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments>,
+    values: Vec<String>,
+) -> sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments>
+where
+    String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+{
+    for value in values {
+        query = query.bind(value);
+    }
+    query
 }
 
 /// Fetches all columns of all tables at once and returns a map of qualified table name ->
@@ -617,8 +683,13 @@ pub struct SchemaCache {
 struct CachedSchema {
     /// Table list (None if not yet fetched)
     tables: Option<Vec<TableInfo>>,
-    /// Qualified table name -> column list (accumulated by lazy loading on tree expansion)
+    /// Qualified table name -> column list for SQL completion (fetch_all_columns; the keys are
+    /// the bare catalog spelling, build_qualified_name)
     columns: HashMap<String, Vec<ColumnInfo>>,
+    /// Table name as given to list_columns -> column list (lazy loading on tree expansion).
+    /// Kept apart from `columns`: the TABLES pane passes quoted names (`"public"."User"`),
+    /// which must not show up as extra tables in the completion map
+    looked_up: HashMap<String, Vec<ColumnInfo>>,
     /// Whether columns covers all tables (whether fetch_all_columns has been done)
     columns_complete: bool,
 }
@@ -655,7 +726,7 @@ impl SchemaCache {
             .lock()
             .await
             .get(&Self::key(connection, schema))?
-            .columns
+            .looked_up
             .get(table)
             .cloned()
     }
@@ -671,7 +742,7 @@ impl SchemaCache {
         inner
             .entry(Self::key(connection, schema))
             .or_default()
-            .columns
+            .looked_up
             .insert(table.to_string(), columns.to_vec());
     }
 
@@ -930,13 +1001,12 @@ mod tests {
     #[tokio::test]
     async fn test_fetch_columns_rejects_invalid_table_name() {
         let pool = test_pool().await;
-        // Table names that could lead to SQL injection are rejected before SQL execution
+        // Names that cannot be read as [schema.]table are refused before any SQL runs
         for name in [
             "users\"); DROP TABLE users; --",
             "users'; --",
             "a\"b",
             "a.b.c",
-            "1users",
             "",
         ] {
             let err = fetch_columns(&pool, name).await.unwrap_err();
@@ -945,7 +1015,13 @@ mod tests {
                 "expected rejection for {name:?}, got: {err}"
             );
         }
-        // A valid, validated name passes (the table is left intact)
+        // Readable names are bound, never embedded: a quoted name full of SQL is just a table
+        // that does not exist, and the real table is left intact
+        let err = fetch_columns(&pool, "\"users\"\"); DROP TABLE users; --\"")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Table not found"), "{err}");
+        assert!(fetch_columns(&pool, "1users").await.is_err());
         assert!(fetch_columns(&pool, "users").await.is_ok());
     }
 
@@ -1031,6 +1107,12 @@ mod tests {
         cache.put_all_columns("conn1", "db1", all).await;
         let map = cache.get_schema_map("conn1", "db1").await.unwrap();
         assert_eq!(map["users"], vec!["id".to_string()]);
+        // A name looked up for the TABLES pane (quoted) does not become a completion table
+        cache
+            .put_columns("conn1", "db1", "\"public\".\"User\"", &[column.clone()])
+            .await;
+        let map = cache.get_schema_map("conn1", "db1").await.unwrap();
+        assert_eq!(map.keys().collect::<Vec<_>>(), vec!["users"]);
 
         // Discard per schema
         cache.put_tables("conn1", "db2", &[table.clone()]).await;
@@ -1047,5 +1129,262 @@ mod tests {
         // Discard everything
         cache.clear().await;
         assert!(cache.get_tables("conn2", "db1").await.is_none());
+    }
+
+    /// Names that are not simple identifiers (CYBERNEURA-DEV-1586): the TABLES pane's
+    /// qualified_name goes back into the column / key lookups, `\d` and `\d+` take the quoted
+    /// form, and the foreign keys (also the implicit one to a parent's primary key) resolve.
+    #[tokio::test]
+    async fn test_unusual_table_names_sqlite() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(":memory:")
+                    .in_memory(true),
+            )
+            .await
+            .unwrap();
+        let pool = DbPool::Sqlite(pool);
+        for sql in [
+            "CREATE TABLE \"order-items\" (sku TEXT PRIMARY KEY, title TEXT)",
+            "CREATE TABLE \"顧客\" (id INTEGER PRIMARY KEY, \"名前\" TEXT NOT NULL)",
+            "CREATE TABLE \"Order Details\" (\
+               id INTEGER PRIMARY KEY, \
+               customer_id INTEGER REFERENCES \"顧客\"(id), \
+               sku TEXT REFERENCES \"order-items\")",
+            "CREATE TABLE \"it's\" (id INTEGER PRIMARY KEY)",
+        ] {
+            crate::db::run_query(&pool, sql, 10, None, false, false)
+                .await
+                .unwrap();
+        }
+        let tables = fetch_tables(&pool).await.unwrap();
+        let mut names: Vec<&str> = tables.iter().map(|t| t.qualified_name.as_str()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "\"Order Details\"",
+                "\"it's\"",
+                "\"order-items\"",
+                "\"顧客\""
+            ]
+        );
+        for table in &tables {
+            let columns = fetch_columns(&pool, &table.qualified_name).await.unwrap();
+            assert!(!columns.is_empty(), "{}", table.qualified_name);
+            let pk = fetch_primary_keys(&pool, &table.qualified_name)
+                .await
+                .unwrap();
+            assert_eq!(pk.len(), 1, "{}", table.qualified_name);
+        }
+        let columns = fetch_columns(&pool, "\"顧客\"").await.unwrap();
+        assert_eq!(columns[1].name, "名前");
+        assert!(!columns[1].nullable);
+        // Unquoted names without spaces work too, and the main schema can be named
+        assert_eq!(fetch_columns(&pool, "order-items").await.unwrap().len(), 2);
+        assert_eq!(fetch_columns(&pool, "main.顧客").await.unwrap().len(), 2);
+        assert_eq!(
+            fetch_primary_keys(&pool, "order-items").await.unwrap(),
+            vec!["sku"]
+        );
+        let mut keys: Vec<(String, String, String)> =
+            fetch_foreign_keys(&pool, "\"Order Details\"")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|k| (k.column, k.ref_table, k.ref_column))
+                .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                ("customer_id".into(), "顧客".into(), "id".into()),
+                ("sku".into(), "order-items".into(), "sku".into()),
+            ]
+        );
+        assert!(fetch_columns(&pool, "\"missing table\"").await.is_err());
+        // The meta commands, through the read-only guard
+        let result = crate::db::run_query(&pool, "\\d \"Order Details\"", 50, None, true, false)
+            .await
+            .unwrap();
+        assert_eq!(result.row_count, 3);
+        let result = crate::db::run_query(&pool, "\\d+ \"Order Details\"", 50, None, true, false)
+            .await
+            .unwrap();
+        let kinds: Vec<String> = result
+            .rows
+            .iter()
+            .map(|row| row[0].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert!(kinds.contains(&"table".to_string()), "{kinds:?}");
+        assert_eq!(
+            kinds.iter().filter(|k| *k == "foreign key").count(),
+            2,
+            "{kinds:?}"
+        );
+        let result = crate::db::run_query(&pool, "\\d+ \"it's\"", 50, None, true, false)
+            .await
+            .unwrap();
+        assert!(result.row_count >= 1);
+    }
+
+    /// PostgreSQL: mixed-case and spaced names (`"User"`, `"Order Details"`) next to a
+    /// lower-case `user`, which `'User'::regclass` used to find instead. Runs only with
+    /// QUERYFOLIO_TEST_PG_URL.
+    #[tokio::test]
+    async fn test_unusual_table_names_postgres() {
+        let Ok(url) = std::env::var("QUERYFOLIO_TEST_PG_URL") else {
+            return;
+        };
+        let raw = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let schema = format!("qf_1586_{}", std::process::id());
+        for sql in [
+            format!("CREATE SCHEMA {schema}"),
+            format!("CREATE TABLE {schema}.\"User\" (id INTEGER PRIMARY KEY, \"Name\" TEXT)"),
+            format!("CREATE TABLE {schema}.\"user\" (uid INTEGER PRIMARY KEY)"),
+            format!(
+                "CREATE TABLE {schema}.\"Order Details\" (\
+                   id INTEGER PRIMARY KEY, \
+                   user_id INTEGER REFERENCES {schema}.\"User\"(id))"
+            ),
+            format!("CREATE TABLE {schema}.\"it's\\x\" (id INTEGER PRIMARY KEY)"),
+        ] {
+            sqlx::query(AssertSqlSafe(sql)).execute(&raw).await.unwrap();
+        }
+        let pool = DbPool::Postgres(raw.clone());
+        let tables: Vec<TableInfo> = fetch_tables(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.schema.as_deref() == Some(schema.as_str()))
+            .collect();
+        let mut names: Vec<String> = tables.iter().map(|t| t.qualified_name.clone()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                format!("{schema}.\"Order Details\""),
+                format!("{schema}.\"User\""),
+                format!("{schema}.\"it's\\x\""),
+                format!("{schema}.user"),
+            ]
+        );
+        let column_names = |columns: Vec<ColumnInfo>| -> Vec<String> {
+            columns.into_iter().map(|c| c.name).collect()
+        };
+        // The qualified_name finds its own table, not the lower-case one
+        let user = format!("{schema}.\"User\"");
+        assert_eq!(
+            column_names(fetch_columns(&pool, &user).await.unwrap()),
+            vec!["id", "Name"]
+        );
+        // Unquoted parts are folded the way PostgreSQL folds identifiers
+        assert_eq!(
+            column_names(
+                fetch_columns(&pool, &format!("{schema}.User"))
+                    .await
+                    .unwrap()
+            ),
+            vec!["uid"]
+        );
+        // The TABLES pane's schema-qualified, quoted form
+        assert_eq!(
+            column_names(
+                fetch_columns(&pool, &format!("\"{schema}\".\"User\""))
+                    .await
+                    .unwrap()
+            ),
+            vec!["id", "Name"]
+        );
+        assert_eq!(
+            column_names(
+                fetch_columns(&pool, &format!("{schema}.USER"))
+                    .await
+                    .unwrap()
+            ),
+            vec!["uid"]
+        );
+        assert_eq!(fetch_primary_keys(&pool, &user).await.unwrap(), vec!["id"]);
+        for table in &tables {
+            assert!(!fetch_columns(&pool, &table.qualified_name)
+                .await
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                fetch_primary_keys(&pool, &table.qualified_name)
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
+                "{}",
+                table.qualified_name
+            );
+        }
+        let details = format!("{schema}.\"Order Details\"");
+        let keys = fetch_foreign_keys(&pool, &details).await.unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].column, "user_id");
+        assert_eq!(keys[0].ref_schema.as_deref(), Some(schema.as_str()));
+        assert_eq!(keys[0].ref_table, "User");
+        assert!(fetch_columns(&pool, &format!("{schema}.\"missing\""))
+            .await
+            .is_err());
+        // Not on the search_path: an unqualified name does not reach it
+        assert!(fetch_columns(&pool, "\"User\"").await.is_err());
+        // The meta commands, through the read-only guard
+        let result = crate::db::run_query(&pool, &format!("\\d {user}"), 50, None, true, false)
+            .await
+            .unwrap();
+        assert_eq!(result.row_count, 2);
+        let result = crate::db::run_query(
+            &pool,
+            &format!("\\d+ \"{schema}\".\"Order Details\""),
+            50,
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let kinds: Vec<String> = result
+            .rows
+            .iter()
+            .map(|row| row[0].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert!(kinds.contains(&"foreign key".to_string()), "{kinds:?}");
+        assert!(kinds.contains(&"primary key".to_string()), "{kinds:?}");
+        let result = crate::db::run_query(
+            &pool,
+            &format!("\\d+ {schema}.\"it's\\x\""),
+            50,
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(result.row_count >= 1);
+        // A missing table is PostgreSQL's own error, not an empty result
+        let err = crate::db::run_query(
+            &pool,
+            &format!("\\d+ {schema}.\"missing\""),
+            50,
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&raw)
+            .await
+            .unwrap();
     }
 }

@@ -60,3 +60,19 @@ export function snippetTableName(engine: string | undefined, table: SnippetTable
   }
   return `${quoteIdentIfNeeded(sqlEngine, schema)}.${name}`;
 }
+
+/// The name the TABLES pane hands back to the backend for a row — "Show definition" (`\d+`)
+/// and the column list of an expanded row: the row's own schema and name, every part quoted
+/// (`"public"."User"`, `` `shop`.`order-items` ``), so the backend matches the catalog spelling
+/// exactly whatever characters the name has. The schema is kept even when it is the default
+/// one: on a connection whose search_path puts another schema first, a bare `users` could
+/// resolve to another table than the row that was clicked. Other engines (SQL Server already
+/// brackets its names; es / dynamodb are not SQL) get the backend's qualified_name.
+export function exactTableName(engine: string | undefined, table: SnippetTable): string {
+  const sqlEngine = SQL_ENGINES[(engine ?? "").toLowerCase()];
+  if (!sqlEngine) {
+    return table.qualified_name;
+  }
+  const name = quoteIdent(sqlEngine, table.name);
+  return table.schema ? `${quoteIdent(sqlEngine, table.schema)}.${name}` : name;
+}

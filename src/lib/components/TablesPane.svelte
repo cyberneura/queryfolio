@@ -4,7 +4,7 @@
   import type { ColumnInfo, DumpTable, TableInfo } from "$lib/api";
   import appStore from "$lib/stores/app.svelte";
   import { filterTerms, matchesFilter } from "$lib/paneFilter";
-  import { snippetTableName } from "$lib/tableSnippet";
+  import { exactTableName, snippetTableName } from "$lib/tableSnippet";
   import DumpModal from "./DumpModal.svelte";
   import PaneFilterInput from "./PaneFilterInput.svelte";
 
@@ -174,20 +174,12 @@
     };
   };
 
-  /// The name "Show definition" asks for. Not `qualified_name`: that one is made for inserting
-  /// into SQL and leaves the default schema out (`public` on PostgreSQL), so on a connection
-  /// whose search_path puts another schema first, `users` would resolve to a different table
-  /// than the `public.users` row that was clicked. The schema the row actually has is kept
+  /// The name "Show definition" asks for: the row's schema + name, quoted part by part
+  /// (exactTableName). Not `qualified_name`, which leaves the default schema out
+  /// (`public` on PostgreSQL), so on a connection whose search_path puts another schema first,
+  /// `users` would resolve to a different table than the `public.users` row that was clicked
   const definitionNameOf = (table: TableInfo): string =>
-    table.schema ? `${table.schema}.${table.name}` : table.name;
-
-  /// Whether a table name can be given to a meta command. Same shape as the backend's
-  /// validate_relation_name (simple identifiers, at most `schema.table`): names with spaces,
-  /// hyphens or quotes are rejected there, so "Show definition" is disabled for them
-  /// (`\w` without the u flag is exactly the ASCII letters, digits and `_`; `[^\W\d]` is
-  /// therefore an ASCII letter or `_`)
-  const isMetaCommandName = (name: string): boolean =>
-    /^[^\W\d][\w$]*(\.[^\W\d][\w$]*)?$/.test(name);
+    exactTableName(selectedEngine(), table);
 
   /// "Show definition": run the meta command `\d+ <table>` like a statement typed in the editor
   /// (same guards, a normal result tab, an entry in the history). The editor is not touched.
@@ -197,7 +189,6 @@
     contextMenu = null;
     if (
       !menu.definitionName ||
-      !isMetaCommandName(menu.definitionName) ||
       menu.connection !== appStore.selectedConnection ||
       menu.database !== (appStore.activeSchema || null)
     ) {
@@ -347,7 +338,13 @@
     }
     expanded[key] = { columns: null, error: null };
     try {
-      const columns = await api.listColumns(connection, key);
+      // The row's schema + name, quoted part by part: qualified_name leaves PostgreSQL's
+      // `public` out, which would resolve through the search_path to another schema's table
+      // of the same name (or to nothing when `public` is not on it)
+      const columns = await api.listColumns(
+        connection,
+        exactTableName(selectedEngine(), table),
+      );
       // Do not apply if it was collapsed or the connection changed while fetching
       if (expanded[key] && appStore.selectedConnection === connection) {
         expanded[key] = { columns, error: null };
@@ -656,14 +653,10 @@
       role="menu"
     >
       {#if menu.table && canShowDefinition}
-        {@const supportedName = isMetaCommandName(menu.definitionName ?? "")}
         <button
           class="flex w-full items-center gap-2 px-3 py-1 text-left hover:bg-zinc-700 disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent"
           role="menuitem"
-          title={supportedName
-            ? `Indexes, foreign keys and the CREATE statement (runs \\d+ ${menu.definitionName})`
-            : "Not available for this table: \\d+ only takes simple names (letters, digits, _ and $)"}
-          disabled={!supportedName}
+          title={`Indexes, foreign keys and the CREATE statement (runs \\d+ ${menu.definitionName})`}
           data-annotate="menu-show-definition"
           onclick={(e) => {
             e.stopPropagation();
