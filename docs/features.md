@@ -65,7 +65,8 @@ On top of that:
 
 ![The FILES pane listing the query files of the shop connection, with revenue.sql open and its result below](images/query-files.png)
 
-Each connection has its own folder of query files (`~/.config/queryfolio/sqlfiles/<connection>/`). What you type
+Each connection has its own folder of query files (`~/.config/queryfolio/sqlfiles/<folder>/`, where `<folder>` is the
+connection's `folder_name`, or `<host>_<engine>_<schema>_<user>` when it has none). What you type
 is saved as you type; there is no save step. Because they are plain files, you can keep them in Git, open them in
 another editor, or grep them. The tabs you had open come back the next time you start the app.
 
@@ -73,7 +74,7 @@ Press Cmd+Enter to run the statement under the cursor. The editor completes tabl
 tables in the statement, and HISTORY keeps every statement you ran on the connection.
 
 Other programs can hand you a query. `queryfolio write` writes a file into the connection's folder and opens it,
-and `queryfolio open` opens existing files:
+and `queryfolio open` opens existing files. In this example the `shop` connection has `folder_name: shop`:
 
 ```shell
 queryfolio write shop monthly.sql "SELECT * FROM orders LIMIT 10;"
