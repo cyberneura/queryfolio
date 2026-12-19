@@ -244,11 +244,15 @@ pub fn read_all_history(history_dir: &Path) -> Result<Vec<(String, HistoryEntry)
 }
 
 /// Returns the history newest first. If search is given, filters by substring match
-/// on the SQL (case-insensitive).
+/// on the SQL (case-insensitive). If schema is given, keeps only the entries whose recorded
+/// database contains it (case-insensitive; entries without a database do not match), for the
+/// HISTORY pane's `db:<name>` (CYBERNEURA-DEV-1588). Both filter before the limit, so older
+/// matches are still found.
 pub fn list_history(
     history_dir: &Path,
     connection: &str,
     search: Option<&str>,
+    schema: Option<&str>,
     limit: usize,
 ) -> Result<Vec<HistoryEntry>, AppError> {
     let path = history_file(history_dir, connection)?;
@@ -256,6 +260,9 @@ pub fn list_history(
         return Ok(vec![]);
     }
     let needle = search
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let schema_needle = schema
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
     let reader = BufReader::new(fs::File::open(&path)?);
@@ -271,6 +278,15 @@ pub fn list_history(
         };
         if let Some(needle) = &needle {
             if !entry.sql.to_lowercase().contains(needle) {
+                continue;
+            }
+        }
+        if let Some(needle) = &schema_needle {
+            let matches = entry
+                .schema
+                .as_deref()
+                .is_some_and(|s| s.to_lowercase().contains(needle));
+            if !matches {
                 continue;
             }
         }
@@ -374,7 +390,7 @@ mod tests {
         manager.append(dir.path(), "conn", &entry("SELECT 3", true)).unwrap();
 
         // Returned newest first
-        let entries = list_history(dir.path(), "conn", None, 100).unwrap();
+        let entries = list_history(dir.path(), "conn", None, None, 100).unwrap();
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].sql, "SELECT 3");
         assert_eq!(entries[2].sql, "SELECT 1");
@@ -384,13 +400,13 @@ mod tests {
         assert_eq!(entries[0].row_count, Some(3));
 
         // limit truncates the list, keeping the entries from the front (the newest ones)
-        let entries = list_history(dir.path(), "conn", None, 2).unwrap();
+        let entries = list_history(dir.path(), "conn", None, None, 2).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].sql, "SELECT 3");
         assert_eq!(entries[1].sql, "SELECT 2");
 
         // Files are separated per connection
-        assert_eq!(list_history(dir.path(), "other", None, 100).unwrap().len(), 0);
+        assert_eq!(list_history(dir.path(), "other", None, None, 100).unwrap().len(), 0);
     }
 
     #[test]
@@ -409,20 +425,57 @@ mod tests {
             .unwrap();
 
         // Substring match (case-insensitive)
-        let entries = list_history(dir.path(), "conn", Some("USERS"), 100).unwrap();
+        let entries = list_history(dir.path(), "conn", Some("USERS"), None, 100).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].sql, "UPDATE users SET a = 1");
         assert_eq!(entries[1].sql, "SELECT * FROM users");
 
-        let entries = list_history(dir.path(), "conn", Some("orders"), 100).unwrap();
+        let entries = list_history(dir.path(), "conn", Some("orders"), None, 100).unwrap();
         assert_eq!(entries.len(), 1);
 
         // A whitespace-only search term matches everything
-        let entries = list_history(dir.path(), "conn", Some("  "), 100).unwrap();
+        let entries = list_history(dir.path(), "conn", Some("  "), None, 100).unwrap();
         assert_eq!(entries.len(), 3);
 
-        let entries = list_history(dir.path(), "conn", Some("no-match"), 100).unwrap();
+        let entries = list_history(dir.path(), "conn", Some("no-match"), None, 100).unwrap();
         assert_eq!(entries.len(), 0);
+    }
+
+    #[test]
+    fn test_list_schema_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = HistoryManager::default();
+        let on = |sql: &str, schema: Option<&str>| HistoryEntry {
+            schema: schema.map(String::from),
+            ..entry(sql, true)
+        };
+        for e in [
+            on("SELECT 1", Some("app")),
+            on("SELECT 2", Some("App_Staging")),
+            on("SELECT 3", None),
+            on("SELECT users", Some("other")),
+        ] {
+            manager.append(dir.path(), "conn", &e).unwrap();
+        }
+
+        // Case-insensitive substring of the recorded database; no database = no match
+        let sqls = |search: Option<&str>, schema: Option<&str>| {
+            list_history(dir.path(), "conn", search, schema, 100)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.sql)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sqls(None, Some("APP")), ["SELECT 2", "SELECT 1"]);
+        assert_eq!(sqls(None, Some("staging")), ["SELECT 2"]);
+        assert_eq!(sqls(None, Some("  ")).len(), 4);
+        // Combined with the SQL search
+        assert_eq!(sqls(Some("users"), Some("app")), Vec::<String>::new());
+        assert_eq!(sqls(Some("users"), Some("oth")), ["SELECT users"]);
+        // The filter runs before the limit
+        let limited = list_history(dir.path(), "conn", None, Some("app"), 1).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].sql, "SELECT 2");
     }
 
     #[test]
@@ -443,7 +496,7 @@ mod tests {
                 .unwrap();
         }
         // The 6th append exceeds the limit -> shrinks to the last 3 lines (4,5,6); the 7th makes it 4 lines
-        let entries = list_history(dir.path(), "conn", None, 100).unwrap();
+        let entries = list_history(dir.path(), "conn", None, None, 100).unwrap();
         let sqls: Vec<&str> = entries.iter().map(|e| e.sql.as_str()).collect();
         assert_eq!(sqls, vec!["SELECT 7", "SELECT 6", "SELECT 5", "SELECT 4"]);
 
@@ -469,7 +522,7 @@ mod tests {
                 .unwrap();
         }
         // 4 + 2 = 6 lines -> exceeds 5, so it is rotated down to 3 lines
-        let entries = list_history(dir.path(), "conn", None, 100).unwrap();
+        let entries = list_history(dir.path(), "conn", None, None, 100).unwrap();
         let sqls: Vec<&str> = entries.iter().map(|e| e.sql.as_str()).collect();
         assert_eq!(sqls, vec!["B2", "B1", "A4"]);
     }
@@ -487,7 +540,7 @@ mod tests {
         drop(file);
         manager.append(dir.path(), "conn", &entry("SELECT 2", true)).unwrap();
 
-        let entries = list_history(dir.path(), "conn", None, 100).unwrap();
+        let entries = list_history(dir.path(), "conn", None, None, 100).unwrap();
         let sqls: Vec<&str> = entries.iter().map(|e| e.sql.as_str()).collect();
         assert_eq!(sqls, vec!["SELECT 2", "SELECT 1"]);
     }
@@ -533,7 +586,7 @@ mod tests {
         assert!(manager
             .append(dir.path(), "../evil", &entry("SELECT 1", true))
             .is_err());
-        assert!(list_history(dir.path(), "a/b", None, 10).is_err());
-        assert!(list_history(dir.path(), ".hidden", None, 10).is_err());
+        assert!(list_history(dir.path(), "a/b", None, None, 10).is_err());
+        assert!(list_history(dir.path(), ".hidden", None, None, 10).is_err());
     }
 }
