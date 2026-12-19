@@ -260,11 +260,13 @@ export const runLogToFile = (
   });
 
 /// Returns the query execution history, newest first. search is a substring match on SQL (case-insensitive).
+/// `schema` keeps entries whose recorded database contains it (case-insensitive)
 export const listQueryHistory = (
   connection: string,
   search?: string,
   limit?: number,
-) => invoke<QueryHistoryEntry[]>("list_query_history", { connection, search, limit });
+  schema?: string,
+) => invoke<QueryHistoryEntry[]>("list_query_history", { connection, search, schema, limit });
 
 /// One row of the FILES pane (corresponds to query_files::QueryFileEntry in the backend)
 export interface QueryFileEntry {
