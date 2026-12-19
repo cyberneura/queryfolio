@@ -363,6 +363,205 @@ pub async fn list_databases(client: &redis::Client) -> Result<Vec<String>, AppEr
     Ok(database_names(count))
 }
 
+/// The KEYS pane (CYBERNEURA-DEV-1587): one page of keys read with SCAN, with their type and TTL.
+///
+/// Only SCAN / TYPE / TTL are sent (all in READONLY_COMMANDS), so it works with Writable off
+/// and never changes the database. `KEYS` is not used: it blocks the server for the whole keyspace.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RedisKeyInfo {
+    /// The key for display (invalid UTF-8 replaced with U+FFFD)
+    pub key: String,
+    /// The key as one argument of an editor line: `parse_command_line` reads it back as the
+    /// same bytes, quoted and escaped when needed (binary keys included)
+    pub arg: String,
+    /// The TYPE reply (string / hash / list / set / zset / stream, or a module type)
+    #[serde(rename = "type")]
+    pub key_type: String,
+    /// Seconds to live; None for a key without expiry
+    pub ttl: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RedisKeyPage {
+    pub keys: Vec<RedisKeyInfo>,
+    /// Where the next page starts; "0" when the whole keyspace has been read
+    pub cursor: String,
+}
+
+/// COUNT hint of each SCAN call (how many slots the server looks at, not how many keys match)
+const SCAN_COUNT: usize = 1000;
+/// A page stops once it has this many keys (it can end a little above: the keys of the last
+/// SCAN call are all kept, since the cursor has already moved past them)
+const SCAN_PAGE_KEYS: usize = 1000;
+/// A page also stops after this many SCAN calls, so a pattern that matches almost nothing in a
+/// large database returns (with the cursor to continue from) instead of walking it all at once
+const SCAN_MAX_CALLS: usize = 20;
+/// The whole page (SCAN calls + the TYPE / TTL pipeline) must finish within this
+const SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Reads one page of keys matching `pattern` (empty = `*`) from `cursor` ("0" = the start).
+pub async fn scan_keys(
+    client: &redis::Client,
+    cursor: &str,
+    pattern: &str,
+) -> Result<RedisKeyPage, AppError> {
+    let cursor = cursor.trim();
+    if cursor.is_empty() || cursor.parse::<u64>().is_err() {
+        return Err(AppError::Redis(format!("Invalid SCAN cursor: {cursor}")));
+    }
+    // Only an empty pattern means "everything": spaces are part of a MATCH pattern (a key can
+    // end with one), so the pattern is sent as typed
+    let pattern = if pattern.is_empty() { "*" } else { pattern };
+    let work = async {
+        let mut conn = open_connection(client).await?;
+        let (next, keys) = collect_scan_page(cursor, |cur| {
+            let mut conn = conn.clone();
+            async move {
+                let mut cmd = redis::cmd("SCAN");
+                cmd.arg(&cur)
+                    .arg("MATCH")
+                    .arg(pattern)
+                    .arg("COUNT")
+                    .arg(SCAN_COUNT);
+                let reply: (String, Vec<Vec<u8>>) = cmd.query_async(&mut conn).await?;
+                Ok(reply)
+            }
+        })
+        .await?;
+        if keys.is_empty() {
+            return Ok(RedisKeyPage {
+                keys: vec![],
+                cursor: next,
+            });
+        }
+        let mut pipe = redis::pipe();
+        for key in &keys {
+            pipe.cmd("TYPE").arg(key).cmd("TTL").arg(key);
+        }
+        // ignore_errors: with per-key ACLs, TYPE / TTL of one key can be refused (NOPERM); that
+        // must leave that key out, not fail the whole page
+        let replies: Vec<redis::RedisResult<redis::Value>> =
+            pipe.ignore_errors().query_async(&mut conn).await?;
+        let replies = replies.into_iter().map(Result::ok).collect();
+        Ok(RedisKeyPage {
+            keys: key_infos(keys, replies)?,
+            cursor: next,
+        })
+    };
+    match tokio::time::timeout(SCAN_TIMEOUT, work).await {
+        Ok(page) => page,
+        Err(_) => Err(AppError::Redis(format!(
+            "Listing keys did not finish within {}s",
+            SCAN_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+/// Calls `scan(cursor)` (one SCAN; returns the next cursor and the keys) until the keyspace is
+/// done, the page is full or SCAN_MAX_CALLS is reached. SCAN may return a key more than once;
+/// the page keeps the first.
+async fn collect_scan_page<F, Fut>(
+    start: &str,
+    mut scan: F,
+) -> Result<(String, Vec<Vec<u8>>), AppError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(String, Vec<Vec<u8>>), AppError>>,
+{
+    let mut cursor = start.to_string();
+    let mut keys = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..SCAN_MAX_CALLS {
+        let (next, batch) = scan(cursor).await?;
+        for key in batch {
+            if seen.insert(key.clone()) {
+                keys.push(key);
+            }
+        }
+        cursor = next;
+        if cursor == "0" || keys.len() >= SCAN_PAGE_KEYS {
+            break;
+        }
+    }
+    Ok((cursor, keys))
+}
+
+/// Pairs the keys with the TYPE / TTL replies of the pipeline (two per key, in order; None =
+/// the server refused that command, e.g. NOPERM). Left out: a key deleted between SCAN and
+/// TYPE / TTL ("none" or TTL -2) and a key whose TYPE or TTL was refused.
+fn key_infos(
+    keys: Vec<Vec<u8>>,
+    replies: Vec<Option<redis::Value>>,
+) -> Result<Vec<RedisKeyInfo>, AppError> {
+    if replies.len() != keys.len() * 2 {
+        return Err(AppError::Redis(format!(
+            "Expected {} TYPE / TTL replies, got {}",
+            keys.len() * 2,
+            replies.len()
+        )));
+    }
+    let mut replies = replies.into_iter();
+    let mut infos = Vec::with_capacity(keys.len());
+    for key in keys {
+        let (Some(type_reply), Some(ttl_reply)) = (replies.next(), replies.next()) else {
+            break;
+        };
+        let (Some(type_reply), Some(ttl_reply)) = (type_reply, ttl_reply) else {
+            continue;
+        };
+        let key_type: String =
+            redis::from_redis_value(type_reply).map_err(|e| AppError::Redis(e.to_string()))?;
+        let ttl: i64 =
+            redis::from_redis_value(ttl_reply).map_err(|e| AppError::Redis(e.to_string()))?;
+        if key_type == "none" || ttl == -2 {
+            continue;
+        }
+        infos.push(RedisKeyInfo {
+            key: String::from_utf8_lossy(&key).into_owned(),
+            arg: quote_arg(&key),
+            key_type,
+            ttl: (ttl >= 0).then_some(ttl),
+        });
+    }
+    Ok(infos)
+}
+
+/// Writes `bytes` as one argument that `parse_command_line` reads back unchanged: bare when it
+/// is printable ASCII without a leading quote, otherwise in double quotes with `\\`, `\"`,
+/// `\n` / `\r` / `\t` and `\xHH` for other control characters and bytes that are not UTF-8.
+/// Anything outside printable ASCII is quoted because the editor trims the line before running
+/// it, and JavaScript's trim also strips characters Rust does not call whitespace (U+FEFF): a
+/// bare key ending in one would lose it. Inside quotes the closing `"` protects it.
+fn quote_arg(bytes: &[u8]) -> String {
+    let bare = !bytes.is_empty()
+        && bytes.iter().all(|b| b.is_ascii_graphic())
+        && !matches!(bytes[0], b'"' | b'\'');
+    if bare {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut out = String::from("\"");
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x80 && c.is_control() => {
+                    out.push_str(&format!("\\x{:02x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Builds the target address. If `tls` is true, uses TLS (equivalent to `rediss://`).
 ///
 /// `insecure` is always false. Setting it to true would accept any valid certificate issued
@@ -774,6 +973,148 @@ mod tests {
         assert_eq!(parse_command_line("").unwrap(), Vec::<Vec<u8>>::new());
         // Multibyte characters stay as UTF-8
         assert_eq!(parsed("GET キー"), vec!["GET", "キー"]);
+    }
+
+    #[test]
+    fn test_quote_arg_round_trips() {
+        let keys: Vec<Vec<u8>> = vec![
+            b"user:1".to_vec(),
+            b"has space".to_vec(),
+            b"\"quoted\"".to_vec(),
+            b"'single".to_vec(),
+            b"mid\"quote".to_vec(),
+            b"back\\slash and space".to_vec(),
+            b"line\nbreak\ttab\rcr".to_vec(),
+            b"ctl\x01\x7f".to_vec(),
+            b"\xff\xfebinary".to_vec(),
+            "日本語 キー".as_bytes().to_vec(),
+            "全角\u{3000}空白".as_bytes().to_vec(),
+            "bom\u{feff}".as_bytes().to_vec(),
+            "キー".as_bytes().to_vec(),
+            b"".to_vec(),
+        ];
+        for key in keys {
+            let arg = quote_arg(&key);
+            let line = format!("GET {arg}");
+            let parsed = parse_command_line(&line).unwrap();
+            assert_eq!(parsed.len(), 2, "{arg}");
+            assert_eq!(parsed[1], key, "{arg}");
+            assert!(!arg.contains('\n'), "{arg}");
+        }
+        // plain keys stay bare
+        assert_eq!(quote_arg(b"session:abc"), "session:abc");
+        assert_eq!(quote_arg(b"a b"), "\"a b\"");
+        assert_eq!(quote_arg(b"\xff"), "\"\\xff\"");
+        // Outside printable ASCII the key is quoted, so trimming the line cannot eat a U+FEFF
+        assert_eq!(quote_arg("bom\u{feff}".as_bytes()), "\"bom\u{feff}\"");
+        assert_eq!(quote_arg("キー".as_bytes()), "\"キー\"");
+    }
+
+    #[test]
+    fn test_key_infos() {
+        use redis::Value;
+        let keys = vec![b"a".to_vec(), b"gone".to_vec(), b"c".to_vec()];
+        let replies = vec![
+            Some(Value::SimpleString("string".into())),
+            Some(Value::Int(-1)),
+            Some(Value::SimpleString("none".into())),
+            Some(Value::Int(-2)),
+            Some(Value::SimpleString("hash".into())),
+            Some(Value::Int(42)),
+        ];
+        let infos = key_infos(keys, replies).unwrap();
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].key, "a");
+        assert_eq!(infos[0].key_type, "string");
+        assert_eq!(infos[0].ttl, None);
+        assert_eq!(infos[1].key, "c");
+        assert_eq!(infos[1].ttl, Some(42));
+        // Deleted between TYPE and TTL (TTL -2), or refused (NOPERM): left out, the rest kept
+        let keys = vec![b"late".to_vec(), b"secret".to_vec(), b"ok".to_vec()];
+        let replies = vec![
+            Some(Value::SimpleString("string".into())),
+            Some(Value::Int(-2)),
+            None,
+            None,
+            Some(Value::SimpleString("set".into())),
+            Some(Value::Int(-1)),
+        ];
+        let infos = key_infos(keys, replies).unwrap();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].key, "ok");
+        // A reply count that does not match is an error, not a silent mismatch
+        assert!(key_infos(vec![b"a".to_vec()], vec![Some(Value::Int(1))]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_collect_scan_page() {
+        use std::sync::Mutex;
+        // A fake keyspace: cursor -> (next cursor, keys)
+        let fake = |pages: Vec<(&'static str, &'static str, Vec<&'static str>)>| {
+            let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+            let log = calls.clone();
+            let scan = move |cur: String| {
+                log.lock().unwrap().push(cur.clone());
+                let (_, next, keys) = pages
+                    .iter()
+                    .find(|(c, _, _)| *c == cur)
+                    .cloned()
+                    .expect("unknown cursor");
+                async move {
+                    Ok((
+                        next.to_string(),
+                        keys.into_iter().map(|k| k.as_bytes().to_vec()).collect(),
+                    ))
+                }
+            };
+            (scan, calls)
+        };
+
+        // Follows the cursor to the end, dropping duplicates, including empty batches
+        let (scan, calls) = fake(vec![
+            ("0", "7", vec!["a", "b"]),
+            ("7", "3", vec![]),
+            ("3", "0", vec!["b", "c"]),
+        ]);
+        let (cursor, keys) = collect_scan_page("0", scan).await.unwrap();
+        assert_eq!(cursor, "0");
+        assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+        assert_eq!(*calls.lock().unwrap(), ["0", "7", "3"]);
+
+        // Continues from a given cursor
+        let (scan, _) = fake(vec![("7", "0", vec!["z"])]);
+        let (cursor, keys) = collect_scan_page("7", scan).await.unwrap();
+        assert_eq!((cursor.as_str(), keys.len()), ("0", 1));
+
+        // Stops after SCAN_MAX_CALLS and returns the cursor to continue from
+        let calls = Arc::new(Mutex::new(0usize));
+        let counter = calls.clone();
+        let endless = move |cur: String| {
+            *counter.lock().unwrap() += 1;
+            let next = (cur.parse::<u64>().unwrap() + 1).to_string();
+            async move { Ok((next, Vec::new())) }
+        };
+        let (cursor, keys) = collect_scan_page("0", endless).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), SCAN_MAX_CALLS);
+        assert_eq!(cursor, SCAN_MAX_CALLS.to_string());
+        assert!(keys.is_empty());
+
+        // Stops once the page is full, keeping the whole last batch
+        let big = move |cur: String| {
+            let base = cur.parse::<usize>().unwrap();
+            let keys: Vec<Vec<u8>> = (0..600)
+                .map(|i| format!("k{}", base + i).into_bytes())
+                .collect();
+            async move { Ok(((base + 600).to_string(), keys)) }
+        };
+        let (cursor, keys) = collect_scan_page("0", big).await.unwrap();
+        assert_eq!(keys.len(), 1200);
+        assert_eq!(cursor, "1200");
+
+        // An error from SCAN is returned
+        let failing =
+            |_: String| async { Err::<(String, Vec<Vec<u8>>), _>(AppError::Redis("boom".into())) };
+        assert!(collect_scan_page("0", failing).await.is_err());
     }
 
     /// The database number list is a 0-based sequence (CYBERNEURA-DEV-408).

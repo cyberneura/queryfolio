@@ -74,6 +74,9 @@ string unless **raw** is checked.
 - **TABLES** pane: tables and columns; click a name to insert it. Right-click a table for **Show
   definition** (indexes, foreign keys, `CREATE` statement; not SQL Server) and **Dump** (MySQL /
   PostgreSQL).
+- On Redis the pane is **KEYS**: keys read with `SCAN` (a page at a time, **Load more** for the rest) with
+  their type and TTL, filtered by a `MATCH` pattern (Enter to apply). Click a key to insert a read command
+  for it (`GET` / `HGETALL` / `LRANGE` …); it is not run. Works with Writable off.
 - `\l` databases, `\dt` tables, `\dv` views, `\d users` columns, `\d+ users` definition.
 - **Explain** shows the plan of the statement at the cursor, as a tree on PostgreSQL and MySQL. On
   PostgreSQL it uses `ANALYZE`, so the `SELECT` really runs.
