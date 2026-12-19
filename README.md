@@ -11,7 +11,26 @@ UI rather than left as dead buttons.
 
 https://github.com/user-attachments/assets/90439816-49c8-4ebd-a068-b102cfe9c7aa
 
-![Queryfolio screenshot](docs/screenshot.png)
+![Running a query with a parameter, following a foreign key and opening a row as a list](docs/images/demo.gif)
+
+## What it can do
+
+**[See every feature with screenshots →](docs/features.md)**
+
+- **Eight kinds of databases in one app.** MySQL, PostgreSQL, SQLite, DuckDB and SQL Server in the SQL editor;
+  Redis, Elasticsearch and DynamoDB with their own editors. Connections live in one YAML file, and passwords can
+  come from 1Password.
+- **Writing is off until you turn it on.** Every launch starts in Read-only. `DROP`, `TRUNCATE` and `UPDATE` /
+  `DELETE` without `WHERE` need a per-connection setting, and `SELECT`s get an automatic `LIMIT`.
+- **Queries are plain .sql files**, one folder per connection, saved as you type. `queryfolio write` / `open` let
+  other tools hand you a query.
+- **`:name` parameters** filled from `-- @set` lines or asked for in a dialog.
+- **Manual transactions.** Switch to Manual, run your changes, then Commit or Rollback.
+- **Change rows in the grid** (edit, delete, duplicate), see the SQL first, and submit it in one transaction.
+- **Follow a foreign key** from a cell, and **see one row as a list**.
+- **Copy as a Markdown table or SQL `INSERT`** statements.
+- **Run and Log.** Mark a query with `-- 📝` and its result is written back into the file, so an AI agent can read it.
+- **Claude Code or Codex in the chat pane** (off until you set it up), and OpenAI-based SQL help.
 
 ## Who it's for / goal
 
