@@ -1579,6 +1579,36 @@ async fn list_tables(
     Ok(tables)
 }
 
+/// One page of the Redis KEYS pane (CYBERNEURA-DEV-1587): keys matching `pattern` from
+/// `cursor` ("0" = the start), with type and TTL. Reads the database the connection is on now
+/// (the pool follows the database switch). Not cached: keys come and go.
+#[tauri::command]
+async fn scan_redis_keys(
+    state: tauri::State<'_, AppState>,
+    connection: String,
+    cursor: String,
+    pattern: String,
+) -> Result<engines::redis::RedisKeyPage, AppError> {
+    let server = state.find_server(&connection).await?;
+    state
+        .db
+        .with_pool(&server, db::PasswordRetry::Idempotent, |pool| {
+            let cursor = cursor.clone();
+            let pattern = pattern.clone();
+            async move {
+                match pool {
+                    DbPool::Redis(client) => {
+                        engines::redis::scan_keys(&client, &cursor, &pattern).await
+                    }
+                    _ => Err(AppError::Config(
+                        "The key browser is only available for Redis connections".into(),
+                    )),
+                }
+            }
+        })
+        .await
+}
+
 /// Returns the list of columns of a table (with cache. For lazy loading when expanding the tree).
 /// For table, pass the qualified_name returned by list_tables.
 #[tauri::command]
@@ -3463,6 +3493,7 @@ pub fn run() {
             get_active_schema,
             disconnect,
             list_tables,
+            scan_redis_keys,
             list_columns,
             get_schema_map,
             get_primary_keys,

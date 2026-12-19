@@ -20,6 +20,7 @@
   import FilesPane from "$lib/components/FilesPane.svelte";
   import HistoryPane from "$lib/components/HistoryPane.svelte";
   import TablesPane from "$lib/components/TablesPane.svelte";
+  import RedisKeysPane from "$lib/components/RedisKeysPane.svelte";
   import SqlEditor from "$lib/components/SqlEditor.svelte";
   import EditorTabs from "$lib/components/EditorTabs.svelte";
   import ReplaceMultilinePane from "$lib/components/ReplaceMultilinePane.svelte";
@@ -674,7 +675,8 @@
     if (
       leftPaneTab === "tables" &&
       selectedCapabilities &&
-      !selectedCapabilities.supports_tables
+      !selectedCapabilities.supports_tables &&
+      !selectedCapabilities.supports_key_browser
     ) {
       leftPaneTab = "files";
     }
@@ -941,6 +943,16 @@
           }}
           onShowTables={() => {
             leftPaneTab = "tables";
+          }}
+        />
+      {:else if selectedCapabilities?.supports_key_browser}
+        <!-- Redis: the TABLES slot is the key browser (CYBERNEURA-DEV-1587) -->
+        <RedisKeysPane
+          onShowFiles={() => {
+            leftPaneTab = "files";
+          }}
+          onShowHistory={() => {
+            leftPaneTab = "history";
           }}
         />
       {:else}

@@ -58,6 +58,8 @@ pub struct EngineCapabilities {
     /// it, Commit / Rollback; CYBERNEURA-DEV-1398, db::supports_manual_transaction). Only the
     /// pooled sqlx engines: SQL Server / DuckDB already keep one connection
     pub supports_manual_transaction: bool,
+    /// The TABLES slot shows a key browser instead (Redis: SCAN + type + TTL, CYBERNEURA-DEV-1587)
+    pub supports_key_browser: bool,
 }
 
 /// Common capabilities of the SQL engines (mysql / postgres / sqlite).
@@ -75,6 +77,7 @@ const SQL_CAPABILITIES: EngineCapabilities = EngineCapabilities {
     supports_process_list: false,
     supports_table_definition: true,
     supports_manual_transaction: true,
+    supports_key_browser: false,
 };
 
 /// MySQL / PostgreSQL additionally have a dump tool (mysqldump / pg_dump) and a process list
@@ -100,6 +103,7 @@ const REDIS_CAPABILITIES: EngineCapabilities = EngineCapabilities {
     supports_process_list: false,
     supports_table_definition: false,
     supports_manual_transaction: false,
+    supports_key_browser: true,
 };
 
 /// Elasticsearch works with Kibana Console-style request blocks in the editor, and the
@@ -118,6 +122,7 @@ const ELASTICSEARCH_CAPABILITIES: EngineCapabilities = EngineCapabilities {
     supports_process_list: false,
     supports_table_definition: false,
     supports_manual_transaction: false,
+    supports_key_browser: false,
 };
 
 /// DuckDB is a SQL engine, but the path that applies cell edits (run_statements) assumes
@@ -200,6 +205,7 @@ mod tests {
         assert_eq!(sql.editor_language, "sql");
         assert_eq!(sql.file_extension, "sql");
         assert!(sql.supports_tables);
+        assert!(!sql.supports_key_browser);
         assert!(sql.tables_need_schema);
         assert!(capabilities_for_name("postgres").tables_need_schema);
         assert!(capabilities_for_name("mssql").tables_need_schema);
@@ -251,6 +257,7 @@ mod tests {
         // Aliases get the same capabilities
         assert!(capabilities_for_name("valkey").supports_schemas);
         assert!(!redis.supports_tables);
+        assert!(redis.supports_key_browser);
         assert!(!redis.supports_explain);
         assert!(!redis.supports_format);
         assert!(!redis.supports_editable_cells);

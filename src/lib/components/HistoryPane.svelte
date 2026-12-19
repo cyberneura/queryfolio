@@ -11,6 +11,9 @@
 
   let { onShowFiles, onShowTables }: Props = $props();
 
+  /// Redis shows its key browser in the TABLES slot (CYBERNEURA-DEV-1587)
+  const keysTab = $derived(appStore.selectedCapabilities?.supports_key_browser === true);
+
   /// Debounce time for incremental search
   const SEARCH_DEBOUNCE_MS = 250;
   /// Number of history entries fetched at once
@@ -84,15 +87,15 @@
       FILES
     </button>
     <span class="text-xs font-semibold tracking-wide text-zinc-400">HISTORY</span>
-    <!-- Engines with no table concept (redis etc.) do not show TABLES -->
-    {#if appStore.selectedCapabilities?.supports_tables ?? true}
+    <!-- Engines with no table concept do not show TABLES (redis shows KEYS instead) -->
+    {#if keysTab || (appStore.selectedCapabilities?.supports_tables ?? true)}
       <button
         class="text-xs font-semibold tracking-wide text-zinc-600 hover:text-zinc-300"
-        title={appStore.tablesPaneListsSchemas ? "Show schemas" : "Show tables"}
+        title={keysTab ? "Show keys" : appStore.tablesPaneListsSchemas ? "Show schemas" : "Show tables"}
         data-annotate="tab-tables"
         onclick={onShowTables}
       >
-        {appStore.tablesPaneListsSchemas ? "SCHEMAS" : "TABLES"}
+        {keysTab ? "KEYS" : appStore.tablesPaneListsSchemas ? "SCHEMAS" : "TABLES"}
       </button>
     {/if}
     <button
