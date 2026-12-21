@@ -585,13 +585,15 @@ fn qualified_name(schema: &str, name: &str) -> String {
     }
 }
 
-/// Splits a qualified name (schema.table or table) into (schema, table).
-/// An unqualified name is treated as being in the default schema, main.
-fn split_qualified(table: &str) -> (String, String) {
-    match table.split_once('.') {
-        Some((schema, name)) => (schema.to_string(), name.to_string()),
-        None => ("main".to_string(), table.to_string()),
-    }
+/// Splits a table name (`schema.table` or `table`, parts possibly quoted as the TABLES pane
+/// shows them: `"Order Details"`) into (schema, table). An unqualified name is treated as
+/// being in the default schema, main.
+fn split_qualified(table: &str) -> Result<(String, String), AppError> {
+    let r = crate::meta_commands::parse_table_ref(Engine::DuckDb, table)?;
+    Ok((
+        r.schema.map_or_else(|| "main".to_string(), |s| s.text),
+        r.table.text,
+    ))
 }
 
 /// List of tables / views (for the TABLES pane of the schema browser).
@@ -616,7 +618,13 @@ pub async fn fetch_tables(handle: &DuckDbHandle) -> Result<Vec<TableInfo>, AppEr
                 "table"
             };
             TableInfo {
-                qualified_name: qualified_name(&schema, &name),
+                // The TABLES pane's name quotes what is not a plain identifier (the completion
+                // map below keeps the bare spelling)
+                qualified_name: crate::schema_info::table_info_name(
+                    Engine::DuckDb,
+                    (schema != "main").then_some(schema.as_str()),
+                    &name,
+                ),
                 name,
                 schema: Some(schema),
                 kind: kind.to_string(),
@@ -630,7 +638,7 @@ pub async fn fetch_columns(
     handle: &DuckDbHandle,
     table: &str,
 ) -> Result<Vec<ColumnInfo>, AppError> {
-    let (schema, name) = split_qualified(table);
+    let (schema, name) = split_qualified(table)?;
     let rows = query_rows(
         handle,
         "SELECT column_name, data_type, is_nullable \
@@ -663,7 +671,7 @@ pub async fn fetch_primary_keys(
     handle: &DuckDbHandle,
     table: &str,
 ) -> Result<Vec<String>, AppError> {
-    let (schema, name) = split_qualified(table);
+    let (schema, name) = split_qualified(table)?;
     let rows = query_rows(
         handle,
         "SELECT unnest(constraint_column_names) \
@@ -1527,5 +1535,56 @@ mod tests {
         assert!(map.contains_key("users"));
         assert!(map.contains_key("user_names"));
         assert_eq!(map["users"].len(), 5);
+    }
+
+    /// Names that are not simple identifiers (CYBERNEURA-DEV-1586): the TABLES pane quotes
+    /// them, and the quoted form works for the column / key lookups, `\d` and `\d+` (also
+    /// through the agent guard, which refuses PRAGMA statements)
+    #[tokio::test]
+    async fn test_unusual_table_names() {
+        let (_dir, handle) = test_handle().await;
+        for sql in [
+            "CREATE TABLE \"Order Details\" (id INTEGER PRIMARY KEY, \"it's\" TEXT)",
+            "CREATE SCHEMA raw",
+            "CREATE TABLE raw.\"顧客 一覧\" (code VARCHAR PRIMARY KEY)",
+        ] {
+            run(&handle, sql, 100, None, ReadonlyGuard::Off, false)
+                .await
+                .unwrap();
+        }
+        let tables = fetch_tables(&handle).await.unwrap();
+        let names: Vec<&str> = tables.iter().map(|t| t.qualified_name.as_str()).collect();
+        assert!(names.contains(&"\"Order Details\""), "{names:?}");
+        assert!(names.contains(&"raw.\"顧客 一覧\""), "{names:?}");
+        for name in ["\"Order Details\"", "raw.\"顧客 一覧\""] {
+            assert!(
+                !fetch_columns(&handle, name).await.unwrap().is_empty(),
+                "{name}"
+            );
+            assert_eq!(
+                fetch_primary_keys(&handle, name).await.unwrap().len(),
+                1,
+                "{name}"
+            );
+        }
+        for guard in [ReadonlyGuard::Switch, ReadonlyGuard::Agent] {
+            let result = run(&handle, "\\d \"Order Details\"", 100, None, guard, false)
+                .await
+                .unwrap();
+            let columns: Vec<&str> = result.rows.iter().map(|r| r[1].as_str().unwrap()).collect();
+            assert_eq!(columns, vec!["id", "it's"]);
+            let result = run(
+                &handle,
+                "\\d+ \"raw\".\"顧客 一覧\"",
+                100,
+                None,
+                guard,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.rows[0][0], serde_json::json!("table"));
+            assert_eq!(result.rows[0][1], serde_json::json!("顧客 一覧"));
+        }
     }
 }

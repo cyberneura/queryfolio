@@ -1155,12 +1155,14 @@ async fn cancel_ai_chat(
 fn list_query_history(
     connection: String,
     search: Option<String>,
+    schema: Option<String>,
     limit: Option<usize>,
 ) -> Result<Vec<history::HistoryEntry>, AppError> {
     history::list_history(
         &history::default_history_dir()?,
         &connection,
         search.as_deref(),
+        schema.as_deref(),
         limit.unwrap_or(history::DEFAULT_LIST_LIMIT),
     )
 }
@@ -1643,6 +1645,36 @@ async fn list_tables(
         .put_tables(&connection, &schema_key, &tables)
         .await;
     Ok(tables)
+}
+
+/// One page of the Redis KEYS pane (CYBERNEURA-DEV-1587): keys matching `pattern` from
+/// `cursor` ("0" = the start), with type and TTL. Reads the database the connection is on now
+/// (the pool follows the database switch). Not cached: keys come and go.
+#[tauri::command]
+async fn scan_redis_keys(
+    state: tauri::State<'_, AppState>,
+    connection: String,
+    cursor: String,
+    pattern: String,
+) -> Result<engines::redis::RedisKeyPage, AppError> {
+    let server = state.find_server(&connection).await?;
+    state
+        .db
+        .with_pool(&server, db::PasswordRetry::Idempotent, |pool| {
+            let cursor = cursor.clone();
+            let pattern = pattern.clone();
+            async move {
+                match pool {
+                    DbPool::Redis(client) => {
+                        engines::redis::scan_keys(&client, &cursor, &pattern).await
+                    }
+                    _ => Err(AppError::Config(
+                        "The key browser is only available for Redis connections".into(),
+                    )),
+                }
+            }
+        })
+        .await
 }
 
 /// Returns the list of columns of a table (with cache. For lazy loading when expanding the tree).
@@ -3530,6 +3562,7 @@ pub fn run() {
             get_active_schema,
             disconnect,
             list_tables,
+            scan_redis_keys,
             list_columns,
             get_schema_map,
             get_primary_keys,

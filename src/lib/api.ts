@@ -36,6 +36,8 @@ export interface EngineCapabilities {
   supports_process_list: boolean;
   /// Manual transactions (Auto / Manual in the editor toolbar; mysql / postgres / sqlite)
   supports_manual_transaction: boolean;
+  /// The TABLES slot is a key browser instead (KEYS; redis, CYBERNEURA-DEV-1587)
+  supports_key_browser: boolean;
   /// Whether `\d+ <table>` (indexes, foreign keys, CREATE statement) is supported
   supports_table_definition: boolean;
 }
@@ -260,11 +262,13 @@ export const runLogToFile = (
   });
 
 /// Returns the query execution history, newest first. search is a substring match on SQL (case-insensitive).
+/// `schema` keeps entries whose recorded database contains it (case-insensitive)
 export const listQueryHistory = (
   connection: string,
   search?: string,
   limit?: number,
-) => invoke<QueryHistoryEntry[]>("list_query_history", { connection, search, limit });
+  schema?: string,
+) => invoke<QueryHistoryEntry[]>("list_query_history", { connection, search, schema, limit });
 
 /// One row of the FILES pane (corresponds to query_files::QueryFileEntry in the backend)
 export interface QueryFileEntry {
@@ -396,6 +400,29 @@ export const disconnect = (connection: string) =>
 /// Returns the list of tables / views. refresh = true discards the cache and re-fetches.
 export const listTables = (connection: string, refresh?: boolean) =>
   invoke<TableInfo[]>("list_tables", { connection, refresh });
+
+/// One key of the Redis KEYS pane (CYBERNEURA-DEV-1587)
+export interface RedisKeyInfo {
+  /// The key for display (invalid UTF-8 replaced)
+  key: string;
+  /// The key as one argument of an editor line (quoted / escaped when needed)
+  arg: string;
+  /// TYPE reply: string / hash / list / set / zset / stream, or a module type
+  type: string;
+  /// Seconds to live; null = no expiry
+  ttl: number | null;
+}
+
+export interface RedisKeyPage {
+  keys: RedisKeyInfo[];
+  /// Where the next page starts; "0" = everything has been read
+  cursor: string;
+}
+
+/// One page of keys matching pattern (SCAN MATCH) from cursor ("0" = the start), on the
+/// connection's current database. Sends only SCAN / TYPE / TTL (works with Writable off)
+export const scanRedisKeys = (connection: string, cursor: string, pattern: string) =>
+  invoke<RedisKeyPage>("scan_redis_keys", { connection, cursor, pattern });
 
 /// Returns the column list of a table. Pass TableInfo.qualified_name as table.
 export const listColumns = (connection: string, table: string) =>

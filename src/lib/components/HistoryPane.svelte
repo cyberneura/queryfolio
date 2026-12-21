@@ -2,6 +2,13 @@
   import * as api from "$lib/api";
   import type { QueryHistoryEntry } from "$lib/api";
   import appStore from "$lib/stores/app.svelte";
+  import { toast } from "svelte-sonner";
+  import {
+    databaseLabel,
+    formatElapsed,
+    parseHistorySearch,
+    ranOnOtherDatabase,
+  } from "$lib/historyView";
 
   interface Props {
     /// Switch to the FILES / TABLES tab (+page.svelte owns the tab state)
@@ -11,6 +18,9 @@
 
   let { onShowFiles, onShowTables }: Props = $props();
 
+  /// Redis shows its key browser in the TABLES slot (CYBERNEURA-DEV-1587)
+  const keysTab = $derived(appStore.selectedCapabilities?.supports_key_browser === true);
+
   /// Debounce time for incremental search
   const SEARCH_DEBOUNCE_MS = 250;
   /// Number of history entries fetched at once
@@ -18,28 +28,43 @@
 
   let search = $state("");
   let entries = $state<QueryHistoryEntry[]>([]);
+  /// The connection `entries` belong to. Rows are shown (and inserted) only while it is the
+  /// selected one, so the previous connection's rows cannot be clicked during the debounce
+  let entriesConnection = $state<string | null>(null);
+  /// Numbers each load so a late response cannot replace a newer one
+  let loadSeq = 0;
   let loading = $state(false);
   let loadError = $state<string | null>(null);
 
   const load = async (connection: string | null, searchText: string) => {
+    const seq = ++loadSeq;
     if (!connection) {
       entries = [];
+      entriesConnection = null;
       loadError = null;
       return;
     }
     loading = true;
     try {
-      entries = await api.listQueryHistory(
+      // `db:<name>` in the search box filters by the database the statement ran on
+      const query = parseHistorySearch(searchText);
+      const result = await api.listQueryHistory(
         connection,
-        searchText || undefined,
+        query.text || undefined,
         FETCH_LIMIT,
+        query.db ?? undefined,
       );
+      if (seq !== loadSeq) return;
+      entries = result;
+      entriesConnection = connection;
       loadError = null;
     } catch (e) {
+      if (seq !== loadSeq) return;
       loadError = typeof e === "string" ? e : String(e);
       entries = [];
+      entriesConnection = connection;
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   };
 
@@ -71,6 +96,26 @@
 
   /// Return the first line of the SQL for list display
   const firstLine = (sql: string): string => sql.trimStart().split("\n")[0];
+
+  /// Rows of the selected connection only (see entriesConnection)
+  const shownEntries = $derived(
+    entriesConnection === appStore.selectedConnection ? entries : [],
+  );
+
+  /// Engine of the selected connection (as written in the config), for databaseLabel
+  const selectedEngine = $derived(
+    appStore.connections.find((c) => c.name === appStore.selectedConnection)?.engine,
+  );
+
+  /// Insert the statement; the database is not switched, so say so when it ran on another one
+  const insertEntry = (entry: QueryHistoryEntry) => {
+    // insertSqlSnippet warns and returns false when there is no editor to insert into
+    if (!appStore.insertSqlSnippet(entry.sql)) return;
+    const current = appStore.activeSchema;
+    if (ranOnOtherDatabase(entry.schema, current)) {
+      toast.info(`This statement ran on ${entry.schema} (now ${current})`);
+    }
+  };
 </script>
 
 <div class="flex h-full w-full flex-col border-r border-zinc-700 bg-zinc-900">
@@ -84,15 +129,15 @@
       FILES
     </button>
     <span class="text-xs font-semibold tracking-wide text-zinc-400">HISTORY</span>
-    <!-- Engines with no table concept (redis etc.) do not show TABLES -->
-    {#if appStore.selectedCapabilities?.supports_tables ?? true}
+    <!-- Engines with no table concept do not show TABLES (redis shows KEYS instead) -->
+    {#if keysTab || (appStore.selectedCapabilities?.supports_tables ?? true)}
       <button
         class="text-xs font-semibold tracking-wide text-zinc-600 hover:text-zinc-300"
-        title={appStore.tablesPaneListsSchemas ? "Show schemas" : "Show tables"}
+        title={keysTab ? "Show keys" : appStore.tablesPaneListsSchemas ? "Show schemas" : "Show tables"}
         data-annotate="tab-tables"
         onclick={onShowTables}
       >
-        {appStore.tablesPaneListsSchemas ? "SCHEMAS" : "TABLES"}
+        {keysTab ? "KEYS" : appStore.tablesPaneListsSchemas ? "SCHEMAS" : "TABLES"}
       </button>
     {/if}
     <button
@@ -109,7 +154,8 @@
   <div class="border-b border-zinc-700 px-2 py-1.5">
     <input
       class="w-full rounded border border-zinc-600 bg-zinc-800 px-1.5 py-0.5 text-xs text-zinc-200 outline-none focus:border-blue-400"
-      placeholder="Search history"
+      placeholder="Search history (db:name for a database)"
+      title="Words match the SQL; db:name keeps statements run on a matching database (db:&quot;a b&quot; for spaces)"
       data-annotate="input-history-search"
       bind:value={search}
     />
@@ -117,33 +163,48 @@
   <div class="min-h-0 flex-1 overflow-y-auto">
     {#if !appStore.selectedConnection}
       <p class="px-3 py-2 text-xs text-zinc-500">Select a connection</p>
-    {:else if loadError}
+    {:else if loadError && entriesConnection === appStore.selectedConnection}
       <p class="px-3 py-2 text-xs text-red-400">{loadError}</p>
-    {:else if entries.length === 0}
+    {:else if shownEntries.length === 0}
       <p class="px-3 py-2 text-xs text-zinc-500">
-        {loading
+        {loading || entriesConnection !== appStore.selectedConnection
           ? "Loading..."
           : search.trim()
             ? "No matching history"
             : "No query history yet"}
       </p>
     {:else}
-      {#each entries as entry, index (index)}
+      {#each shownEntries as entry, index (index)}
+        {@const otherDb = ranOnOtherDatabase(entry.schema, appStore.activeSchema)}
         <button
           class="block w-full border-b border-zinc-800 px-3 py-1.5 text-left hover:bg-zinc-800"
           title={entry.sql}
           data-annotate="button-history-entry-{index}"
-          onclick={() => appStore.insertSqlSnippet(entry.sql)}
+          onclick={() => insertEntry(entry)}
         >
-          <span class="flex items-center gap-1 text-[10px] text-zinc-500">
+          <!-- Wraps in a narrow pane so the database label keeps room instead of shrinking to nothing -->
+          <span class="flex flex-wrap items-center gap-x-1 text-[10px] text-zinc-500">
             <span
               class={entry.success ? "text-green-500" : "text-red-500"}
               title={entry.success ? "Succeeded" : "Failed"}
             >
               ●
             </span>
-            <span>{formatTime(entry.time)}</span>
-            <span class="ml-auto">
+            <span class="shrink-0">{formatTime(entry.time)}</span>
+            {#if entry.schema}
+              <!-- A database other than the current one stands out (the statement is not re-run there) -->
+              <span
+                class="min-w-0 max-w-full truncate {otherDb ? 'rounded bg-amber-900/60 px-1 text-amber-300' : 'text-zinc-400'}"
+                title={otherDb
+                  ? `Ran on ${entry.schema} (now ${appStore.activeSchema})`
+                  : `Ran on ${entry.schema}`}
+                data-annotate="history-entry-db-{index}"
+              >
+                {databaseLabel(entry.schema, selectedEngine)}
+              </span>
+            {/if}
+            <span class="ml-auto shrink-0">{formatElapsed(entry.elapsed_ms)}</span>
+            <span class="shrink-0">
               {entry.row_count !== null ? `${entry.row_count} rows` : "error"}
             </span>
           </span>

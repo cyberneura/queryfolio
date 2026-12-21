@@ -32,6 +32,15 @@ TTL session:abc123
 `KEYS *` scans the entire keyspace in one blocking pass. It is fine on a laptop
 with a few thousand keys and a bad idea on anything shared.
 
+The **KEYS** pane (where other engines have TABLES) does this walk for you: it reads
+keys with `SCAN` about a thousand at a time (**Load more** continues from the
+cursor), shows each key's type and TTL, and takes a `MATCH` pattern (Enter to
+apply, default `*`). Clicking a key puts a read command for its type into the
+editor without running it: `GET`, `HGETALL`, `LRANGE … 0 99`, `SMEMBERS`,
+`ZRANGE … 0 99 WITHSCORES`, `XRANGE … - + COUNT 100`, or `TYPE` for other types.
+It sends only `SCAN` / `TYPE` / `TTL`, so it works with Writable off, and it
+follows the database chosen in the toolbar.
+
 ## Strings and counters
 
 ```

@@ -181,6 +181,10 @@ version older than 1.19.0 opens only the first path).
 `time` (RFC 3339), `sql`, `schema`, `row_count`, `elapsed_ms`, `success`. Above 10,000 lines
 it is rotated down to the newest 9,000.
 
+In the app the HISTORY pane reads this file: the `schema` field is the database shown on each
+row and what the search box's `db:name` filter matches (a case-insensitive substring). Rows
+recorded without a database (`schema` null) are left out by a `db:` filter.
+
 Useful for "that query I ran the other day":
 
 ```bash

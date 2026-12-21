@@ -38,7 +38,7 @@ config; do not fill gaps from what other SQL clients do.
 | `sqlite` (`sqlite3`) | **path of the file** (must exist) | SQL, `.sql` | `\c`, dump, process list, SSH tunnel |
 | `duckdb` | **path of the file** (must exist) | SQL, `.sql` | `\c`, cell editing, Manual transactions, dump, process list, SSH tunnel |
 | `mssql` (`sqlserver`) | database (default `master`) | T-SQL, `.sql` | cell editing, Manual transactions, `\d+`, dump, process list |
-| `redis` (`valkey`) | database number | one command per line, `.redis` | TABLES, `\` commands, Explain, Format, cell editing, Manual transactions, dump, process list, built-in AI, Run and Log |
+| `redis` (`valkey`) | database number | one command per line, `.redis` | the TABLES tree (a KEYS pane instead), `\` commands, Explain, Format, cell editing, Manual transactions, dump, process list, built-in AI, Run and Log |
 | `elasticsearch` (`es`, `opensearch`) | not used | Kibana-Console requests, `.es` | switching the database, `\` commands, Explain, Format, cell editing, Manual transactions, dump, process list, built-in AI, Run and Log |
 | `dynamodb` | **AWS region** (required) | PartiQL, `.sql` | switching the region, `\` commands, Explain, cell editing, Manual transactions, dump, process list, built-in AI, SSH tunnel |
 

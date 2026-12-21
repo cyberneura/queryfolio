@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { toTsv, toTsvRange } from "../src/lib/export.ts";
 import { buildUpdateStatements, literalFromValue } from "../src/lib/editableResult.ts";
-import { quoteIdentIfNeeded, snippetTableName } from "../src/lib/tableSnippet.ts";
+import { exactTableName, quoteIdentIfNeeded, snippetTableName } from "../src/lib/tableSnippet.ts";
 
 const result = (columns: string[], rows: unknown[][]) =>
   ({ columns, rows, row_count: rows.length }) as unknown as Parameters<typeof toTsv>[0];
@@ -53,4 +53,13 @@ test("snippetTableName quotes reserved words", () => {
   assert.equal(snippetTableName("postgres", { name: "order", schema: "public", qualified_name: "order" }), '"order"');
   assert.equal(snippetTableName("mysql", { name: "select", qualified_name: "select" }), "`select`");
   assert.equal(snippetTableName("postgres", { name: "users", schema: "user", qualified_name: "user.users" }), '"user".users');
+});
+
+test("exactTableName quotes every part and keeps the row's schema (CYBERNEURA-DEV-1586)", () => {
+  assert.equal(exactTableName("postgres", { name: "User", schema: "public", qualified_name: '"User"' }), '"public"."User"');
+  assert.equal(exactTableName("postgres", { name: 'a"b', schema: "s", qualified_name: "" }), '"s"."a""b"');
+  assert.equal(exactTableName("mysql", { name: "order-items", qualified_name: "`order-items`" }), "`order-items`");
+  assert.equal(exactTableName("sqlite", { name: "顧客", qualified_name: "\"顧客\"" }), '"顧客"');
+  assert.equal(exactTableName("duckdb", { name: "events", schema: "main", qualified_name: "events" }), '"main"."events"');
+  assert.equal(exactTableName("mssql", { name: "a b", schema: "dbo", qualified_name: "[dbo].[a b]" }), "[dbo].[a b]");
 });
