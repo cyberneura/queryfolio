@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type { FinishedQuery } from "./queryNotify";
 
 /// SSH tunnel info (secrets excluded. Corresponds to config::SshTunnelInfo in the backend)
@@ -282,17 +282,51 @@ export const listQueryFiles = (connection: string) =>
 
 /// One hit of the query file search (corresponds to query_files::FileSearchHit in the backend)
 export interface FileSearchHit {
-  /// File name of the hit (with extension. .sql / .redis)
+  /// Connection whose folder holds the file
+  connection: string;
+  /// File name of the hit (with extension. .sql / .redis / .es)
   file_name: string;
   /// Whether the file name matched the query
   name_match: boolean;
-  /// The first line whose contents matched (for preview. null if only the name matched)
+  /// The first line whose contents matched (for preview. null for name matches, whose
+  /// contents are not read)
   content_preview: string | null;
 }
 
-/// Search a connection's query files by file name and contents (case-insensitive substring match).
-export const searchQueryFiles = (connection: string, query: string) =>
-  invoke<FileSearchHit[]>("search_query_files", { connection, query });
+/// A message of the query file search, in the order the backend sent it
+export type FileSearchMessage =
+  | { kind: "hits"; hits: FileSearchHit[] }
+  /// The search ran to the end (never sent for a superseded or cancelled search)
+  | { kind: "done" };
+
+/// Search ids must keep growing (the backend drops an id older than one it has seen), so the
+/// counter lives here and not in the modal, which is mounted per use. It starts from the clock
+/// because the backend outlives a reload of the page
+let fileSearchSeq = Date.now();
+export const nextFileSearchId = () => ++fileSearchSeq;
+
+/// Search the query files of every connection by file name and contents (case-insensitive
+/// substring match). Hits arrive on `onMessage` as they are found: every file name match
+/// first, then content matches. `firstConnection` is searched first.
+export const searchAllQueryFiles = (
+  searchId: number,
+  query: string,
+  firstConnection: string | null,
+  onMessage: (message: FileSearchMessage) => void,
+) => {
+  const channel = new Channel<FileSearchMessage>();
+  channel.onmessage = onMessage;
+  return invoke<void>("search_all_query_files", {
+    searchId,
+    query,
+    firstConnection,
+    onMessage: channel,
+  });
+};
+
+/// Stop the running query file search (pass a new id from nextFileSearchId)
+export const cancelQueryFileSearch = (searchId: number) =>
+  invoke<void>("cancel_query_file_search", { searchId });
 
 export const readQueryFile = (connection: string, fileName: string) =>
   invoke<string>("read_query_file", { connection, fileName });

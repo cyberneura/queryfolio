@@ -525,8 +525,10 @@ const cancelAgentOnce = () => {
 /// Returns false on failure (errorMessage has been set).
 /// Number of settings reloads in progress. A batch must not start then: the backend reset drops
 /// the schema override, and its next statement would go to the default database. A counter,
-/// because reloads can overlap and the first to finish must not lift the guard for the others
-let reloadsInProgress = 0;
+/// because reloads can overlap and the first to finish must not lift the guard for the others.
+/// State, because the search modal drops its hits while a reload runs (the backend resolves names
+/// with the new config before `connections` is replaced)
+let reloadsInProgress = $state(0);
 
 const reloadConnections = async (): Promise<boolean> => {
   reloadsInProgress++;
@@ -1422,6 +1424,12 @@ const openFileByTarget = async (connection: string, fileName: string) => {
     // If we moved to another connection while waiting for the comparison, do not touch the open target
     // (same guard as the list re-fetch above).
     if (selectedConnection !== connection) {
+      return;
+    }
+    // A conflict found just now is left to the editor's Overwrite / Discard: selectFile would
+    // take this open as "reopen to discard" and drop the unsaved edits without asking
+    if (opened.conflicted) {
+      await activateEditorTab(opened.id);
       return;
     }
   }
@@ -4054,6 +4062,10 @@ export default {
   },
   get loadingConnections() {
     return loadingConnections;
+  },
+  /// A config reload is running (the connection list and folders may be about to change)
+  get reloadingConnections() {
+    return reloadsInProgress > 0;
   },
   /// Whether the active editor tab has unsaved edits
   get dirty() {

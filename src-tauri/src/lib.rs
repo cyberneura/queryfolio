@@ -91,6 +91,10 @@ struct AppState {
     exit_confirmed: std::sync::atomic::AtomicBool,
     /// The quit confirmation is showing (a second Cmd+Q / close does not open another)
     exit_prompt_open: std::sync::atomic::AtomicBool,
+    /// The newest query file search id seen (numbered by the frontend). A search runs only
+    /// while it is the newest, so a new search or `cancel_query_file_search` stops the older one.
+    /// Arc because the search loop runs in spawn_blocking
+    file_search_latest: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Upper limit of IDs for which abort requests are remembered (they are kept to guard against
@@ -1179,15 +1183,77 @@ async fn list_query_files(
     Ok(files)
 }
 
-/// Searches a connection's query files by file name and content (case-insensitive substring match).
+/// A message of `search_all_query_files`, in the order it was sent
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum FileSearchMessage {
+    Hits { hits: Vec<query_files::FileSearchHit> },
+    /// The search ran to the end (not sent when it was superseded or cancelled). Sent on the
+    /// channel rather than signalled by the command's return so it cannot overtake the last hits
+    Done,
+}
+
+/// Searches the query files of every connection by file name and content (case-insensitive
+/// substring match), sending hits on `on_message` as they are found: all file name matches
+/// first, then content matches (see `query_files::search_query_files`).
+/// `first_connection` (the selected one) is searched first. `search_id` must grow with every
+/// search: an older id than one already seen does nothing, and a newer search or
+/// `cancel_query_file_search` stops this one.
 #[tauri::command]
-async fn search_query_files(
+async fn search_all_query_files(
     state: tauri::State<'_, AppState>,
-    connection: String,
+    search_id: u64,
     query: String,
-) -> Result<Vec<query_files::FileSearchHit>, AppError> {
-    let (dir, folder, ext) = state.resolve_files_ctx(&connection).await?;
-    query_files::search_query_files(&dir, &folder, &query, ext)
+    first_connection: Option<String>,
+    on_message: tauri::ipc::Channel<FileSearchMessage>,
+) -> Result<(), AppError> {
+    use std::sync::atomic::Ordering;
+    let latest = state.file_search_latest.clone();
+    if latest.fetch_max(search_id, Ordering::SeqCst) > search_id {
+        return Ok(());
+    }
+    let config = state.resolve_config().await?;
+    let sqlfiles_dir = config.resolve_sqlfiles_dir()?;
+    let folders = query_files::order_search_folders(
+        config
+            .resolve_servers()?
+            .iter()
+            .map(|s| query_files::SearchFolder {
+                connection: s.name.clone(),
+                folder: s.sqlfiles_folder_name(),
+                ext: engines::capabilities_for_name(&s.engine).file_extension,
+            })
+            .collect(),
+        first_connection.as_deref(),
+    );
+    tokio::task::spawn_blocking(move || {
+        // A failed send means the webview no longer listens (reloaded or gone): stop reading
+        let send_failed = std::cell::Cell::new(false);
+        let completed = query_files::search_query_files(
+            &sqlfiles_dir,
+            &folders,
+            &query,
+            || send_failed.get() || latest.load(Ordering::SeqCst) != search_id,
+            |hits| {
+                if on_message.send(FileSearchMessage::Hits { hits }).is_err() {
+                    send_failed.set(true);
+                }
+            },
+        );
+        if completed {
+            let _ = on_message.send(FileSearchMessage::Done);
+        }
+    })
+    .await
+    .map_err(|e| AppError::QueryFile(format!("Searching query files failed: {e}")))
+}
+
+/// Stops the running query file search (`search_id` is a new id, newer than the search's)
+#[tauri::command]
+fn cancel_query_file_search(state: tauri::State<'_, AppState>, search_id: u64) {
+    state
+        .file_search_latest
+        .fetch_max(search_id, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -3449,7 +3515,8 @@ pub fn run() {
             cancel_query,
             list_query_history,
             list_query_files,
-            search_query_files,
+            search_all_query_files,
+            cancel_query_file_search,
             read_query_file,
             query_file_path,
             write_query_file,

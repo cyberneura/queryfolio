@@ -240,8 +240,19 @@ mod tests {
         assert_eq!(files, vec!["report.sql"]);
         // Nor in search ("Production" in the content is the base_server group name, but
         // the metadata file is not .sql, so it is excluded from search)
-        let hits =
-            query_files::search_query_files(&sqlfiles_dir, folder, "Production", "sql").unwrap();
+        let search_folder = query_files::SearchFolder {
+            connection: folder.to_string(),
+            folder: folder.to_string(),
+            ext: "sql",
+        };
+        let mut hits = Vec::new();
+        query_files::search_query_files(
+            &sqlfiles_dir,
+            &[search_folder],
+            "Production",
+            || false,
+            |batch| hits.extend(batch),
+        );
         assert!(hits.is_empty());
 
         let _ = fs::remove_dir_all(&sqlfiles_dir);

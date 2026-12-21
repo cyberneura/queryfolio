@@ -159,15 +159,17 @@ version older than 1.19.0 opens only the first path).
   does not match the connection's engine simply does not appear in that connection's list.
 - Names containing `/` `\` `\0` (on Windows also `:`), starting with `.`, or consisting only of whitespace are
   rejected by the app (an error, not a rewrite). Follow the same rule when creating files
-  directly.
+  directly; a file with such a name, or one that starts with a space, is not listed or searched.
 - The content is plain SQL (or Redis commands / Kibana-Console-style requests). There is no
   frontmatter, no metadata header, no sidecar file. UTF-8 is required.
 - The FILES pane lists files by **modification time, newest first**, and shows each file's
   modification time (`YYYY-mm-dd HH:MM` and a relative form such as `3 days ago`) and size
   under its name. A file you write or save moves to the top. Files with the same
-  modification time keep name order. The search modal (Cmd+K) is different: it orders
-  matches by name **descending**, with digit runs compared numerically and the extension
-  excluded from the comparison. The app's default name for a new file is `YYYYMMDD-HHMM` plus
+  modification time keep name order. The search modal (Cmd+K) is different: it searches the
+  folders of every connection (the selected one first), lists file name matches before
+  content matches, and within one folder orders matches by name **descending**, with digit
+  runs compared numerically and the extension excluded from the comparison. Choosing a
+  match switches to its connection. The app's default name for a new file is `YYYYMMDD-HHMM` plus
   the connection engine's extension (and a counter on collision), so names that start with a
   date sort chronologically there. Give a file a name that says what it is
   (`performance-tuning.sql`) so it does not disappear among the dated ones.
