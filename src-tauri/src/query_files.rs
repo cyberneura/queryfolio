@@ -1031,9 +1031,9 @@ mod tests {
         assert_eq!(
             mode_of(&dir),
             0o700,
-            "保存ルートも 0700 (途中の階層を残さない)"
+            "the storage root is 0700 too (no intermediate level left looser)"
         );
-        assert_eq!(mode_of(&conn_dir), 0o700, "接続ディレクトリは 0700");
+        assert_eq!(mode_of(&conn_dir), 0o700, "connection directory is 0700");
         assert_eq!(mode_of(&conn_dir.join("created.sql")), 0o600);
 
         // ensure_query_file (the path the CLI uses for "create if missing")
@@ -1050,7 +1050,7 @@ mod tests {
         assert_eq!(
             mode_of(&conn_dir),
             0o755,
-            "既存ディレクトリのパーミッションは変更しないこと"
+            "the mode of an existing directory must not change"
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -1137,7 +1137,7 @@ mod tests {
             assert_eq!(
                 fs::metadata(&path).unwrap().permissions().mode() & 0o777,
                 0o600,
-                "既存ファイルのパーミッションを引き継ぐこと"
+                "the mode of the existing file must be kept"
             );
         }
 
@@ -1155,7 +1155,7 @@ mod tests {
             .collect();
         assert!(
             leftovers.is_empty(),
-            "一時ファイルが残っている: {leftovers:?}"
+            "temporary files were left behind: {leftovers:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

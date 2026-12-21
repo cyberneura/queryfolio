@@ -19,6 +19,8 @@ mod process_list;
 mod error;
 mod folder_meta;
 mod query_files;
+#[cfg(target_os = "macos")]
+mod quit;
 mod router;
 mod run_log_output;
 mod schema_info;
@@ -2907,6 +2909,13 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
     } else {
         "Exit".to_string()
     };
+    // On macOS the item has no shortcut: ⌘Q is caught before the menu by quit::watch_command_q,
+    // which asks first. A ⌘Q the monitor does not see (a menu being tracked, a monitor that
+    // failed to install) then does nothing instead of quitting without asking, and a click on
+    // the item still quits at once (only the transaction confirmation above applies)
+    #[cfg(target_os = "macos")]
+    let quit_item = MenuItemBuilder::with_id("quit_app", quit_label).build(app)?;
+    #[cfg(not(target_os = "macos"))]
     let quit_item = MenuItemBuilder::with_id("quit_app", quit_label)
         .accelerator("CmdOrCtrl+Q")
         .build(app)?;
@@ -3436,6 +3445,9 @@ pub fn run() {
         .manage(agent_process::AgentState::default())
         .setup(|app| {
             use tauri::Manager;
+            // ⌘Q asks before quitting (quit.rs). setup runs on the main thread, as the monitor needs
+            #[cfg(target_os = "macos")]
+            quit::watch_command_q(app.handle());
             use tauri_plugin_deep_link::DeepLinkExt;
             // Register the scheme at runtime for dev / Linux runs (on macOS it is registered in
             // Info.plist at bundle time). Best effort: startup continues even if it fails.
