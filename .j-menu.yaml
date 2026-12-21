@@ -1,0 +1,10 @@
+menu:
+  - title: Tauri dev
+    shell: pnpm tauri dev
+  - title: Rust tests
+    shell: cd src-tauri && cargo test
+  - title: Check (svelte-check + frontend tests)
+    shell: pnpm check && pnpm test
+  - title: Build and install locally
+    shell: pnpm local-deploy
+    help: Build, sign, notarize and staple the .app, then install it in /Applications.

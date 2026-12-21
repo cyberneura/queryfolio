@@ -1,25 +1,26 @@
 #!/bin/sh
-# Build the .app, sign it with the Developer ID certificate and move it to /Applications.
+# Build the .app, sign it with the Developer ID certificate, notarize and staple it, and move it to
+# /Applications. macOS only. The build and notarization follow cyberneura/stashling's
+# local-deploy.sh; the lock and the swap below are this script's own.
 set -eu
 
 cd "$(dirname "$0")/.."
+[ "$(uname -s)" = Darwin ] || { echo "macOS is required." >&2; exit 1; }
 
-# Keep signing with the same certificate: macOS ties granted permissions (folder access,
-# keychain items) to the signature, and treats a build signed otherwise as another app
-SIGN_IDENTITY="${SIGN_IDENTITY:-Developer ID Application: Cyberneura K.K. (2YN5TLNQ9J)}"
+# notarize-app.sh requires a signature with this certificate, so it cannot be changed by an
+# environment variable. Keep signing with the same certificate: macOS ties granted permissions
+# (folder access, keychain items) to the signature, and treats a build signed otherwise as another app
+SIGN_IDENTITY="Developer ID Application: Cyberneura K.K. (2YN5TLNQ9J)"
+NOTARY_PROFILE="${NOTARY_PROFILE:-cyberneura-notary}"
 DEST_DIR="${DEST_DIR:-/Applications}"
 
 product_name="$(node -p "require('./src-tauri/tauri.conf.json').productName")"
-bundle="src-tauri/target/release/bundle/macos/${product_name}.app"
+target_dir="$(pwd -P)/src-tauri/target"
+bundle="$target_dir/release/bundle/macos/${product_name}.app"
 dest="${DEST_DIR}/${product_name}.app"
 staging="${dest}.new"
 previous="${dest}.old"
 
-# Two runs share the build output and the staging path, and one would delete what the other
-# is about to move into place. The lock sits next to the destination, so every run deploying
-# there shares it whichever checkout it comes from. It records its owner's pid: a run that was
-# killed leaves it behind, and the next run reclaims it (and then restores the app below)
-# instead of refusing until it is removed by hand
 lock="${dest}.deploy-lock"
 take_lock() {
     mkdir "$lock" 2>/dev/null || return 1
@@ -59,26 +60,33 @@ trap 'restore_previous; rm -rf "$lock"' EXIT
 trap 'exit 130' INT TERM
 restore_previous
 
-rm -rf "$bundle"
-# `pnpm exec tauri`, not `pnpm tauri`: the package.json script sets APPLE_SIGNING_IDENTITY, which
-# makes Tauri sign with --timestamp and the Hardened Runtime. Both are there for notarization,
-# not needed for a local copy, and the timestamp fails offline. The APPLE_* variables Tauri
-# reads are also cleared, so one exported in the shell cannot bring the signing (or, with
-# the Apple ID / API key ones, notarization) back. Tauri then signs ad hoc
-# (bundle.macOS.signingIdentity "-") and the signature is replaced below
-env -u APPLE_SIGNING_IDENTITY -u APPLE_CERTIFICATE -u APPLE_CERTIFICATE_PASSWORD \
-    -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID \
-    -u APPLE_API_KEY -u APPLE_API_ISSUER -u APPLE_API_KEY_PATH \
-    pnpm exec tauri build --bundles app
+# Without notarization credentials, fail before spending time on the build. Checked after the
+# restore above, so a failure here never leaves the app missing from DEST_DIR
+xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" --output-format json >/dev/null
 
-codesign --force --deep --timestamp=none --sign "$SIGN_IDENTITY" "$bundle"
+rm -rf "$bundle"
+(
+  # Notarize once after the build using the Keychain credentials; do not let Tauri notarize, and
+  # do not let a certificate exported in the shell replace the Keychain identity.
+  # `pnpm exec tauri`, not `pnpm tauri`: the package.json script sets the signing identity inline,
+  # which would win over the one given here. CARGO_TARGET_DIR is pinned so that a value exported
+  # in the shell cannot move the bundle away from the path read below
+  unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH \
+    APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+  APPLE_SIGNING_IDENTITY="$SIGN_IDENTITY" CARGO_TARGET_DIR="$target_dir" \
+    pnpm exec tauri build --bundles app --config '{"bundle":{"macOS":{"hardenedRuntime":true}}}'
+)
 codesign --verify --deep --strict "$bundle"
+bash scripts/notarize-app.sh "$bundle" "$NOTARY_PROFILE"
 
 # The build output may be on another volume, and that move can fail halfway, so it goes to a
 # staging path next to the destination first. The swap after it is two renames on one volume,
 # and the old version is put back if the second one fails
 rm -rf "$staging" "$previous"
 mv "$bundle" "$staging"
+# Check what is about to be installed, not only the copy in the build output
+codesign --verify --deep --strict "$staging"
+xcrun stapler validate "$staging"
 if [ -e "$dest" ]; then
     mv "$dest" "$previous"
 fi
@@ -89,6 +97,7 @@ if ! mv "$staging" "$dest"; then
 fi
 rm -rf "$previous"
 
-echo "Deployed: $dest"
+echo "Deployed (notarized): $dest"
 codesign -dv --verbose=2 "$dest" 2>&1 | grep '^Authority=' | head -1
+spctl -a -vv "$dest" 2>&1 || true
 echo "If ${product_name} is running, restart it to use the new build."
