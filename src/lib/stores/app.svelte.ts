@@ -74,7 +74,7 @@ export interface ResultTab {
   fixing: boolean;
   /// Fix suggestion SQL returned by the AI (null if none). It is never run automatically;
   /// the user inserts it into the editor with Apply.
-  fixSuggestion: string | null;
+  fixSuggestion: api.SqlFix | null;
   /// Statements of a selection run one by one (null for a single statement). `sql` holds them all
   /// joined (display only) and `result` is the per-statement summary built on the frontend
   batch: string[] | null;
@@ -2214,14 +2214,19 @@ const fixSqlWithAi = async (tabId: number) => {
   const requestedExecutedAt = tab.executedAt;
   tab.fixing = true;
   try {
-    const fixed = await api.aiFixSql(tab.connection, tab.sql, tab.error);
+    const fixed = await api.aiFixSql(
+      tab.connection,
+      tab.sql,
+      tab.error,
+      effectiveWritable(tab.connection),
+    );
     // If the tab was discarded during the query (settings reload etc.) or the result was
     // replaced by a re-run, discard the old fix suggestion
     const current = resultTabs.find((t) => t.id === tabId);
     if (!current || current.executedAt !== requestedExecutedAt) {
       return;
     }
-    if (!fixed.trim()) {
+    if (!fixed.explanation && !fixed.sql) {
       toast.warning("The AI returned an empty response");
       return;
     }
@@ -2239,7 +2244,7 @@ const fixSqlWithAi = async (tabId: number) => {
 /// If it could not be inserted (no connection / file selected, connection switched), keep the suggestion.
 const applyFixSuggestion = (tabId: number) => {
   const tab = resultTabs.find((t) => t.id === tabId);
-  if (!tab?.fixSuggestion) {
+  if (!tab?.fixSuggestion?.sql) {
     return;
   }
   // Result tabs persist across connections, so switching connections while a suggestion is displayed
@@ -2250,7 +2255,7 @@ const applyFixSuggestion = (tabId: number) => {
     );
     return;
   }
-  if (insertSqlSnippet(tab.fixSuggestion)) {
+  if (insertSqlSnippet(tab.fixSuggestion.sql)) {
     toast.success("Fixed SQL inserted into the editor");
     tab.fixSuggestion = null;
   }
@@ -2734,10 +2739,10 @@ const resolveDangerousConfirm = (ok: boolean) => {
   resolve(ok);
 };
 
-/// On a connection with allow_dangerous_statements enabled, show a confirmation before execution for a dangerous statement.
+/// Show a confirmation before executing a dangerous statement that is allowed, by the connection's
+/// allow_dangerous_statements or by the marker above the statement (the backend decides which).
 /// Returns true if it may run, false if cancelled.
-/// Always returns true on a connection where it is disabled (the backend's run_query rejects it),
-/// and also returns true when the danger-check call fails, leaving it to execution (since allow is the intent).
+/// Also returns true for a statement the backend's run_query rejects.
 const confirmIfDangerous = async (
   connection: string,
   sql: string,
@@ -2751,14 +2756,19 @@ const confirmIfDangerous = async (
   if (info?.readonly || !effectiveWritable(connection)) {
     return true;
   }
-  if (!info?.allow_dangerous_statements) {
-    return true;
-  }
   let reason: string | null = null;
   try {
     reason = await api.checkDangerousStatement(connection, sql);
   } catch (e) {
-    // Even if the check fails, leave it to execution (allow is the intent). But so as not to
+    // Without the setting, only the marker allows the statement, and the marker relies on this
+    // confirmation: do not run unasked
+    if (!info?.allow_dangerous_statements) {
+      toast.error("Could not check the statement — not run.", {
+        description: toErrorMessage(e),
+      });
+      return false;
+    }
+    // With the setting, leave it to execution (allow is the intent). But so as not to
     // swallow a real bug, leave the failure itself in the console
     console.warn("checkDangerousStatement failed; running without confirm", e);
     return true;
@@ -3592,17 +3602,20 @@ const rerunTab = async (id: number) => {
     return;
   }
   const transaction = transactionOf(tab.connection);
-  // A batch confirms each statement as it reaches it (executeBatchInTab)
-  if (!tab.batch && !(await confirmIfDangerous(tab.connection, tab.sql))) {
-    return;
-  }
   errorMessage = null;
   // The connection's active schema may have changed since the time of execution, so
   // re-fetch it so the display does not diverge from the actual target (continue the run even on failure)
+  let schema = tab.schema;
   try {
-    tab.schema = (await api.getActiveSchema(tab.connection)) ?? tab.schema;
+    schema = (await api.getActiveSchema(tab.connection)) ?? schema;
   } catch {
     // If the fetch fails, keep the recorded schema display
+  }
+  // The last await before the run: the confirmation is skipped while Writable is off, so Writable
+  // must not be able to turn on between it and the run.
+  // A batch confirms each statement as it reaches it (executeBatchInTab)
+  if (!tab.batch && !(await confirmIfDangerous(tab.connection, tab.sql))) {
+    return;
   }
   // Check again after the awaits (another run may have started on this connection meanwhile)
   if (tab.running || isConnectionRunning(tab.connection)) {
@@ -3614,6 +3627,7 @@ const rerunTab = async (id: number) => {
   if (transactionChangedSince(tab.connection, transaction)) {
     return;
   }
+  tab.schema = schema;
   if (tab.batch) {
     const blocker = batchStartBlocker(tab.connection);
     if (blocker) {

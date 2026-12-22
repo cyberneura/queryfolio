@@ -169,6 +169,7 @@ servers:
   # When omitted, dangerous statements (UPDATE / DELETE without WHERE, DROP, TRUNCATE) are
   # rejected to prevent destroying all rows or losing tables through a mistaken operation.
   # With true these statements can be run, but a confirmation dialog appears before execution.
+  # To allow a single statement instead, write "-- @allow_dangerous_statements" on the line above it.
   - name: dev-db
     description: "開発用 DB (危険な文も確認の上で実行できる)"
     engine: postgres

@@ -58,7 +58,8 @@ On top of that:
 
 - A connection with `readonly: true` never writes. The switch is locked.
 - `DROP`, `TRUNCATE`, and `UPDATE` / `DELETE` without `WHERE` run only on connections with
-  `allow_dangerous_statements: true`, and ask you first. Redis (`FLUSHALL` and others) and Elasticsearch (index
+  `allow_dangerous_statements: true`, or with the line `-- @allow_dangerous_statements` directly above the
+  statement (SQL engines), and always ask you first. Redis (`FLUSHALL` and others) and Elasticsearch (index
   deletion, `_delete_by_query` and others) have the same kind of guard.
 - A `SELECT` without `LIMIT` gets `LIMIT 500` (`default_limit`), so a big table does not flood the window.
 

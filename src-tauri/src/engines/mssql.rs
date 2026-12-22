@@ -59,7 +59,7 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::config::{ServerConfig, SqlSslMode};
 use crate::db::{
-    bytes_to_json, dangerous_block_error, dangerous_reason, is_fetch_statement,
+    bytes_to_json, guard_dangerous_sql, is_fetch_statement,
     is_readonly_allowed, json_i64, leading_keyword, readonly_block_error, scan_sql,
     strip_leading_comments, CancelRegistry, CancelTarget, Engine, QueryResult, ReadonlyGuard,
 };
@@ -305,11 +305,7 @@ pub async fn run_query_cancellable(
     if readonly != ReadonlyGuard::Off && !is_readonly_allowed(sql, Engine::MsSql) {
         return Err(readonly_block_error(readonly));
     }
-    if !allow_dangerous {
-        if let Some(reason) = dangerous_reason(sql, Engine::MsSql) {
-            return Err(dangerous_block_error(reason));
-        }
-    }
+    guard_dangerous_sql(sql, Engine::MsSql, allow_dangerous)?;
 
     // EXPLAIN is a queryfolio pseudo-statement (SHOWPLAN). Stripped after the guard
     // (the check runs before stripping, so the readonly guard lets EXPLAIN through as a fetch statement)
@@ -1543,8 +1539,8 @@ mod tests {
             Engine::MsSql
         ));
         // [where] as an identifier is not a WHERE clause -> errs on the dangerous side
-        assert!(dangerous_reason("DELETE FROM [where]", Engine::MsSql).is_some());
-        assert!(dangerous_reason("DELETE FROM t WHERE id = 1", Engine::MsSql).is_none());
+        assert!(crate::db::dangerous_reason("DELETE FROM [where]", Engine::MsSql).is_some());
+        assert!(crate::db::dangerous_reason("DELETE FROM t WHERE id = 1", Engine::MsSql).is_none());
         // EXEC is not treated as read-only (it can run anything inside)
         assert!(!is_readonly_allowed("EXEC sp_who", Engine::MsSql));
         assert!(is_readonly_allowed("EXPLAIN SELECT 1", Engine::MsSql));

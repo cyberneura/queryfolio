@@ -382,6 +382,22 @@ side-effect-free statements run until you turn it on).
   still shows a confirmation dialog before running such a statement. `readonly`
   is evaluated first, so a `readonly` connection never reaches this guard.
 
+  To allow a single statement without changing the config, write
+  `-- @allow_dangerous_statements` on the line directly above it (other `--`
+  lines may be in between, a blank line may not):
+
+  ```sql
+  -- @allow_dangerous_statements
+  DROP TABLE old_users;
+  ```
+
+  The confirmation dialog is always shown, and only that statement is allowed:
+  several statements in one run are still rejected, and neither `readonly: true` nor
+  the Read-only mode is lifted. It works for the SQL engines, not for Redis and
+  Elasticsearch. Because of it, leaving `allow_dangerous_statements` out does not
+  forbid such statements to somebody who wants to run them; use `readonly: true` or a
+  restricted database user for that.
+
   The `WHERE` check is a simple word scan (after stripping literals and
   comments), so it is deliberately conservative: an `UPDATE` / `DELETE` whose
   only `WHERE` is inside a sub-query or an unrelated CTE is treated as "has a
@@ -876,8 +892,12 @@ ai:
 
 What is sent to the AI: the schema (table / column names), the engine dialect,
 your statements, your natural-language instructions, query plans (for EXPLAIN
-analysis), and — for the "Fix with AI" helper — the **database error message** of
-the failed statement. Query result rows are never sent. Note that a database error
+analysis), and — for the "Fix with AI" helper — the **error message** of
+the failed statement and the guard state of the connection (`readonly`, the
+Writable switch, `allow_dangerous_statements`), together with Queryfolio's own user
+guide. With these it can also explain an error that comes from Queryfolio, such as
+a statement stopped by a safety guard; it then shows the steps instead of a
+corrected statement. Query result rows are never sent. Note that a database error
 message can itself embed data values (for example, a unique-constraint violation
 often includes the conflicting key value), so it is not strictly free of row data.
 Generated SQL is inserted into the editor, never auto-executed.

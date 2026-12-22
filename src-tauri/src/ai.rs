@@ -183,38 +183,133 @@ fn push_schema_section(
     }
 }
 
+/// The user manual shipped with the app (also part of the Queryfolio skill). Embedded in the fix
+/// prompt so that the model can answer errors raised by Queryfolio itself, not by the database.
+const APP_GUIDE: &str = include_str!("../../skills/queryfolio/references/app-guide.md");
+
+/// Guard state of the connection a statement failed on (for the fix prompt).
+#[derive(Debug, Clone, Copy)]
+pub struct GuardState {
+    /// `readonly: true` in the config
+    pub readonly: bool,
+    /// The toolbar's Writable switch, as it applies to this connection
+    pub writable: bool,
+    /// `allow_dangerous_statements: true` in the config
+    pub allow_dangerous: bool,
+}
+
+/// Answer of "Fix with AI". `sql` is None when changing the SQL is not the solution
+/// (a statement refused by a guard of the app).
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SqlFix {
+    pub explanation: String,
+    pub sql: Option<String>,
+}
+
 /// Build the system prompt for fixing SQL errors.
-/// What is sent to the LLM is only the failed SQL, the DB error message, the schema
-/// information (table names and column names), the dialect, and the active schema name.
+/// What is sent to the LLM is only the failed SQL, the error message, the schema
+/// information (table names and column names), the dialect, the active schema name, the
+/// guard state of the connection and the app's own manual.
 /// Query result data and connection information (host and credentials) must never be included.
 pub fn build_fix_sql_system_prompt(
     engine: &str,
     active_schema: Option<&str>,
     schema_map: &BTreeMap<String, Vec<String>>,
+    guards: GuardState,
 ) -> String {
     let dialect = dialect_name(engine);
+    let on_off = |on: bool| if on { "on" } else { "off" };
     let mut prompt = format!(
-        "You are a SQL assistant for a {dialect} database. \
-         The user will provide a SQL statement that failed and the error \
-         message returned by the database. Fix the SQL statement so that it \
-         runs in the {dialect} dialect, using only the tables and columns \
-         listed below while preserving the intent of the original statement.\n\
-         Return ONLY the corrected SQL statement, no markdown fences, \
-         no explanation.\n"
+        "You are the error assistant of Queryfolio, a desktop SQL client, on a {dialect} \
+         connection. The user gives you a SQL statement that failed and the error message. \
+         First decide where the error comes from.\n\
+         \n\
+         1. The database rejected the statement: fix it so that it runs in the {dialect} \
+         dialect, using only the tables and columns listed below and preserving its intent. \
+         Reply with one short sentence about the cause, then the corrected statement in one \
+         ```sql block.\n\
+         2. Queryfolio itself refused or could not run the statement (messages about read-only \
+         mode, the Writable switch, allow_dangerous_statements, multiple statements, \
+         transactions, meta commands; often ending in \"Statement was not executed.\"): the SQL \
+         is usually correct. Do not return the same statement again, and never rewrite it to get \
+         past a guard (such as adding WHERE 1=1, or replacing DROP with something else). \
+         Reply with what stopped it and the exact steps in Queryfolio to run it, taken from the \
+         guide and the connection state below. Name every guard that is still in the way, not \
+         only the one in the message. Add a ```sql block only if a different statement is really \
+         what the user has to run.\n\
+         3. Anything else (connection, permission, server state): say what to look at, without \
+         a ```sql block.\n\
+         \n\
+         Write plain text outside the ```sql block (no Markdown), at most 6 short lines. \
+         Mention only buttons, settings and syntax that are in the guide or in the error \
+         message; do not invent any.\n\
+         \n\
+         Connection state:\n\
+         - readonly in config: {}\n\
+         - Writable switch: {}\n\
+         - allow_dangerous_statements in config: {}\n\
+         \n\
+         <queryfolio-guide>\n{}\n</queryfolio-guide>\n\n",
+        on_off(guards.readonly),
+        on_off(guards.writable),
+        on_off(guards.allow_dangerous),
+        APP_GUIDE.trim(),
     );
     push_schema_section(&mut prompt, active_schema, schema_map);
     prompt
 }
 
-/// Build the user prompt for fixing SQL errors
-/// (the failed SQL and the DB error message).
+/// Build the user prompt for fixing SQL errors (the failed SQL and the error message).
 pub fn build_fix_sql_user_prompt(sql: &str, error_message: &str) -> String {
     format!(
         "The following SQL statement failed:\n\n{}\n\n\
-         The database returned this error:\n\n{}",
+         This error was shown:\n\n{}",
         sql.trim(),
         error_message.trim()
     )
+}
+
+/// Split the answer into the explanation and the SQL of its first SQL code block.
+/// Only a block tagged as SQL (```sql, ```mysql, ```postgresql ...) counts: the text of any other
+/// block (the YAML of a setting, an untagged block) stays in the explanation, because prose and
+/// settings must never be offered as SQL to insert. An unclosed block runs to the end.
+pub fn parse_sql_fix(text: &str) -> SqlFix {
+    let mut explanation = Vec::new();
+    let mut sql: Option<Vec<&str>> = None;
+    // Some(true) = inside the SQL block to use, Some(false) = inside another block
+    let mut block: Option<bool> = None;
+    for line in text.lines() {
+        let content = match (block, line.trim_start().strip_prefix("```")) {
+            // Opening fence. With text after the tag it is not one (```SELECT 1```)
+            (None, Some(tag)) if !tag.trim().contains([' ', '`']) => {
+                let is_sql = sql.is_none() && tag.to_ascii_lowercase().contains("sql");
+                if is_sql {
+                    sql = Some(Vec::new());
+                }
+                block = Some(is_sql);
+                continue;
+            }
+            (None, _) => line,
+            (Some(_), Some(_)) => {
+                block = None;
+                continue;
+            }
+            // A closing fence can also stand at the end of the last line
+            (Some(_), None) => line.trim_end().strip_suffix("```").unwrap_or(line),
+        };
+        match (block, sql.as_mut()) {
+            (Some(true), Some(sql)) => sql.push(content),
+            _ => explanation.push(content),
+        }
+        if block.is_some() && content.len() != line.len() {
+            block = None;
+        }
+    }
+    let sql = sql.unwrap_or_default().join("\n").trim().to_string();
+    SqlFix {
+        explanation: explanation.join("\n").trim().to_string(),
+        sql: (!sql.is_empty()).then_some(sql),
+    }
 }
 
 /// Extract the contents when the LLM response comes back wrapped in a ```sql fence.
@@ -1127,6 +1222,12 @@ mod tests {
         assert!(!prompt.contains("active schema"));
     }
 
+    const GUARDS: GuardState = GuardState {
+        readonly: false,
+        writable: true,
+        allow_dangerous: false,
+    };
+
     #[test]
     fn test_build_fix_sql_system_prompt() {
         let mut schema_map = BTreeMap::new();
@@ -1134,17 +1235,82 @@ mod tests {
             "users".to_string(),
             vec!["id".to_string(), "name".to_string()],
         );
-        let prompt = build_fix_sql_system_prompt("mysql", Some("app_db"), &schema_map);
+        let prompt = build_fix_sql_system_prompt("mysql", Some("app_db"), &schema_map, GUARDS);
         assert!(prompt.contains("MySQL"));
         assert!(prompt.contains("'app_db'"));
         assert!(prompt.contains("- users (id, name)"));
-        assert!(prompt.contains("Return ONLY the corrected SQL statement"));
+        assert!(prompt.contains("- readonly in config: off\n"));
+        assert!(prompt.contains("- Writable switch: on\n"));
+        assert!(prompt.contains("- allow_dangerous_statements in config: off\n"));
+    }
+
+    #[test]
+    fn test_fix_prompt_guide_covers_the_guards() {
+        // The prompt relies on the shipped guide for how to lift each guard, so the guide has to
+        // keep naming the setting and the controls
+        for needed in [
+            "allow_dangerous_statements: true",
+            "`-- @allow_dangerous_statements`",
+            "**Allow dangerous statements**",
+            "Click **Writable**",
+            "**Manual**",
+        ] {
+            assert!(APP_GUIDE.contains(needed), "app-guide.md lacks {needed}");
+        }
+    }
+
+    #[test]
+    fn test_parse_sql_fix() {
+        let fix = |explanation: &str, sql: Option<&str>| SqlFix {
+            explanation: explanation.into(),
+            sql: sql.map(str::to_string),
+        };
+        assert_eq!(
+            parse_sql_fix("The table is users.\n\n```sql\nSELECT *\nFROM users;\n```\n"),
+            fix("The table is users.", Some("SELECT *\nFROM users;"))
+        );
+        // A guard stop: no SQL to insert
+        assert_eq!(
+            parse_sql_fix("Queryfolio stopped it.\nTurn on X."),
+            fix("Queryfolio stopped it.\nTurn on X.", None)
+        );
+        // Unclosed block, empty block, empty answer
+        assert_eq!(
+            parse_sql_fix("```sql\nSELECT 1;"),
+            fix("", Some("SELECT 1;"))
+        );
+        assert_eq!(parse_sql_fix("No fix.\n```sql\n```"), fix("No fix.", None));
+        assert_eq!(parse_sql_fix("  \n"), fix("", None));
+        // Only the first SQL block is SQL; everything else stays in the explanation
+        assert_eq!(
+            parse_sql_fix("a\n```PostgreSQL\nSELECT 1;\n```\nb\n```sql\nSELECT 2;\n```"),
+            fix("a\nb\nSELECT 2;", Some("SELECT 1;"))
+        );
+        // A block that is not SQL is never offered for insertion, and does not hide the SQL after it
+        assert_eq!(
+            parse_sql_fix("Set\n```yaml\nallow: true\n```\n```sql\nSELECT 1;\n```"),
+            fix("Set\nallow: true", Some("SELECT 1;"))
+        );
+        assert_eq!(
+            parse_sql_fix("```\nClick Writable\n```"),
+            fix("Click Writable", None)
+        );
+        // Closing fence at the end of a line
+        assert_eq!(
+            parse_sql_fix("```sql\nSELECT 1;```\nFixes the typo."),
+            fix("Fixes the typo.", Some("SELECT 1;"))
+        );
+        // One-line fence: kept visible, not SQL
+        assert_eq!(
+            parse_sql_fix("```SELECT 1;```\nDone."),
+            fix("```SELECT 1;```\nDone.", None)
+        );
     }
 
     #[test]
     fn test_build_fix_sql_system_prompt_no_schema() {
         // Must not break with no active schema and no tables
-        let prompt = build_fix_sql_system_prompt("sqlite", None, &BTreeMap::new());
+        let prompt = build_fix_sql_system_prompt("sqlite", None, &BTreeMap::new(), GUARDS);
         assert!(prompt.contains("SQLite"));
         assert!(prompt.contains("(no tables found)"));
         assert!(!prompt.contains("active schema"));
@@ -1157,9 +1323,9 @@ mod tests {
             "  ERROR 1146: Table 'app.userz' doesn't exist ",
         );
         assert!(prompt.contains("The following SQL statement failed:\n\nSELECT * FROM userz;"));
-        assert!(prompt.contains(
-            "The database returned this error:\n\nERROR 1146: Table 'app.userz' doesn't exist"
-        ));
+        assert!(
+            prompt.contains("This error was shown:\n\nERROR 1146: Table 'app.userz' doesn't exist")
+        );
         // Leading and trailing whitespace is removed
         assert!(!prompt.ends_with(' '));
     }

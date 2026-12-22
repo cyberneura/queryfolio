@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { withoutDangerousMarker } from "$lib/dangerousMarker";
   import * as api from "$lib/api";
   import type { QueryHistoryEntry } from "$lib/api";
   import appStore from "$lib/stores/app.svelte";
@@ -95,7 +96,8 @@
   };
 
   /// Return the first line of the SQL for list display
-  const firstLine = (sql: string): string => sql.trimStart().split("\n")[0];
+  const firstLine = (sql: string): string =>
+    withoutDangerousMarker(sql).trimStart().split("\n")[0];
 
   /// Rows of the selected connection only (see entriesConnection)
   const shownEntries = $derived(

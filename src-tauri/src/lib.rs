@@ -1932,10 +1932,11 @@ async fn ai_generate_sql(
     Ok(ai::strip_sql_fences(&response))
 }
 
-/// Generates a suggested fix SQL from the failed SQL and the DB error message and returns it.
+/// Explains the error of a failed statement and, if changing the SQL solves it, returns the fixed SQL.
 /// It does not execute it, and leaves reflecting it in the editor to the user's confirmation (Apply).
 /// What is sent to the LLM is only the failed SQL, the error message, the schema information
-/// (table and column names), the engine dialect and the active schema name.
+/// (table and column names), the engine dialect, the active schema name, the guard state of the
+/// connection (`writable` = the Writable switch as it applies to it) and the app's manual.
 /// Query result data and connection information (host, credentials) are not sent.
 /// Note: the DB error message itself may contain values (e.g. the conflicting key value is
 /// in the DETAIL of a unique constraint violation). Since it is information needed for the
@@ -1946,7 +1947,8 @@ async fn ai_fix_sql(
     connection: String,
     sql: String,
     error_message: String,
-) -> Result<String, AppError> {
+    writable: bool,
+) -> Result<ai::SqlFix, AppError> {
     if sql.trim().is_empty() {
         return Err(AppError::Ai("The SQL statement is empty".into()));
     }
@@ -1955,11 +1957,19 @@ async fn ai_fix_sql(
     }
     let (ai_config, server, active_schema, schema_map) =
         state.resolve_ai_context(&connection).await?;
-    let system_prompt =
-        ai::build_fix_sql_system_prompt(&server.engine, active_schema.as_deref(), &schema_map);
+    let system_prompt = ai::build_fix_sql_system_prompt(
+        &server.engine,
+        active_schema.as_deref(),
+        &schema_map,
+        ai::GuardState {
+            readonly: server.readonly,
+            writable: writable && !server.readonly,
+            allow_dangerous: server.allow_dangerous_statements,
+        },
+    );
     let user_prompt = ai::build_fix_sql_user_prompt(&sql, &error_message);
     let response = ai::chat_complete(&ai_config, &system_prompt, &user_prompt).await?;
-    Ok(ai::strip_sql_fences(&response))
+    Ok(ai::parse_sql_fix(&response))
 }
 
 /// Builds and returns SQL with the engine-specific EXPLAIN prefix.
@@ -1976,10 +1986,9 @@ async fn build_explain_sql(
     db::build_explain_sql(&server.engine, &sql)
 }
 
-/// Returns the reason if the statement is dangerous (UPDATE/DELETE without WHERE, DROP/TRUNCATE).
-/// It does not execute it. Used by the frontend, on connections where allow_dangerous_statements
-/// is enabled, to decide whether to show a confirmation dialog before execution
-/// (on connections where it is disabled run_query rejects it, so the frontend need not call it).
+/// Returns the reason if the statement is dangerous (UPDATE/DELETE without WHERE, DROP/TRUNCATE)
+/// and allowed by allow_dangerous_statements or by the marker above it, so that the frontend asks
+/// before execution. None when run_query rejects it anyway. It does not execute it.
 #[tauri::command]
 async fn check_dangerous_statement(
     state: tauri::State<'_, AppState>,
@@ -1987,7 +1996,7 @@ async fn check_dangerous_statement(
     sql: String,
 ) -> Result<Option<String>, AppError> {
     let server = state.find_server(&connection).await?;
-    db::dangerous_statement_reason(&server.engine, &sql)
+    db::dangerous_statement_reason(&server.engine, &sql, server.allow_dangerous_statements)
 }
 
 /// Returns whether that SQL may be executed again to re-fetch all rows for Copy / Export.

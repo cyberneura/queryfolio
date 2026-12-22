@@ -37,6 +37,7 @@
   import { vscodeMultiSelection } from "$lib/editor/vscodeEditing";
   import { redisLanguage } from "$lib/editor/redisLanguage";
   import { esLanguage } from "$lib/editor/esLanguage";
+  import { hasDangerousMarkerAbove } from "$lib/dangerousMarker";
   import { findRunLogLabel, planRunLogWrite } from "$lib/runLog";
   import type { RunLogOutcome, RunTarget } from "$lib/runLog";
 
@@ -54,7 +55,7 @@
     /// Called instead of onRun when the selection spans two or more SQL statements.
     /// The statements are passed in document order and run one by one
     /// `starts` are the statements' offsets in the document (for `-- @set` parameter definitions)
-    onRunBatch: (statements: string[], starts: number[]) => void;
+    onRunBatch: (statements: string[], starts: number[], allowDangerous: boolean[]) => void;
     /// Called every time the selection changes. Notifies whether it spans multiple lines (the display
     /// condition of the Replace Multiline button). The selected text itself is snapshotted with
     /// getMainSelection() at the time the dialog opens, so it is not passed here
@@ -495,6 +496,8 @@
       logLabel: isSqlLanguage()
         ? findRunLogLabel(state.doc.toString(), range.from, range.to)
         : null,
+      allowDangerous:
+        isSqlLanguage() && hasDangerousMarkerAbove(state.doc.toString(), range.from),
     };
   };
 
@@ -595,9 +598,11 @@
       batch = batchTargetRanges(state, tree);
     }
     if (batch) {
+      const doc = state.doc.toString();
       onRunBatch(
         batch.map((range) => state.sliceDoc(range.from, range.to)),
         batch.map((range) => range.from),
+        batch.map((range) => hasDangerousMarkerAbove(doc, range.from)),
       );
       return;
     }

@@ -31,6 +31,7 @@
   import LicensesModal from "$lib/components/LicensesModal.svelte";
   import AboutModal from "$lib/components/AboutModal.svelte";
   import AiAnalysisModal from "$lib/components/AiAnalysisModal.svelte";
+  import { withDangerousMarker } from "$lib/dangerousMarker";
   import DangerousConfirmModal from "$lib/components/DangerousConfirmModal.svelte";
   import BatchErrorModal from "$lib/components/BatchErrorModal.svelte";
   import RunLogConfirmModal from "$lib/components/RunLogConfirmModal.svelte";
@@ -289,7 +290,11 @@
   const runContext = () =>
     `${appStore.activeEditorTabId}\u0001${appStore.selectedConnection}\u0001${appStore.activeSchema}`;
 
-  async function runStatements(statements: string[], starts: number[]) {
+  async function runStatements(
+    statements: string[],
+    starts: number[],
+    allowDangerous: boolean[],
+  ) {
     const context = runContext();
     const filled = await fillQueryParams(statements, starts);
     if (filled === null) return;
@@ -297,7 +302,9 @@
       toast.info("The tab, connection or database changed while entering parameters — not run.");
       return;
     }
-    await appStore.runBatch(filled);
+    await appStore.runBatch(
+      filled.map((sql, i) => withDangerousMarker(sql, allowDangerous[i])),
+    );
   }
 
   async function runStatement(target: RunTarget) {
@@ -328,7 +335,7 @@
       toast.info("The tab, connection or database changed while entering parameters — not run.");
       return;
     }
-    const sql = filled[0];
+    const sql = withDangerousMarker(filled[0], target.allowDangerous);
     if (target.logLabel === null) {
       await appStore.runQuery(sql);
       return;
@@ -1019,7 +1026,8 @@
                     schemaMap={appStore.schemaMap}
                     onChange={(content) => appStore.updateEditorContent(content)}
                     onRun={(target) => void runStatement(target)}
-                    onRunBatch={(statements, starts) => void runStatements(statements, starts)}
+                    onRunBatch={(statements, starts, allowDangerous) =>
+                      void runStatements(statements, starts, allowDangerous)}
                     onSelectionChange={(info) => {
                       hasMultilineSelection = info.hasMultilineSelection;
                     }}

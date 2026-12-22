@@ -96,7 +96,8 @@ for a read and refused when the analysed statement writes. The Explain button
 always uses plain `EXPLAIN`.
 
 Without `allow_dangerous_statements`, `UPDATE`/`DELETE` with no `WHERE`, and any
-`DROP` or `TRUNCATE`, are refused.
+`DROP` or `TRUNCATE`, are refused. To allow a single statement, write
+`-- @allow_dangerous_statements` on the line directly above it.
 
 Cell editing and `\c` do not apply here — the schema is a file path, so there is
 no database to switch to — and SSH tunnels are not used since the file is local.

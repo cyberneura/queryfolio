@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { withoutDangerousMarker } from "$lib/dangerousMarker";
   import { untrack } from "svelte";
   import { writeText } from "@tauri-apps/plugin-clipboard-manager";
   import { save } from "@tauri-apps/plugin-dialog";
@@ -1397,7 +1398,7 @@
 
   // Show the SQL on one line, shortened, for tab titles
   const tabLabel = (tab: ResultTab): string => {
-    const compact = tab.sql.replace(/\s+/g, " ").trim();
+    const compact = withoutDangerousMarker(tab.sql).replace(/\s+/g, " ").trim();
     if (!compact) {
       return "Query";
     }
@@ -1429,8 +1430,8 @@
   const aiFixButtonTitle = $derived(
     aiConfigured
       ? `Ask AI to fix this SQL (${appStore.aiInfo?.model}). ` +
-          "Sends the failed SQL, the database error message, and " +
-          "table/column names to the AI provider (never the query results)."
+          "Sends the failed SQL, the error message, table/column names, " +
+          "and whether writes are allowed on the connection to the AI provider (never the query results)."
       : appStore.aiError
         ? `AI is unavailable: ${appStore.aiError}`
         : "AI is not configured. Add an 'ai:' section (provider: openai, " +
@@ -2651,16 +2652,20 @@
               <div
                 class="flex items-center gap-2 border-b border-zinc-700 px-2 py-1 text-xs text-zinc-400"
               >
-                <span class="font-semibold">AI fix suggestion</span>
+                <span class="font-semibold">
+                  {activeTab.fixSuggestion.sql ? "AI fix suggestion" : "AI explanation"}
+                </span>
                 <span class="ml-auto flex items-center gap-1">
-                  <button
-                    class="rounded border border-blue-500/50 bg-blue-500/15 px-1.5 py-0.5 text-blue-300 hover:bg-blue-500/25"
-                    title="Insert the suggested SQL into the editor (does not run it)"
-                    data-annotate="button-ai-fix-apply"
-                    onclick={() => appStore.applyFixSuggestion(activeTab.id)}
-                  >
-                    Apply to editor
-                  </button>
+                  {#if activeTab.fixSuggestion.sql}
+                    <button
+                      class="rounded border border-blue-500/50 bg-blue-500/15 px-1.5 py-0.5 text-blue-300 hover:bg-blue-500/25"
+                      title="Insert the suggested SQL into the editor (does not run it)"
+                      data-annotate="button-ai-fix-apply"
+                      onclick={() => appStore.applyFixSuggestion(activeTab.id)}
+                    >
+                      Apply to editor
+                    </button>
+                  {/if}
                   <button
                     class="rounded border border-zinc-700 px-1.5 py-0.5 hover:bg-zinc-700 hover:text-zinc-200"
                     title="Discard the suggestion"
@@ -2672,14 +2677,22 @@
                 </span>
               </div>
               <div class="p-2 text-xs">
-                <p class="mb-1 text-zinc-500">Original SQL:</p>
-                <pre
-                  class="mb-2 overflow-x-auto rounded bg-zinc-900 px-2 py-1 font-mono text-zinc-400"
-                  data-annotate="text-ai-fix-original">{activeTab.sql.trim()}</pre>
-                <p class="mb-1 text-zinc-500">Suggested SQL:</p>
-                <pre
-                  class="overflow-x-auto rounded bg-zinc-900 px-2 py-1 font-mono text-emerald-300"
-                  data-annotate="text-ai-fix-suggested">{activeTab.fixSuggestion}</pre>
+                {#if activeTab.fixSuggestion.explanation}
+                  <p
+                    class="whitespace-pre-wrap text-zinc-300"
+                    data-annotate="text-ai-fix-explanation"
+                  >{activeTab.fixSuggestion.explanation}</p>
+                {/if}
+                {#if activeTab.fixSuggestion.sql}
+                  <p class="mt-2 mb-1 text-zinc-500">Original SQL:</p>
+                  <pre
+                    class="mb-2 overflow-x-auto rounded bg-zinc-900 px-2 py-1 font-mono text-zinc-400"
+                    data-annotate="text-ai-fix-original">{activeTab.sql.trim()}</pre>
+                  <p class="mb-1 text-zinc-500">Suggested SQL:</p>
+                  <pre
+                    class="overflow-x-auto rounded bg-zinc-900 px-2 py-1 font-mono text-emerald-300"
+                    data-annotate="text-ai-fix-suggested">{activeTab.fixSuggestion.sql}</pre>
+                {/if}
               </div>
             </div>
           {/if}
