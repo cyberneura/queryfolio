@@ -446,9 +446,9 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 License: Apache-2.0 OR MIT
 
 Used by:
-  @tauri-apps/api 2.11.1 (git+https://github.com/tauri-apps/tauri.git)
+  @tauri-apps/api 2.12.5 (git+https://github.com/tauri-apps/tauri.git)
 
---- LICENSE_APACHE-2.0 ---
+--- LICENSE-APACHE-2.0 ---
 
                                  Apache License
                            Version 2.0, January 2004
@@ -627,7 +627,7 @@ Used by:
 
    END OF TERMS AND CONDITIONS
 
---- LICENSE_MIT ---
+--- LICENSE-MIT ---
 MIT License
 
 Copyright (c) 2017 - Present Tauri Apps Contributors
@@ -2742,7 +2742,7 @@ License: Apache License 2.0
 
 Used by:
   dpi 0.1.2 (https://github.com/rust-windowing/winit)
-  tao 0.35.3 (https://github.com/tauri-apps/tao)
+  tao 0.37.3 (https://github.com/tauri-apps/tao)
 
 Apache License
                            Version 2.0, January 2004
@@ -2967,6 +2967,7 @@ Used by:
   aws-smithy-types 1.10.0 (https://github.com/smithy-lang/smithy-rs)
   aws-smithy-xml 0.64.2 (https://github.com/smithy-lang/smithy-rs)
   aws-types 1.8.0 (https://github.com/smithy-lang/smithy-rs)
+  constant_time_eq 0.6.2 (https://codeberg.org/cesarb/constant_time_eq)
   dunce 1.0.5 (https://gitlab.com/kornelski/dunce)
   ryu 1.0.23 (https://github.com/dtolnay/ryu)
   sync_wrapper 1.0.2 (https://github.com/Actyx/sync_wrapper)
@@ -3050,8 +3051,8 @@ limitations under the License.
 License: BSD 3-Clause "New" or "Revised" License
 
 Used by:
-  alloc-no-stdlib 2.0.4 (https://github.com/dropbox/rust-alloc-no-stdlib)
-  brotli 8.0.4 (https://github.com/dropbox/rust-brotli)
+  alloc-no-stdlib 3.0.0 (https://github.com/dropbox/rust-alloc-no-stdlib)
+  brotli 9.1.5 (https://github.com/dropbox/rust-brotli)
 
 Copyright (c) 2016 Dropbox, Inc.
 All rights reserved.
@@ -3149,7 +3150,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 License: BSD 3-Clause "New" or "Revised" License
 
 Used by:
-  alloc-stdlib 0.2.4 (https://github.com/dropbox/rust-alloc-no-stdlib)
+  alloc-stdlib 0.3.0 (https://github.com/dropbox/rust-alloc-no-stdlib)
 
 Copyright (c) <year> <owner>. 
 
@@ -3542,7 +3543,7 @@ DEALINGS IN THE SOFTWARE.
 License: MIT License
 
 Used by:
-  brotli 8.0.4 (https://github.com/dropbox/rust-brotli)
+  brotli 9.1.5 (https://github.com/dropbox/rust-brotli)
 
 Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
 
@@ -3933,7 +3934,6 @@ DEALINGS IN THE SOFTWARE.
 License: MIT License
 
 Used by:
-  bitflags 1.3.2 (https://github.com/bitflags/bitflags)
   bitflags 2.13.1 (https://github.com/bitflags/bitflags)
   glob 0.3.4 (https://github.com/rust-lang/glob)
   log 0.4.34 (https://github.com/rust-lang/log)
@@ -4011,8 +4011,8 @@ DEALINGS IN THE SOFTWARE.
 License: MIT License
 
 Used by:
-  html5ever 0.38.0 (https://github.com/servo/html5ever)
-  markup5ever 0.38.0 (https://github.com/servo/html5ever)
+  html5ever 0.39.0 (https://github.com/servo/html5ever)
+  markup5ever 0.39.0 (https://github.com/servo/html5ever)
   web_atoms 0.2.6 (https://github.com/servo/html5ever)
 
 Copyright (c) 2014 The html5ever Project Developers
@@ -4419,7 +4419,6 @@ SOFTWARE.
 License: MIT License
 
 Used by:
-  png 0.17.16 (https://github.com/image-rs/image-png)
   png 0.18.1 (https://github.com/image-rs/image-png)
 
 Copyright (c) 2015 nwin
@@ -5057,7 +5056,7 @@ DEALINGS IN THE SOFTWARE.
 License: MIT License
 
 Used by:
-  keyboard-types 0.7.0 (https://github.com/pyfisch/keyboard-types)
+  keyboard-types 0.8.3 (https://github.com/rust-windowing/keyboard-types)
 
 Copyright (c) 2017 Pyfisch
 
@@ -5602,6 +5601,7 @@ License: MIT License
 Used by:
   dirs-sys 0.5.0 (https://github.com/dirs-dev/dirs-sys-rs)
   dirs 6.0.0 (https://github.com/soc/dirs-rs)
+  dirs 7.0.0 (https://codeberg.org/dirs/dirs-rs)
 
 Copyright (c) 2018-2019 dirs-rs contributors
 
@@ -6130,6 +6130,7 @@ License: MIT License
 
 Used by:
   chacha20 0.10.2 (https://github.com/RustCrypto/stream-ciphers)
+  zeroize_derive 1.5.0 (https://github.com/RustCrypto/utils)
 
 Copyright (c) 2019-2026 The RustCrypto Project Developers
 
@@ -6686,7 +6687,7 @@ DEALINGS IN THE SOFTWARE.
 License: MIT License
 
 Used by:
-  swift-rs 1.0.8 (https://github.com/Brendonovich/swift-rs)
+  swift-rs 1.0.9 (https://github.com/Brendonovich/swift-rs)
 
 Copyright (c) 2023 The swift-rs Developers
 
@@ -7453,6 +7454,40 @@ SOFTWARE.
 License: MIT License
 
 Used by:
+  tauri-codegen 2.7.6 (https://github.com/tauri-apps/tauri)
+  tauri-macros 2.7.6 (https://github.com/tauri-apps/tauri)
+  tauri-runtime-wry 2.12.5 (https://github.com/tauri-apps/tauri)
+  tauri-runtime 2.12.4 (https://github.com/tauri-apps/tauri)
+  tauri-utils 2.10.4 (https://github.com/tauri-apps/tauri)
+  tauri 2.12.7 (https://github.com/tauri-apps/tauri)
+
+MIT License
+
+Copyright (c) 2017 - Present Tauri Apps Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+================================================================================
+License: MIT License
+
+Used by:
   precomputed-hash 0.1.1 (https://github.com/emilio/precomputed-hash)
 
 MIT License
@@ -7511,7 +7546,7 @@ SOFTWARE.
 License: MIT License
 
 Used by:
-  json-patch 3.0.1 (https://github.com/idubrov/json-patch)
+  json-patch 4.2.0 (https://github.com/idubrov/json-patch)
 
 MIT License
 
@@ -7540,7 +7575,7 @@ SOFTWARE.
 License: MIT License
 
 Used by:
-  cfb 0.7.3 (https://github.com/mdsteele/rust-cfb)
+  cfb 0.14.0 (https://github.com/mdsteele/rust-cfb)
 
 MIT License
 
@@ -7658,7 +7693,7 @@ SOFTWARE.
 License: MIT License
 
 Used by:
-  ico 0.5.0 (https://github.com/mdsteele/rust-ico)
+  ico 0.6.0 (https://github.com/mdsteele/rust-ico)
 
 MIT License
 
@@ -7833,7 +7868,7 @@ SOFTWARE.
 License: MIT License
 
 Used by:
-  infer 0.19.0 (https://github.com/bojand/infer)
+  infer 0.22.0 (https://github.com/bojand/infer)
 
 MIT License
 
@@ -8114,7 +8149,7 @@ SOFTWARE.
 License: MIT License
 
 Used by:
-  window-vibrancy 0.6.0 (https://github.com/tauri-apps/tauri-plugin-vibrancy)
+  window-vibrancy 0.8.1 (https://github.com/tauri-apps/tauri-plugin-vibrancy)
 
 MIT License
 
@@ -8143,7 +8178,7 @@ SOFTWARE.
 License: MIT License
 
 Used by:
-  wry 0.55.1 (https://github.com/tauri-apps/wry)
+  wry 0.57.4 (https://github.com/tauri-apps/wry)
 
 MIT License
 
@@ -8202,7 +8237,7 @@ SOFTWARE.
 License: MIT License
 
 Used by:
-  urlpattern 0.3.0 (https://github.com/denoland/rust-urlpattern)
+  urlpattern 0.6.0 (https://github.com/denoland/rust-urlpattern)
 
 MIT License
 
@@ -8289,7 +8324,7 @@ SOFTWARE.
 License: MIT License
 
 Used by:
-  jsonptr 0.6.3 (https://github.com/chanced/jsonptr)
+  jsonptr 0.7.1 (https://github.com/chanced/jsonptr)
 
 MIT License
 
@@ -8375,7 +8410,7 @@ SOFTWARE.
 License: MIT License
 
 Used by:
-  muda 0.19.3 (https://github.com/tauri-apps/muda)
+  muda 0.20.0 (https://github.com/tauri-apps/muda)
 
 MIT License
 
@@ -8404,7 +8439,7 @@ SOFTWARE.
 License: MIT License
 
 Used by:
-  dom_query 0.27.0 (https://github.com/niklak/dom_query)
+  dom_query 0.28.0 (https://github.com/niklak/dom_query)
 
 MIT License
 
@@ -8438,16 +8473,45 @@ developed by Chen Jiaju, licensed under the MIT License and the Apache License 2
 License: MIT License
 
 Used by:
+  web-time 1.1.0 (https://github.com/daxpedda/web-time)
+
+MIT License
+
+Copyright (c) 2023 dAxpeDDa
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+================================================================================
+License: MIT License
+
+Used by:
   base64-simd 0.8.0 (https://github.com/Nugine/simd)
   block2 0.6.2 (https://github.com/madsmtm/objc2)
-  brotli-decompressor 5.0.3 (https://github.com/dropbox/rust-brotli-decompressor)
+  brotli-decompressor 6.4.2 (https://github.com/dropbox/rust-brotli-decompressor)
   chrono 0.4.45 (https://github.com/chronotope/chrono)
   dispatch2 0.3.1 (https://github.com/madsmtm/objc2)
   dpi 0.1.2 (https://github.com/rust-windowing/winit)
   duckdb 1.10504.0 (https://github.com/duckdb/duckdb-rs)
   libm 0.2.16 (https://github.com/rust-lang/compiler-builtins)
   mac-notification-sys 0.6.15 (https://github.com/h4llow3En/mac-notification-sys)
-  minisign-verify 0.2.5 (https://github.com/jedisct1/rust-minisign-verify)
+  minisign-verify 0.3.2 (https://github.com/jedisct1/rust-minisign-verify)
   objc2-app-kit 0.3.2 (https://github.com/madsmtm/objc2)
   objc2-core-foundation 0.3.2 (https://github.com/madsmtm/objc2)
   objc2-core-graphics 0.3.2 (https://github.com/madsmtm/objc2)
@@ -8460,8 +8524,6 @@ Used by:
   objc2-web-kit 0.3.2 (https://github.com/madsmtm/objc2)
   objc2 0.6.4 (https://github.com/madsmtm/objc2)
   siphasher 1.0.3 (https://github.com/jedisct1/rust-siphash)
-  tauri-codegen 2.6.3 (https://github.com/tauri-apps/tauri)
-  tauri-macros 2.6.3 (https://github.com/tauri-apps/tauri)
   tauri-plugin-clipboard-manager 2.3.2 (https://github.com/tauri-apps/plugins-workspace)
   tauri-plugin-deep-link 2.4.9 (https://github.com/tauri-apps/plugins-workspace)
   tauri-plugin-dialog 2.7.2 (https://github.com/tauri-apps/plugins-workspace)
@@ -8469,23 +8531,14 @@ Used by:
   tauri-plugin-notification 2.4.0 (https://github.com/tauri-apps/plugins-workspace)
   tauri-plugin-opener 2.5.4 (https://github.com/tauri-apps/plugins-workspace)
   tauri-plugin-single-instance 2.4.3 (https://github.com/tauri-apps/plugins-workspace)
-  tauri-plugin-updater 2.12.0 (https://github.com/tauri-apps/plugins-workspace)
+  tauri-plugin-updater 2.14.1 (https://github.com/tauri-apps/plugins-workspace)
   tauri-plugin-window-state 2.4.1 (https://github.com/tauri-apps/plugins-workspace)
-  tauri-runtime-wry 2.11.4 (https://github.com/tauri-apps/tauri)
-  tauri-runtime 2.11.3 (https://github.com/tauri-apps/tauri)
-  tauri-utils 2.9.3 (https://github.com/tauri-apps/tauri)
   tauri-winrt-notification 0.8.1 (https://github.com/tauri-apps/winrt-notification)
-  tauri 2.11.5 (https://github.com/tauri-apps/tauri)
   tiberius-macros 0.1.0 (https://github.com/tiberius-rs/tiberius)
-  unic-char-property 0.9.0 (https://github.com/open-i18n/rust-unic/)
-  unic-char-range 0.9.0 (https://github.com/open-i18n/rust-unic/)
-  unic-common 0.9.0 (https://github.com/open-i18n/rust-unic/)
-  unic-ucd-ident 0.9.0 (https://github.com/open-i18n/rust-unic/)
-  unic-ucd-version 0.9.0 (https://github.com/open-i18n/rust-unic/)
   vsimd 0.8.0 (https://github.com/Nugine/simd)
   webview2-com-macros 0.8.1 (https://github.com/wravery/webview2-rs)
-  webview2-com-sys 0.38.2 (https://github.com/wravery/webview2-rs)
-  webview2-com 0.38.2 (https://github.com/wravery/webview2-rs)
+  webview2-com-sys 0.39.1 (https://github.com/wravery/webview2-rs)
+  webview2-com 0.39.1 (https://github.com/wravery/webview2-rs)
   whoami 2.1.3 (https://github.com/ardaku/whoami)
   windows-collections 0.2.0 (https://github.com/microsoft/windows-rs)
   windows-collections 0.3.2 (https://github.com/microsoft/windows-rs)
@@ -8504,6 +8557,7 @@ Used by:
   windows-result 0.4.1 (https://github.com/microsoft/windows-rs)
   windows-strings 0.4.2 (https://github.com/microsoft/windows-rs)
   windows-strings 0.5.1 (https://github.com/microsoft/windows-rs)
+  windows-sys 0.52.0 (https://github.com/microsoft/windows-rs)
   windows-sys 0.59.0 (https://github.com/microsoft/windows-rs)
   windows-sys 0.60.2 (https://github.com/microsoft/windows-rs)
   windows-sys 0.61.2 (https://github.com/microsoft/windows-rs)
@@ -8894,10 +8948,9 @@ Used by:
   servo_arc 0.4.3 (https://github.com/servo/stylo)
   syn 2.0.119 (https://github.com/dtolnay/syn)
   syn 3.0.4 (https://github.com/dtolnay/syn)
-  thiserror-impl 1.0.69 (https://github.com/dtolnay/thiserror)
   thiserror-impl 2.0.20 (https://github.com/dtolnay/thiserror)
-  thiserror 1.0.69 (https://github.com/dtolnay/thiserror)
   thiserror 2.0.20 (https://github.com/dtolnay/thiserror)
+  typed-path 0.13.0 (https://github.com/chipsenkbeil/typed-path)
   typeid 1.0.3 (https://github.com/dtolnay/typeid)
   unicode-ident 1.0.24 (https://github.com/dtolnay/unicode-ident)
   unsafe-libyaml 0.2.11 (https://github.com/dtolnay/unsafe-libyaml)
@@ -8989,8 +9042,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 License: MIT License
 
 Used by:
-  ctor-proc-macro 0.0.7 (https://github.com/mmastrac/rust-ctor)
-  ctor 0.8.0 (https://github.com/mmastrac/rust-ctor)
+  ctor 1.0.14 (https://github.com/mmastrac/linktime)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
@@ -9044,6 +9096,7 @@ License: MIT License
 
 Used by:
   tracing-core 0.1.36 (https://github.com/tokio-rs/tracing)
+  zip 9.9.0 (https://github.com/zip-rs/zip2)
 
 The MIT License (MIT)
 
@@ -9067,37 +9120,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-
-================================================================================
-License: MIT License
-
-Used by:
-  zip 4.6.1 (https://github.com/zip-rs/zip2.git)
-
-The MIT License (MIT)
-
-Copyright (c) 2014 Mathijs van de Nes
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-Some files in the "tests/data" subdirectory of this repository are under other
-licences; see files named LICENSE.*.txt for details.
 
 ================================================================================
 License: MIT License
@@ -9523,6 +9545,35 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+================================================================================
+License: MIT License
+
+Used by:
+  base64 0.23.1 (https://github.com/marshallpierce/rust-base64)
+
+The MIT License (MIT)
+
+Copyright (c) 2025 Alice Maz, Marshall Pierce
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 
 ================================================================================
@@ -10094,8 +10145,8 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 License: Mozilla Public License 2.0
 
 Used by:
-  cssparser-macros 0.6.1 (https://github.com/servo/rust-cssparser)
-  cssparser 0.36.0 (https://github.com/servo/rust-cssparser)
+  cssparser-macros 0.7.1 (https://github.com/servo/rust-cssparser)
+  cssparser 0.37.0 (https://github.com/servo/rust-cssparser)
 
 Mozilla Public License Version 2.0
 ==================================
@@ -10477,7 +10528,7 @@ License: Mozilla Public License 2.0
 
 Used by:
   option-ext 0.2.0 (https://github.com/soc/option-ext.git)
-  selectors 0.36.1 (https://github.com/servo/stylo)
+  selectors 0.38.0 (https://github.com/servo/stylo)
 
 Mozilla Public License Version 2.0
 ==================================
