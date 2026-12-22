@@ -35,7 +35,7 @@ use aws_sdk_dynamodb::types::{AttributeValue, KeyType};
 
 use crate::config::ServerConfig;
 use crate::db::{
-    bytes_to_json, dangerous_block_error, dangerous_reason, is_readonly_allowed,
+    bytes_to_json, guard_dangerous_sql, is_readonly_allowed,
     json_i64, leading_keyword, readonly_block_error, CancelRegistry, CancelTarget,
     Engine, QueryResult, ReadonlyGuard,
 };
@@ -297,11 +297,13 @@ pub async fn run_query_cancellable(
     if readonly != ReadonlyGuard::Off && !is_readonly_allowed(sql, Engine::DynamoDb) {
         return Err(readonly_block_error(readonly));
     }
-    if !allow_dangerous {
-        if let Some(reason) = dangerous_reason(sql, Engine::DynamoDb) {
-            return Err(dangerous_block_error(reason));
-        }
-    }
+    guard_dangerous_sql(sql, Engine::DynamoDb, allow_dangerous)?;
+    // Not sent to DynamoDB: whether its PartiQL parser accepts comments is not documented
+    let sql = if crate::db::has_allow_dangerous_marker(sql) {
+        crate::db::strip_leading_comments(sql)
+    } else {
+        sql
+    };
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let notify = Arc::new(tokio::sync::Notify::new());
@@ -862,7 +864,7 @@ mod tests {
             assert!(!is_tables_statement(ng), "should reject: {ng:?}");
         }
     }
-    use crate::db::dangerous_statement_reason;
+    use crate::db::{dangerous_reason, dangerous_statement_reason};
 
     fn s(v: &str) -> AttributeValue {
         AttributeValue::S(v.to_string())
@@ -918,12 +920,13 @@ mod tests {
         assert!(!d("INSERT INTO \"users\" VALUE {'pk': 'a'}"));
         assert!(!d("SELECT * FROM \"users\""));
         // The same holds via the public wrapper (the frontend's pre-execution confirmation)
-        assert!(dangerous_statement_reason("dynamodb", "DELETE FROM \"users\"")
+        assert!(dangerous_statement_reason("dynamodb", "DELETE FROM \"users\"", true)
             .unwrap()
             .is_some());
         assert!(dangerous_statement_reason(
             "dynamodb",
-            "DELETE FROM \"users\" WHERE pk = 'a'"
+            "DELETE FROM \"users\" WHERE pk = 'a'",
+            true
         )
         .unwrap()
         .is_none());

@@ -51,6 +51,8 @@ export interface RunTarget {
   to: number;
   /// The label of the 📝 marker if there is one (null if there is no marker; an empty string if the label is omitted)
   logLabel: string | null;
+  /// Whether `-- @allow_dangerous_statements` is above the statement (dangerousMarker.ts)
+  allowDangerous: boolean;
 }
 
 /// The label of a 📝 marker split into the heading and the output file (`out=<name>`).

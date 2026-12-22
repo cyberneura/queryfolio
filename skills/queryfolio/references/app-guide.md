@@ -36,8 +36,15 @@ There is no save shortcut to remember: query files are saved automatically.
 - The **Read-only | Writable** switch in the toolbar is set to Read-only at every launch and after
   switching to another connection: only reading statements run. Click **Writable** to allow writes. On a
   `readonly: true` connection there is a lock on it and Writable cannot be clicked.
-- `DROP`, `TRUNCATE`, and `UPDATE` / `DELETE` without `WHERE` also need
-  `allow_dangerous_statements: true` on the connection, and ask before they run.
+- `DROP`, `TRUNCATE`, and `UPDATE` / `DELETE` without `WHERE` are also stopped by a second guard, and
+  ask before they run. Two ways to allow them (SQL engines; Redis and Elasticsearch only have the second):
+  - **One statement**: write `-- @allow_dangerous_statements` on the line directly above it (no blank
+    line in between) and run it with Writable on. It covers only that statement, and it does not lift
+    Read-only. Whether to use it is the user's decision.
+  - **The whole connection**: `allow_dangerous_statements: true`. The pencil button in CONNECTIONS,
+    select the connection, check **Allow dangerous statements**, save. Saving reloads the config,
+    which closes all editor tabs (the files are saved) and sets the switch back to Read-only: open
+    the file again and click **Writable** before running.
 - A `SELECT` without `LIMIT` gets 500 rows (`default_limit`); the result header says so. With a larger `LIMIT` of
   your own, the table still shows only that many. Copy and Export
   fetch all rows again when the statement only reads.

@@ -126,7 +126,8 @@ row count. `RETURNING ALL OLD *` is the way to see what was there before.
 
 With **Writable off** (the default) only `SELECT` and `tables` run. `UPDATE` and
 `DELETE` without a `WHERE` clause additionally need
-`allow_dangerous_statements`, as does dropping data wholesale.
+`allow_dangerous_statements`, as does dropping data wholesale. To allow a single
+statement, write `-- @allow_dangerous_statements` on the line directly above it.
 
 Connection settings worth knowing: `schema` is the AWS region and is required;
 `host`/`port` override the endpoint for dynamodb-local; credentials come from

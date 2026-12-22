@@ -26,7 +26,7 @@ use duckdb::Connection;
 
 use crate::config::{expand_tilde, ServerConfig};
 use crate::db::{
-    bytes_to_json, contains_returning, dangerous_block_error, dangerous_reason,
+    bytes_to_json, contains_returning, guard_dangerous_sql,
     is_fetch_statement, is_readonly_allowed, json_i64, json_u64, leading_keyword,
     readonly_block_error, scan_sql, should_auto_limit, CancelRegistry, CancelTarget,
     Engine, QueryResult, ReadonlyGuard,
@@ -166,11 +166,7 @@ pub async fn run_query_cancellable(
     {
         return Err(readonly_block_error(readonly));
     }
-    if !allow_dangerous {
-        if let Some(reason) = dangerous_reason(sql, Engine::DuckDb) {
-            return Err(dangerous_block_error(reason));
-        }
-    }
+    guard_dangerous_sql(sql, Engine::DuckDb, allow_dangerous)?;
 
     // Add the default LIMIT to a SELECT without one
     // (not applied to SQL after meta command conversion; same as run_query_on in db.rs)

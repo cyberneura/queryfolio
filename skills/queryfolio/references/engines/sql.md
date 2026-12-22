@@ -212,8 +212,9 @@ turned off from the toolbar: the switch then shows a lock, and its Writable side
 cannot be clicked.
 
 Without `allow_dangerous_statements`, an `UPDATE` or `DELETE` with no `WHERE`,
-and any `DROP` or `TRUNCATE`, are refused. With it enabled they still raise a
-confirmation dialog first. A `WHERE` anywhere in the statement counts, also one in
+and any `DROP` or `TRUNCATE`, are refused. To allow a single statement, write
+`-- @allow_dangerous_statements` on the line directly above it. Either way they
+still raise a confirmation dialog first. A `WHERE` anywhere in the statement counts, also one in
 a subquery, so such a statement can still change every row.
 
 On top of these checks, a statement that runs with Writable off or on a

@@ -211,9 +211,9 @@ export const cancelQuery = (connection: string) =>
 /// The string returned by the backend's AppError::Cancelled (for detecting cancellation)
 export const CANCELLED_ERROR_MESSAGE = "Query cancelled";
 
-/// Returns the reason if it is a dangerous statement (UPDATE/DELETE without WHERE, DROP/TRUNCATE),
-/// otherwise null. Used on a connection with allow_dangerous_statements enabled to decide whether
-/// confirmation is needed before running (on a connection without it, runQuery rejects it).
+/// Returns the reason if it is a dangerous statement (UPDATE/DELETE without WHERE, DROP/TRUNCATE)
+/// that the backend would run (allow_dangerous_statements, or the marker above the statement),
+/// otherwise null. Decides whether confirmation is needed before running.
 export const checkDangerousStatement = (connection: string, sql: string) =>
   invoke<string | null>("check_dangerous_statement", { connection, sql });
 
@@ -509,12 +509,21 @@ export const getAiInfo = () => invoke<AiInfo>("get_ai_info");
 export const aiGenerateSql = (connection: string, instruction: string) =>
   invoke<string>("ai_generate_sql", { connection, instruction });
 
-/// Return a suggested fixed SQL from the failed SQL and the error message (does not run it).
+/// Answer of "Fix with AI". `sql` is null when changing the SQL is not the solution
+/// (e.g. a statement refused by a guard of the app).
+export interface SqlFix {
+  explanation: string;
+  sql: string | null;
+}
+
+/// Explain the error of a failed statement and suggest a fixed SQL if there is one (does not run it).
 export const aiFixSql = (
   connection: string,
   sql: string,
   errorMessage: string,
-) => invoke<string>("ai_fix_sql", { connection, sql, errorMessage });
+  writable: boolean,
+) =>
+  invoke<SqlFix>("ai_fix_sql", { connection, sql, errorMessage, writable });
 
 /// Build and return SQL with the engine-specific EXPLAIN prefix
 /// (does not run it). Statements other than SELECT / WITH are rejected.

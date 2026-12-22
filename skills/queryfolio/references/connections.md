@@ -33,7 +33,7 @@ example the 1Password item) instead.
 | `ssh_tunnel` | See [secrets-tls-ssh.md](secrets-tls-ssh.md) |
 | `aws_profile` | DynamoDB only |
 | `readonly` | `true`: refuses writes; the toolbar switch cannot allow them |
-| `allow_dangerous_statements` | `true`: allows `DROP` / `TRUNCATE` and `UPDATE` / `DELETE` without `WHERE`, after a confirmation |
+| `allow_dangerous_statements` | `true`: allows `DROP` / `TRUNCATE` and `UPDATE` / `DELETE` without `WHERE`, after a confirmation. For a single statement, `-- @allow_dangerous_statements` above it does the same |
 | `color` | CSS color name or `#rrggbb` / `#rgb` shown on the connection |
 | `folder_name` | Fixed name of the query file folder |
 | `template` | Name of a `server_templates` entry to inherit from |

@@ -2007,6 +2007,52 @@ pub(crate) fn dangerous_block_error(reason: &str) -> AppError {
     ))
 }
 
+/// Comment line above a statement that lets that one statement past the dangerous-statement guard
+/// (`-- @allow_dangerous_statements`; SQL engines only). The editor sends the line together with
+/// the statement (`src/lib/dangerousMarker.ts`), and the frontend asks before running it
+/// ([`dangerous_statement_reason`]).
+const ALLOW_DANGEROUS_MARKER: &str = "@allow_dangerous_statements";
+
+/// Whether ALLOW_DANGEROUS_MARKER is among the line comments directly above the statement (a blank
+/// line ends the sequence, as in dangerousMarker.ts). The text can hold more than those lines: in
+/// MySQL a bare `--` line makes lang-sql fold every comment and blank line after it into the
+/// statement, and a marker further up in there belongs to something else.
+/// The space after `--` is required: MySQL does not read `--@...` as a comment.
+pub(crate) fn has_allow_dangerous_marker(sql: &str) -> bool {
+    let mut marked = false;
+    for line in sql.lines().map(str::trim) {
+        if line.is_empty() {
+            marked = false;
+        } else if let Some(comment) = line.strip_prefix("--") {
+            marked |= comment.starts_with([' ', '\t']) && comment.trim() == ALLOW_DANGEROUS_MARKER;
+        } else {
+            // Another kind of comment ends the sequence too: a blank line may follow it
+            return marked && !line.starts_with('#') && !line.starts_with("/*");
+        }
+    }
+    false
+}
+
+/// The dangerous-statement guard of the SQL engines. The marker lifts only this check: the
+/// read-only and multi-statement guards come before it and do not look at the marker.
+pub(crate) fn guard_dangerous_sql(
+    sql: &str,
+    engine: Engine,
+    allow_dangerous: bool,
+) -> Result<(), AppError> {
+    if allow_dangerous || has_allow_dangerous_marker(sql) {
+        return Ok(());
+    }
+    match dangerous_reason(sql, engine) {
+        Some(reason) => Err(AppError::Dangerous(format!(
+            "{reason} To run it, write \"-- {ALLOW_DANGEROUS_MARKER}\" on the line above the \
+             statement (you will be asked to confirm), or set \"allow_dangerous_statements: \
+             true\" for this connection in config. Statement was not executed."
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Runs one statement on an acquired connection and returns the affected row count (does not read the result set).
 async fn execute_statement(conn: &mut DbConnection, sql: &str) -> Result<u64, AppError> {
     Ok(match conn {
@@ -2258,13 +2304,9 @@ async fn run_query_on(
     }
 
     // Dangerous statements (UPDATE / DELETE without WHERE, DROP / TRUNCATE) are allowed
-    // to run only on connections with allow_dangerous_statements enabled.
+    // to run only on connections with allow_dangerous_statements enabled, or with the marker.
     // An accident-prevention guard against whole-table destruction or table loss from mistakes.
-    if !allow_dangerous {
-        if let Some(reason) = dangerous_reason(sql, engine) {
-            return Err(dangerous_block_error(reason));
-        }
-    }
+    guard_dangerous_sql(sql, engine, allow_dangerous)?;
 
     // Add a default LIMIT to a SELECT without a LIMIT
     // (not applied to SQL converted from meta commands)
@@ -3316,11 +3358,22 @@ pub(crate) fn dangerous_reason(sql: &str, engine: Engine) -> Option<&'static str
     None
 }
 
-/// Wrapper for the frontend's pre-execution confirmation dialog. Returns the reason if the statement is dangerous.
-/// It does not execute. Used on connections with allow_dangerous_statements enabled to decide
-/// whether to ask the user for confirmation before execution.
-pub fn dangerous_statement_reason(engine: &str, sql: &str) -> Result<Option<String>, AppError> {
+/// For the frontend's pre-execution confirmation dialog. Returns the reason if the statement is
+/// dangerous and the guard would let it through (`allow_dangerous` = the connection's
+/// allow_dangerous_statements, or the marker). None when it is refused anyway. It does not execute.
+pub fn dangerous_statement_reason(
+    engine: &str,
+    sql: &str,
+    allow_dangerous: bool,
+) -> Result<Option<String>, AppError> {
     let engine = parse_engine(engine)?;
+    if !allow_dangerous
+        && (matches!(engine, Engine::Redis | Engine::Elasticsearch)
+            || !has_allow_dangerous_marker(sql)
+            || contains_multiple_statements(sql, engine))
+    {
+        return Ok(None);
+    }
     if engine == Engine::Redis {
         return Ok(
             crate::engines::redis::dangerous_reason_for_input(sql).map(|s| s.to_string())
@@ -4316,13 +4369,13 @@ mod tests {
         assert!(!p("EXPLAIN ANALYZE SELECT * FROM t"));
 
         // Public wrapper: an unknown engine is an error
-        assert!(dangerous_statement_reason("mysql", "DROP TABLE t")
+        assert!(dangerous_statement_reason("mysql", "DROP TABLE t", true)
             .unwrap()
             .is_some());
-        assert!(dangerous_statement_reason("mysql", "SELECT 1")
+        assert!(dangerous_statement_reason("mysql", "SELECT 1", true)
             .unwrap()
             .is_none());
-        assert!(dangerous_statement_reason("bogus", "DROP TABLE t").is_err());
+        assert!(dangerous_statement_reason("bogus", "DROP TABLE t", true).is_err());
     }
 
     /// The rollback on a failed switch is a compare-and-swap,
@@ -4571,6 +4624,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.rows[0][0], serde_json::json!(0));
+
+        // The marker lifts neither the read-only guard nor the multi-statement guard
+        let marked = "-- @allow_dangerous_statements\nDROP TABLE t";
+        assert!(matches!(
+            run_query(&pool, marked, 10, None, true, false).await,
+            Err(AppError::Readonly(_))
+        ));
+        assert!(matches!(
+            run_query(&pool, &format!("{marked}; DROP TABLE t"), 10, None, false, false).await,
+            Err(AppError::Readonly(_))
+        ));
+        run_query(&pool, "SELECT * FROM t", 10, None, false, false)
+            .await
+            .unwrap();
+        // With Writable on it runs, without allow_dangerous_statements on the connection
+        run_query(&pool, marked, 10, None, false, false)
+            .await
+            .unwrap();
+        assert!(run_query(&pool, "SELECT * FROM t", 10, None, false, false)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn test_has_allow_dangerous_marker() {
+        for sql in [
+            "-- @allow_dangerous_statements\nDROP TABLE t",
+            "\n  --\t@allow_dangerous_statements \r\n-- note\nDROP TABLE t",
+            "-- note\n--\n-- @allow_dangerous_statements\nDROP TABLE t",
+        ] {
+            assert!(has_allow_dangerous_marker(sql), "{sql}");
+        }
+        for sql in [
+            "DROP TABLE t",
+            "DROP TABLE t -- @allow_dangerous_statements",
+            "DROP TABLE t;\n-- @allow_dangerous_statements\nSELECT 1",
+            "--@allow_dangerous_statements\nDROP TABLE t",
+            "-- do not use @allow_dangerous_statements\nDROP TABLE t",
+            "-- @allow_dangerous_statements: false\nDROP TABLE t",
+            "/*\n-- @allow_dangerous_statements\n*/ DROP TABLE t",
+            // Another comment or a blank line in between: the marker belongs to something else
+            "--\n-- @allow_dangerous_statements\n# note\n\nDROP TABLE t",
+            "-- @allow_dangerous_statements\n--\n/* note */\n\nDROP TABLE t",
+            "-- @allow_dangerous_statements\n\nDROP TABLE t",
+            "-- @allow_dangerous_statements\n--\n\n-- other section\n\nDROP TABLE t",
+            "--\n-- Script\n-- @allow_dangerous_statements\n--\r\n\r\nDROP TABLE t",
+        ] {
+            assert!(!has_allow_dangerous_marker(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_dangerous_statement_reason_without_the_setting() {
+        let marked = "-- @allow_dangerous_statements\nDROP TABLE t";
+        let asks = |engine: &str, sql: &str| {
+            dangerous_statement_reason(engine, sql, false)
+                .unwrap()
+                .is_some()
+        };
+        // Everything the guard lets through on the marker has to be asked about
+        for engine in ["mysql", "postgres", "sqlite", "duckdb", "mssql", "dynamodb"] {
+            assert!(asks(engine, marked), "{engine}");
+        }
+        // Refused by a guard anyway, or nothing dangerous
+        assert!(!asks("mysql", "DROP TABLE t"));
+        assert!(!asks("mysql", &format!("{marked}; SELECT 1")));
+        assert!(!asks("mysql", "-- @allow_dangerous_statements\nSELECT 1"));
+        assert!(!asks("redis", "FLUSHALL"));
     }
 
     #[test]

@@ -21,7 +21,8 @@ https://github.com/user-attachments/assets/90439816-49c8-4ebd-a068-b102cfe9c7aa
   Redis, Elasticsearch and DynamoDB with their own editors. Connections live in one YAML file, and passwords can
   come from 1Password.
 - **Writing is off until you turn it on.** Every launch starts in Read-only. `DROP`, `TRUNCATE` and `UPDATE` /
-  `DELETE` without `WHERE` need a per-connection setting, and `SELECT`s get an automatic `LIMIT`.
+  `DELETE` without `WHERE` need a per-connection setting or a marker comment above the statement, and always ask
+  first. `SELECT`s get an automatic `LIMIT`.
 - **Queries are plain .sql files**, one folder per connection, saved as you type. `queryfolio write` / `open` let
   other tools hand you a query.
 - **`:name` parameters** filled from `-- @set` lines or asked for in a dialog.
