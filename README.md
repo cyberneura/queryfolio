@@ -98,6 +98,7 @@ What this means in practice:
 - Window size / position restored across restarts
 - Open a saved query file by path from a `queryfolio://open/<path>` URL or the `queryfolio open <path> [<path> ...]` CLI subcommand (several files at once, each in its own tab) (restricted to files under the query files directory; reuses the running window)
 - Write and open a query file from the CLI with `queryfolio write <connection> <file-name> [content]` (content can also be piped in on stdin) — for AI agents that prepare a query for review
+- **Check for Updates…** (application menu on macOS, Help menu on Windows): downloads the new version, verifies its signature, installs it and restarts, only when you choose it and agree
 - Inspect the configuration without launching the app: `queryfolio --help`, `queryfolio --version`, `queryfolio --list-servers` (`queryfolio --license` prints the third-party licenses)
 
 ## Setup
@@ -337,15 +338,18 @@ Grab the latest installer from the [Releases page](https://github.com/cyberneura
 
 ### Updating
 
-**Check for Updates…** (in the application menu on macOS, the Help menu on Windows) asks GitHub
-for the latest release and tells you whether a newer version is out. Nothing is checked in the
-background: Queryfolio contacts GitHub (`api.github.com`, sending only your IP address and a
-User-Agent) only when you pick the menu item.
+**Check for Updates…** (in the application menu on macOS, the Help menu on Windows) reads
+`latest.json` of the latest GitHub Release and tells you whether a newer version is out. If there
+is one, **Install and Restart** downloads it, checks its signature against the key built into the
+app, installs it and restarts Queryfolio; the tabs that were open come back. Nothing is checked or
+downloaded in the background: Queryfolio contacts GitHub only when you pick the menu item.
 
-- Installed with Homebrew: **Update with Homebrew** runs `brew upgrade --cask queryfolio` and
-  offers to restart. The tap follows new releases within an hour, so right after a release
-  brew may not see it yet.
-- Otherwise: **Open Release Page** opens the Releases page to download the new installer.
+While a manual transaction is open, the update waits: commit or roll it back first, because
+restarting would roll it back without asking.
+
+This works the same however Queryfolio was installed (dmg, installer or Homebrew). Versions up to
+1.33 do not have it: update those once by hand (the dmg / installer from the Releases page, or
+`brew upgrade --cask queryfolio`).
 
 ## Release
 

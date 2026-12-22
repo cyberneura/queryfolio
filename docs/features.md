@@ -18,6 +18,7 @@ database.
 - [Get the result of a query back into the file (Run and Log)](#get-the-result-of-a-query-back-into-the-file-run-and-log)
 - [Read an execution plan as a tree](#read-an-execution-plan-as-a-tree)
 - [Ask Claude Code or Codex in the chat pane](#ask-claude-code-or-codex-in-the-chat-pane)
+- [Update from the menu](#update-from-the-menu)
 
 ## One app for eight kinds of databases
 
@@ -188,3 +189,10 @@ up. See [agent-chat.md](agent-chat.md).
 There are also built-in AI features that use the OpenAI API (an API key in the config): SQL from a sentence, **Fix
 with AI** on an error, and explaining a plan or a statement. The SQL they write is put in the editor and never run
 by itself. They are off until you add the key.
+
+## Update from the menu
+
+**Check for Updates…** (the application menu on macOS, Help on Windows) looks for a newer release only when you
+choose it. If there is one, **Install and Restart** downloads it, checks its signature, installs it and restarts
+Queryfolio with the tabs you had open. While a manual transaction is open the update waits, because restarting
+would roll it back.
