@@ -146,7 +146,9 @@ fn natural_cmp(a: &str, b: &str) -> Ordering {
 ///
 /// Hidden dot-files are excluded. This is consistent with validate_component rejecting names that
 /// start with a dot (= they cannot be opened via CRUD), and keeps the contents of manually placed
-/// hidden files from leaking into search previews.
+/// hidden files from leaking into search previews. Every other name that validate_component would
+/// refuse or change (surrounding whitespace, `\`; only made outside the app) is excluded too:
+/// opening ` report.sql` would read `report.sql`, and `a\b.sql` could not be opened at all.
 ///
 /// Descending order is used so that "new files appear at the top of the list". The default file
 /// name has the form `YYYYMMDD-HHMM`, designed so that name order is chronological order
@@ -162,7 +164,7 @@ fn list_query_file_names(dir: &Path, ext: &str) -> Result<Vec<String>, AppError>
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.path().is_file())
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| !name.starts_with('.'))
+        .filter(|name| validate_component(name).is_ok_and(|valid| valid == name))
         .filter(|name| name.to_ascii_lowercase().ends_with(&suffix))
         .collect();
     // Descending (newest first). The comparison is done on the **part without the extension** in natural order.
@@ -251,20 +253,30 @@ pub fn list_query_file_entries(
 /// One hit of a query file search.
 #[derive(Debug, Clone, serde::Serialize, PartialEq)]
 pub struct FileSearchHit {
+    /// Connection whose folder holds the file (opening the hit switches to it)
+    pub connection: String,
     /// Matched file name (with extension)
     pub file_name: String,
     /// Whether the file name matched the query
     pub name_match: bool,
-    /// First line whose content matched (for preview; None if only the name matched)
+    /// First line whose content matched (for preview; None for name matches, whose content is
+    /// not read)
     pub content_preview: Option<String>,
 }
 
 /// Maximum number of characters in the preview line (anything longer is cut and ends with an ellipsis).
 const PREVIEW_MAX_CHARS: usize = 120;
 
-/// Maximum number of search results. The search stops after this many from the top in descending
-/// name order (newest first) (keeps the modal list short and bounds read cost with many files).
-const MAX_SEARCH_HITS: usize = 50;
+/// Maximum number of file name matches over all folders (keeps the modal list short).
+const MAX_NAME_HITS: usize = 50;
+
+/// Maximum number of content-only matches over all folders. The content pass stops reading
+/// files once it is reached.
+const MAX_CONTENT_HITS: usize = 50;
+
+/// A content pass that has found something sends it at least this often, so one large folder
+/// does not hold back hits it already has.
+const CONTENT_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Format a preview line by trimming surrounding whitespace and limiting its length.
 fn truncate_preview(line: &str) -> String {
@@ -276,50 +288,140 @@ fn truncate_preview(line: &str) -> String {
     format!("{cut}…")
 }
 
-/// Search a connection's query files by file name and content.
-/// Case-insensitive substring match. For content, the first matching line is returned as the
-/// preview. Only files whose name or content matched are returned, in descending name order
-/// (newest first).
-/// (No external process such as rg/grep is used. Query files are few, so reading them in pure
-/// Rust is more robust and has no external dependency or injection surface.)
+/// One connection folder to search.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchFolder {
+    pub connection: String,
+    /// Storage folder name (`ServerConfig::sqlfiles_folder_name`)
+    pub folder: String,
+    /// Query file extension of the connection's engine
+    pub ext: &'static str,
+}
+
+/// Order the folders for a search: `first` (the selected connection) before the rest, which
+/// keep config order (`folders` must be in config order).
+///
+/// Only the first definition of a connection name is kept: the YAML parser accepts a name twice,
+/// and opening a hit resolves the name to its first definition, so a hit from the second one's
+/// folder would open a same-named file in the first one's. Connections sharing a folder and
+/// extension are searched once, under the connection that comes first (so the selected one wins):
+/// searching the folder again would only list the same files twice.
+pub fn order_search_folders(folders: Vec<SearchFolder>, first: Option<&str>) -> Vec<SearchFolder> {
+    let mut names = std::collections::HashSet::new();
+    let folders: Vec<_> = folders
+        .into_iter()
+        .filter(|f| names.insert(f.connection.clone()))
+        .collect();
+    let (mut ordered, rest): (Vec<_>, Vec<_>) = folders
+        .into_iter()
+        .partition(|f| Some(f.connection.as_str()) == first);
+    ordered.extend(rest);
+    let mut seen = std::collections::HashSet::new();
+    ordered.retain(|f| seen.insert((f.folder.clone(), f.ext)));
+    ordered
+}
+
+/// Search the query files of every given folder by file name and content
+/// (case-insensitive substring match), sending hits to `emit` as they are found.
+///
+/// Two passes, so the cheap results do not wait for the expensive ones: the name pass only lists
+/// the folders, the content pass reads the files that did not match by name (the first matching
+/// line becomes the preview). Within a pass, folders go in the given order and files in
+/// descending name order (newest first). Each pass stops at its own cap.
+///
+/// `is_cancelled` is checked before every folder and every file read; a cancelled search returns
+/// false without sending anything more. Folders that cannot be listed (a folder name that fails
+/// validation, a read error) are skipped rather than failing the whole search.
+/// (No external process such as rg/grep is used: no external dependency or injection surface.)
 pub fn search_query_files(
     sqlfiles_dir: &Path,
-    connection: &str,
+    folders: &[SearchFolder],
     query: &str,
-    ext: &str,
-) -> Result<Vec<FileSearchHit>, AppError> {
+    is_cancelled: impl Fn() -> bool,
+    mut emit: impl FnMut(Vec<FileSearchHit>),
+) -> bool {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
-        return Ok(vec![]);
+        return true;
     }
-    let dir = connection_dir(sqlfiles_dir, connection)?;
-    let names = list_query_file_names(&dir, ext)?;
 
-    let mut hits = Vec::new();
-    for name in names {
-        let name_match = name.to_lowercase().contains(&needle);
-        // Content search. Unreadable files (binary etc.) are skipped and picked up by name match only
-        let content_preview = fs::read_to_string(dir.join(&name))
-            .ok()
-            .and_then(|content| {
+    // Name pass. The listings are kept for the content pass
+    let mut listings: Vec<(PathBuf, Vec<String>)> = Vec::with_capacity(folders.len());
+    let mut name_hits = 0;
+    for folder in folders {
+        if is_cancelled() {
+            return false;
+        }
+        let Some(dir) = connection_dir(sqlfiles_dir, &folder.folder).ok() else {
+            listings.push((PathBuf::new(), vec![]));
+            continue;
+        };
+        let names = list_query_file_names(&dir, folder.ext).unwrap_or_default();
+        if name_hits < MAX_NAME_HITS {
+            let hits: Vec<FileSearchHit> = names
+                .iter()
+                .filter(|name| name.to_lowercase().contains(&needle))
+                .take(MAX_NAME_HITS - name_hits)
+                .map(|name| FileSearchHit {
+                    connection: folder.connection.clone(),
+                    file_name: name.clone(),
+                    name_match: true,
+                    content_preview: None,
+                })
+                .collect();
+            if !hits.is_empty() {
+                name_hits += hits.len();
+                emit(hits);
+            }
+        }
+        listings.push((dir, names));
+    }
+
+    // Content pass, over the files the name pass did not report (matched or cut by the cap
+    // alike: a name match is not shown again as a content match)
+    let mut content_hits = 0;
+    for (folder, (dir, names)) in folders.iter().zip(&listings) {
+        let mut batch = Vec::new();
+        let mut last_flush = std::time::Instant::now();
+        for name in names {
+            if is_cancelled() {
+                return false;
+            }
+            if name.to_lowercase().contains(&needle) {
+                continue;
+            }
+            // Unreadable files (binary etc.) are skipped
+            let preview = fs::read_to_string(dir.join(name)).ok().and_then(|content| {
                 content
                     .lines()
                     .find(|line| line.to_lowercase().contains(&needle))
                     .map(truncate_preview)
             });
-        if name_match || content_preview.is_some() {
-            hits.push(FileSearchHit {
-                file_name: name,
-                name_match,
-                content_preview,
-            });
-            // Descending name order (newest first), up to the limit from the top. Later files are not read; stop here
-            if hits.len() >= MAX_SEARCH_HITS {
+            if let Some(preview) = preview {
+                batch.push(FileSearchHit {
+                    connection: folder.connection.clone(),
+                    file_name: name.clone(),
+                    name_match: false,
+                    content_preview: Some(preview),
+                });
+                content_hits += 1;
+            }
+            if content_hits >= MAX_CONTENT_HITS {
                 break;
             }
+            if !batch.is_empty() && last_flush.elapsed() >= CONTENT_FLUSH_INTERVAL {
+                emit(std::mem::take(&mut batch));
+                last_flush = std::time::Instant::now();
+            }
+        }
+        if !batch.is_empty() {
+            emit(batch);
+        }
+        if content_hits >= MAX_CONTENT_HITS {
+            break;
         }
     }
-    Ok(hits)
+    true
 }
 
 /// Return the absolute path of a query file as a string (for "Copy full path").
@@ -1287,7 +1389,7 @@ mod tests {
         assert_eq!(list_query_files(&dir, connection, "sql").unwrap(), expected);
 
         // Search results have the same order (the enumeration is shared via list_query_file_names)
-        let hits = search_query_files(&dir, connection, "2026", "sql").unwrap();
+        let hits = search_all(&dir, &[folder(connection, connection)], "2026");
         assert_eq!(
             hits.iter().map(|h| h.file_name.as_str()).collect::<Vec<_>>(),
             expected
@@ -1521,11 +1623,36 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn folder(connection: &str, folder: &str) -> SearchFolder {
+        SearchFolder {
+            connection: connection.to_string(),
+            folder: folder.to_string(),
+            ext: "sql",
+        }
+    }
+
+    /// Run a search to the end and return the batches in the order they were sent
+    fn search_batches(dir: &Path, folders: &[SearchFolder], query: &str) -> Vec<Vec<FileSearchHit>> {
+        let mut batches = Vec::new();
+        assert!(search_query_files(dir, folders, query, || false, |hits| batches.push(hits)));
+        batches
+    }
+
+    fn search_all(dir: &Path, folders: &[SearchFolder], query: &str) -> Vec<FileSearchHit> {
+        search_batches(dir, folders, query).into_iter().flatten().collect()
+    }
+
+    fn hit_names(hits: &[FileSearchHit]) -> Vec<(String, String)> {
+        hits.iter()
+            .map(|h| (h.connection.clone(), h.file_name.clone()))
+            .collect()
+    }
+
     #[test]
     fn test_search_query_files() {
+        // Arrange
         let dir = test_dir().join("search");
         let connection = "test-conn";
-
         create_query_file(&dir, connection, "users report", "sql").unwrap();
         write_query_file(
             &dir,
@@ -1544,53 +1671,207 @@ mod tests {
             "sql",
         )
         .unwrap();
-
-        // An empty query returns empty
-        assert!(search_query_files(&dir, connection, "  ", "sql").unwrap().is_empty());
-
-        // File name match (case-insensitive)
-        let hits = search_query_files(&dir, connection, "USERS", "sql").unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].file_name, "users report.sql");
-        assert!(hits[0].name_match);
-        // "users" is also in the contents, so a preview is attached
-        assert!(hits[0].content_preview.as_deref().unwrap().contains("users"));
-
-        // Content-only match (the file name is "orders" but the contents contain total)
-        let hits = search_query_files(&dir, connection, "total", "sql").unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].file_name, "orders.sql");
-        assert!(!hits[0].name_match);
-        assert_eq!(
-            hits[0].content_preview.as_deref(),
-            Some("SELECT id, total FROM orders;")
-        );
-
-        // A word in neither gives 0 results
-        assert!(search_query_files(&dir, connection, "zzz", "sql").unwrap().is_empty());
-
-        // A manually placed hidden .sql is excluded from search (its content preview must not leak).
-        // validate_component rejects dot-prefixed names, so it cannot be made via create; reproduce it by
-        // writing the file directly
+        // A manually placed hidden .sql (validate_component rejects dot-prefixed names, so write it
+        // directly): its content preview must not leak into search
         fs::write(
             connection_dir(&dir, connection).unwrap().join(".secret.sql"),
             "SELECT secret_total FROM vault;",
         )
         .unwrap();
-        assert!(search_query_files(&dir, connection, "secret", "sql")
-            .unwrap()
-            .is_empty());
+        let folders = [folder(connection, connection)];
+
+        // Act / Assert
+        // An empty query sends nothing
+        assert!(search_batches(&dir, &folders, "  ").is_empty());
+
+        // File name match (case-insensitive). The content is not read for a name match
+        let hits = search_all(&dir, &folders, "USERS");
+        assert_eq!(
+            hits,
+            vec![FileSearchHit {
+                connection: connection.to_string(),
+                file_name: "users report.sql".to_string(),
+                name_match: true,
+                content_preview: None,
+            }]
+        );
+
+        // Content-only match (the file name is "orders" but the contents contain total)
+        let hits = search_all(&dir, &folders, "total");
+        assert_eq!(
+            hits,
+            vec![FileSearchHit {
+                connection: connection.to_string(),
+                file_name: "orders.sql".to_string(),
+                name_match: false,
+                content_preview: Some("SELECT id, total FROM orders;".to_string()),
+            }]
+        );
+
+        // A word in neither, and the hidden file's contents, give nothing
+        assert!(search_all(&dir, &folders, "zzz").is_empty());
+        assert!(search_all(&dir, &folders, "secret").is_empty());
+
+        // A name with a leading space (made outside the app) would open the trimmed name, so it
+        // is neither listed nor searched
+        fs::write(
+            connection_dir(&dir, connection).unwrap().join(" orders.sql"),
+            "SELECT spaced_total FROM vault;",
+        )
+        .unwrap();
+        assert!(search_all(&dir, &folders, "spaced").is_empty());
+        // A backslash in a name (a separator only on Windows) cannot be opened, so it is left out too
+        #[cfg(unix)]
+        {
+            fs::write(
+                connection_dir(&dir, connection).unwrap().join("part\\orders.sql"),
+                "SELECT slashed_total FROM vault;",
+            )
+            .unwrap();
+            assert!(search_all(&dir, &folders, "slashed").is_empty());
+        }
         assert!(!list_query_files(&dir, connection, "sql")
             .unwrap()
             .iter()
-            .any(|f| f.starts_with('.')));
+            .any(|f| f.starts_with(' ')));
 
-        // A nonexistent connection directory gives 0 results
-        assert!(search_query_files(&dir, "no-such-conn", "users", "sql")
-            .unwrap()
-            .is_empty());
+        // A nonexistent folder and a folder name that fails validation are skipped, not errors
+        let hits = search_all(
+            &dir,
+            &[folder("gone", "no-such-conn"), folder("bad", "../evil"), folder(connection, connection)],
+            "users",
+        );
+        assert_eq!(hit_names(&hits), vec![(connection.to_string(), "users report.sql".to_string())]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_search_query_files_sends_every_name_match_before_any_content_match() {
+        // Arrange: "a" has a content match, "b" has a name match. The name pass must report "b"
+        // before the content pass reads "a"
+        let dir = test_dir().join("search-passes");
+        create_query_file(&dir, "a", "monthly", "sql").unwrap();
+        write_query_file(&dir, "a", "monthly", "-- waf report", "sql").unwrap();
+        create_query_file(&dir, "b", "waf-anomaly-196-check", "sql").unwrap();
+        create_query_file(&dir, "b", "other", "sql").unwrap();
+
+        // Act
+        let batches = search_batches(&dir, &[folder("a", "a"), folder("b", "b")], "WAF");
+
+        // Assert
+        let order: Vec<Vec<(String, String)>> = batches.iter().map(|b| hit_names(b)).collect();
+        assert_eq!(
+            order,
+            vec![
+                vec![("b".to_string(), "waf-anomaly-196-check.sql".to_string())],
+                vec![("a".to_string(), "monthly.sql".to_string())],
+            ]
+        );
+        assert_eq!(batches[1][0].content_preview.as_deref(), Some("-- waf report"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_search_query_files_caps_each_pass() {
+        // Arrange: more name matches and more content matches than either cap
+        let dir = test_dir().join("search-caps");
+        for i in 0..(MAX_NAME_HITS + 5) {
+            let name = format!("hit-{i:03}");
+            create_query_file(&dir, "c", &name, "sql").unwrap();
+            write_query_file(&dir, "c", &name, "select 'hit'", "sql").unwrap();
+        }
+        for i in 0..(MAX_CONTENT_HITS + 5) {
+            let name = format!("body-{i:03}");
+            create_query_file(&dir, "c", &name, "sql").unwrap();
+            write_query_file(&dir, "c", &name, "select 'hit'", "sql").unwrap();
+        }
+
+        // Act
+        let hits = search_all(&dir, &[folder("c", "c")], "hit");
+
+        // Assert: newest names first, and a name match cut by the cap does not come back as a
+        // content match
+        let names: Vec<_> = hits.iter().filter(|h| h.name_match).collect();
+        let contents: Vec<_> = hits.iter().filter(|h| !h.name_match).collect();
+        assert_eq!(names.len(), MAX_NAME_HITS);
+        assert_eq!(names[0].file_name, format!("hit-{:03}.sql", MAX_NAME_HITS + 4));
+        assert_eq!(contents.len(), MAX_CONTENT_HITS);
+        assert!(contents.iter().all(|h| h.file_name.starts_with("body-")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_search_query_files_stops_when_cancelled() {
+        // Arrange
+        let dir = test_dir().join("search-cancel");
+        create_query_file(&dir, "a", "waf", "sql").unwrap();
+        create_query_file(&dir, "b", "waf", "sql").unwrap();
+        let folders = [folder("a", "a"), folder("b", "b")];
+        let checks = std::cell::Cell::new(0);
+        let mut batches = Vec::new();
+
+        // Act: cancelled after the first folder of the name pass
+        let completed = search_query_files(
+            &dir,
+            &folders,
+            "waf",
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() > 1
+            },
+            |hits| batches.push(hits),
+        );
+
+        // Assert
+        assert!(!completed);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0][0].connection, "a");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_order_search_folders_keeps_only_the_first_definition_of_a_name() {
+        // Arrange: "dup" is defined twice with different folders
+        let folders = vec![folder("dup", "first"), folder("other", "other"), folder("dup", "second")];
+
+        // Act
+        let with_selection = order_search_folders(folders.clone(), Some("dup"));
+        let without = order_search_folders(folders, None);
+
+        // Assert
+        let folder_names =
+            |f: &[SearchFolder]| f.iter().map(|f| f.folder.clone()).collect::<Vec<_>>();
+        assert_eq!(folder_names(&with_selection), vec!["first", "other"]);
+        assert_eq!(folder_names(&without), vec!["first", "other"]);
+    }
+
+    #[test]
+    fn test_order_search_folders_puts_the_selected_first_and_drops_shared_folders() {
+        // Arrange: "shared" and "selected" use the same folder; "redis" uses it with another extension
+        let folders = vec![
+            folder("alpha", "alpha"),
+            folder("shared", "common"),
+            folder("selected", "common"),
+            SearchFolder {
+                connection: "redis".to_string(),
+                folder: "common".to_string(),
+                ext: "redis",
+            },
+            folder("beta", "beta"),
+        ];
+
+        // Act
+        let with_selection = order_search_folders(folders.clone(), Some("selected"));
+        let without = order_search_folders(folders, None);
+
+        // Assert
+        let names = |f: &[SearchFolder]| f.iter().map(|f| f.connection.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&with_selection), vec!["selected", "alpha", "redis", "beta"]);
+        assert_eq!(names(&without), vec!["alpha", "shared", "redis", "beta"]);
     }
 
     #[test]

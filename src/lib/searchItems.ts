@@ -1,7 +1,6 @@
 /**
- * Candidates of the Cmd+K search modal (SearchModal.svelte): connections, query files of the
- * selected connection, and the tables already loaded in the TABLES pane
- * (CYBERNEURA-DEV-1208). Pure functions so the ordering and the "no tables unless loaded"
+ * Candidates of the Cmd+K search modal (SearchModal.svelte): connections, query files of
+ * every connection, and the tables already loaded in the TABLES pane (CYBERNEURA-DEV-1208). Pure functions so the ordering and the "no tables unless loaded"
  * rule can be tested without the UI.
  */
 
@@ -84,4 +83,22 @@ export function buildSearchItems(
     ...fileHits.map((hit) => ({ kind: "file" as const, hit })),
     ...tables.map((table) => ({ kind: "table" as const, table })),
   ];
+}
+
+/// Key of a file hit. File names repeat across connections, so the connection is part of it
+/// (JSON rather than a separator, which a name could contain)
+export function fileHitKey(hit: FileSearchHit): string {
+  return JSON.stringify([hit.connection, hit.file_name]);
+}
+
+/// Identity of a candidate across rebuilds of the list (kind + name)
+export function searchItemKey(item: SearchItem): string {
+  switch (item.kind) {
+    case "connection":
+      return `connection:${item.name}`;
+    case "file":
+      return `file:${fileHitKey(item.hit)}`;
+    case "table":
+      return `table:${item.table.qualified_name}`;
+  }
 }
