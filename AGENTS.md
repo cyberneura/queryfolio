@@ -42,6 +42,7 @@ A release starts when the version in `src-tauri/tauri.conf.json` changes on main
 - **Every `uses:` is pinned to a commit SHA** (the trailing comment is the original tag). These jobs handle Apple certificates and credentials, so a tampered action could reach the Secrets or the keychain in later steps. checkout uses `persist-credentials: false` so a token with write permission is not left in `.git/config`. `APPLE_*` is passed only to the macOS steps.
 - **The tauri CLI is invoked as `pnpm exec tauri`** (the macOS build step, and `tauriScript` of tauri-action on Windows). If `tauriScript` is omitted, tauri-action runs `pnpm tauri build` for pnpm projects, which runs the `tauri` script in package.json (`APPLE_SIGNING_IDENTITY='...' tauri`). An inline shell assignment beats the inherited env, so **the `secrets.APPLE_SIGNING_IDENTITY` passed by the workflow would be silently ignored** (and on the Windows shell it is a syntax error as well). `pnpm exec tauri` does not go through the script.
 - **`cancel-in-progress: false` + `queue: max`**: 1 push = 1 version, so a cancelled run's version stays unpublished (while the bump commit stays on main) (it can be picked up again with `workflow_dispatch`, but if nobody notices, it is the same thing). Protecting the running run (`cancel-in-progress: false`) is not enough: the default `queue: single` holds only one pending run and discards the existing pending one on a new push, so `queue: max` (up to 100) is also needed. Not dropping releases is prioritized over CI minutes.
+- **Update files and latest.json** (Check for Updates): both builds pass `--config src-tauri/tauri.release.conf.json` and `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (the updater key, kept in 1Password: **losing it means installed apps can no longer be updated**, and replacing it means they cannot verify the next version). A missing key fails the build up front. macOS builds `--bundles app,dmg` and uploads `Queryfolio_<version>_universal.app.tar.gz` + `.sig` with the dmg; Windows's tauri-action uploads `_x64-setup.exe` + `.sig`. tauri-action's own `latest.json` is off (`includeUpdaterJson: false`; legs would overwrite each other's). The `publish` job downloads both update files and their `.sig`s from the draft, and `scripts/make-latest-json.sh` verifies every signature against `plugins.updater.pubkey` (key id, Ed25519 over the file, trusted comment and its version) before writing `latest.json`, which is attached to the draft before it is published. Because tauri-action does not look at `draft`, the build refuses to upload when the release id is no longer a draft (a re-run of an old failed build would otherwise overwrite published installers). `release-decide.sh` already refuses versions older than the latest, so publishing with `make_latest` never moves Latest backwards (Check for Updates follows `releases/latest`).
 - **Homebrew distribution**: `brew install --cask cyberneura/tap/queryfolio` (the tap is cyberneura/homebrew-tap, `Casks/queryfolio.rb`). **The cask is updated hourly by the tap side** (the tap's `scripts/update.py` looks at each project's latest release and rewrites version / url / sha256). Do not push to the tap from this repository — doing so would mean handing a PAT that can write to the tap to every project. The former `homebrew` job and the `HOMEBREW_TAP_TOKEN` secret are no longer needed (CYBERNEURA-DEV-481).
 - **Weakness**: `pnpm release` pushes directly to main, so it breaks if branch protection (PR required) is enabled (if the version change is merged through a PR instead, the workflow side works unchanged).
 
@@ -80,7 +81,7 @@ A release starts when the version in `src-tauri/tauri.conf.json` changes on main
 | notify.rs | OS notification when a long query finishes in the background (CYBERNEURA-DEV-1480). The frontend reports every run of the result-tab path that took at least a second (`notify_query_finished`, payload `FinishedQuery` built by `src/lib/queryNotify.ts`: connection, outcome, rows, elapsed, statements of a batch — **never the SQL or values**); `should_notify` checks `notify_long_query_seconds` (config, default 20, 0 = off, Settings validates up to 86400) and that the main window is not focused (`is_focused`), `notification_text` builds the text, and `tauri-plugin-notification` (registered in the Builder, called from Rust only, so no JS package or capability) shows it. The command returns whether it handed one to the OS (the plugin does not report whether the OS showed it); the store then remembers the tab and `revealNotifiedTab` selects it on the next window `focus` (or selects it at once when the window already has the focus by then). Elapsed time is measured with `performance.now()`. The outcome is the statement's: a Run and Log re-fetch that fails or is cancelled afterwards still reports `finished`. Clicking a desktop notification has no callback in the plugin; the OS brings the app to the front. The AI chat's tool runs do not go through this path. Not verified on a real macOS / Windows desktop |
 | error.rs | AppError (serialized to a string for the frontend) |
 | quit.rs | macOS only: ⌘Q asks before quitting (an `NSEvent` local monitor registered in `setup`; ported from cyberneura/dagscape). Details under "Manual transactions" (how it combines with `hold_exit_for_transactions`) |
-| update_check.rs | The menu's `Check for Updates…` (CYBERNEURA-DEV-1079; directly below About / Third-Party Licenses). **Only when chosen**, it fetches GitHub's `releases/latest` once with reqwest (no checks at startup or periodically), compares the tag with `package_info().version` numerically as major.minor.patch, and reports via a native dialog (plugin-dialog). If installed with Homebrew (`/opt/homebrew` or `/usr/local` has `Caskroom/queryfolio` and `bin/brew`, **and `brew list --cask queryfolio` lists the running `.app`** — Caskroom alone would update a different app when you are running a copy placed elsewhere by hand), it runs `brew upgrade --cask queryfolio` with `HOMEBREW_AUTO_UPDATE_SECS=0` + `HOMEBREW_NO_ASK=1` (the default ask mode aborts without stdin) + `HOMEBREW_NO_UPGRADE_QUIT_CASKS=1` (brew would quit the running app = itself), and **prompts for a restart only after confirming with `brew list --cask --versions` that the new version was installed** (before the tap catches up, brew silently skips it as "latest" and ends in success). The dialog waits until closed, and further clicks are ignored meanwhile. Otherwise it opens the fixed Release page (it does not open the API's `html_url`). tauri-plugin-updater is not used because it requires registering an update signing key as a Secret |
+| update.rs | The menu's `Check for Updates…` with tauri-plugin-updater, all in Rust (no updater permission for the webview). See "Updates" |
 | about.rs | The About dialog (CYBERNEURA-DEV-1461). The menu's `About Queryfolio` (`show_about`; the app menu on macOS, Help elsewhere) emits `menu-show-about` and the frontend's `AboutModal` shows two lines: `Version N.N.N` and below it `(YYYY-mm-dd HH:MM <zone>)`, the build time in **the local time zone of the machine showing it** (releases are built in UTC by GitHub Actions). The predefined `PredefinedMenuItem::about` is not used: the standard macOS panel shows the version on one line and has no room for the build time. `build.rs` embeds `QUERYFOLIO_BUILT_AT` = Unix seconds (UTC; `SOURCE_DATE_EPOCH` if set; never a formatted string). On release builds it watches a nonexistent path so build.rs reruns every time; dev builds do not (their time can be old). The zone abbreviation comes from `localtime_r`'s `tm_zone` (system tzdata; `libc` is a unix-only direct dependency for this) — **do not switch it to `Intl`**: `Intl.DateTimeFormat(undefined, { timeZoneName: "short" })` depends on the display language and an English-language Mac in Tokyo gets `GMT+9`. Windows has no abbreviations, so `zone` is None and `builtLine` (`src/lib/built.ts`, `tests/built.test.mts`) falls back to `Intl` |
 | skill_files.rs | The Queryfolio skill (`skills/queryfolio`) built into the binary and written to `~/.config/queryfolio/skill` when a chat agent starts (only files that differ; a link is replaced, not followed). **A new file in the skill has to be added to `FILES`** (a test compares the list with the directory). Tests also resolve the links between the files, and run every ```yaml example through the app's config parser plus a list of known keys, because the parser drops an unknown connection key silently |
 | third_party_notices.rs | Embeds THIRD-PARTY-NOTICES.txt (`NOTICES`), and a test that the notices do not disagree with the lock |
@@ -243,6 +244,70 @@ They are collected in `cli.rs`, and `run()` checks them with `cli::info_command_
   `test_version_comes_from_the_tauri_config` prevents the drift from recurring.
 - From the macOS `.app`, `open -a Queryfolio --args --list-servers` does not return stdout.
   Use the installed `queryfolio`, or invoke the binary directly as `Queryfolio.app/Contents/MacOS/queryfolio --list-servers`.
+
+## Updates
+
+Check for Updates… (app menu after About and Third-Party Licenses on macOS; Help menu in the same
+order on Windows) is the only check: there is no automatic one. `update.rs` does it all in Rust:
+
+- The check reads `plugins.updater.endpoints` in `tauri.conf.json`
+  (`releases/latest/download/latest.json`) with a 30 s timeout, then asks "Install and Restart /
+  Later". Nothing is downloaded without that answer. The download has a 15 min timeout (the plugin
+  has none, and a stalled connection would leave the menu item disabled for good); the plugin verifies
+  it against `plugins.updater.pubkey`.
+- Progress is shown in the menu item's own label (`Downloading Update… NN%`), disabled while it runs;
+  an `AtomicBool` stops clicks queued before it was disabled. `build_menu` runs again on a config
+  reload and makes a new item, so the label and state live in managed state; every change runs on the
+  main thread and is applied to the item found in the installed menu (`rebuild_menu` calls
+  `update::refresh_menu` after `set_menu`, for a change that came in between).
+- Dialogs have the main window as parent (a sheet on macOS; without a parent rfd shows a system alert
+  that can open on another display).
+- **Open manual transactions stop the update** (`transactions_blocking_update` in lib.rs): it is
+  checked after "Install and Restart", again after the download (nothing is installed), and once more
+  after installing on macOS (then it does not restart and says the new version starts next time).
+  Restarting drops the connections, which would roll the transactions back without the confirmation
+  that quitting shows. A COMMIT / ROLLBACK in flight also makes it wait. What is left: a transaction
+  begun in the instant between the last check and the exit (macOS), or during the installer hand-off
+  (Windows), is rolled back.
+- While the new version replaces the installed one, `hold_exit_for_transactions` holds every quit
+  path without a dialog (`update::installing`): on macOS the old bundle is moved away before the new
+  one is moved in.
+- On macOS the update is refused when the executable is not inside an `.app` (a development build):
+  the plugin would replace the executable's whole directory.
+- Restart on macOS: `RELAUNCH` is set and `app.exit(0)`; the `RunEvent::Exit` handler stops the chat
+  agents and then `update::relaunch_if_installed` starts the new version **without arguments**
+  (`tauri::process::restart` with `args_os` cut to the executable). `AppHandle::restart` is not used:
+  it relaunches with the launch arguments, and a `write <connection> <file> <content>` launch would
+  write that old content again (an `open` launch would reopen that file). Without arguments the
+  session restore reopens the tabs. It runs after the plugins have handled `Exit`, so single-instance
+  has removed its socket and the new process does not hand itself over to the old one.
+- Windows: the plugin starts the NSIS installer and calls `std::process::exit`, so `RunEvent::Exit`
+  never comes; `on_before_exit` saves the window state and stops the chat agents. The installer
+  relaunches with the launch arguments (the plugin does not let them be replaced), so when they name
+  something to open or write (`launched_with_route`: a `write` would write again or recreate a deleted
+  file, and a gone connection would stop the launch) the relaunch is turned off and the question says so.
+- Quitting during a running autosave debounce (1 s) loses that last edit, the same as Quit.
+
+Only release builds make the signed update files: `src-tauri/tauri.release.conf.json` (passed with
+`--config` in CI) turns on `bundle.createUpdaterArtifacts`. It stays out of `tauri.conf.json` because
+the bundler then requires `TAURI_SIGNING_PRIVATE_KEY`, and local builds would fail. On macOS the update
+file is `Queryfolio.app.tar.gz`, made only when the `app` bundle is in `--bundles`. A `pubkey` that is not
+a key fails the build, but a valid key that does not match `TAURI_SIGNING_PRIVATE_KEY` is only a warning:
+the publish job's check (see the Release section) is what stops such a release.
+
+`tauri-plugin-updater` is held at 2.12 (`~2.12.0`): 2.13 and later need tauri 2.12.
+
+`requireSignedVersion` is on: the app accepts only update files whose signature names the version
+they were built for (the trusted comment's `version:`, written by `@tauri-apps/cli` 2.11.5 and later;
+keep it at 2.11.5+), so a crafted `latest.json` cannot pair a newer version number with an older
+signed build, and `make-latest-json.sh` refuses signatures without it.
+
+To try it locally, generate a throwaway key (`pnpm tauri signer generate --ci -p <pw> -w <file>`),
+build the new version with `TAURI_SIGNING_PRIVATE_KEY=<file>` and a `--config` file that sets that
+key's `pubkey`, and the old one with a lower `version`, an `http://127.0.0.1:<port>/latest.json`
+endpoint and `dangerousInsecureTransportProtocol: true`. Serve a hand-written `latest.json`
+(`darwin-aarch64` / `darwin-x86_64` with the `.app.tar.gz` URL and the `.sig` contents) and the
+`.app.tar.gz`.
 
 ## License notices for dependencies
 

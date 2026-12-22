@@ -133,6 +133,8 @@ tauri-plugin-window-state = "2.4.1"
 tauri-plugin-deep-link = "2.4.9"
 tauri-plugin-single-instance = { version = "2.4.3", features = ["deep-link"] }
 tauri-plugin-notification = "2"
+# 2.13 and later require tauri 2.12; this app is on tauri 2.11 (src/update.rs)
+tauri-plugin-updater = "~2.12.0"
 
 # The About dialog reads the time zone abbreviation (`tm_zone` of `localtime_r`) from the system's
 # tzdata (about.rs). Already in the tree through tokio and others; Windows does not need it

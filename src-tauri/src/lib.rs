@@ -28,7 +28,7 @@ mod settings;
 mod skill_files;
 mod third_party_notices;
 mod tunnel;
-mod update_check;
+mod update;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2899,9 +2899,8 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
     // Place it right under About (the app menu on macOS, the Help menu elsewhere)
     let licenses_item =
         MenuItemBuilder::with_id("show_licenses", "Third-Party Licenses").build(app)?;
-    // Next to them: a manual update check (CYBERNEURA-DEV-1079, update_check.rs)
-    let update_item =
-        MenuItemBuilder::with_id("check_for_updates", "Check for Updates…").build(app)?;
+    // Next to them (update.rs)
+    let update_item = update::menu_item(app)?;
     // Quit / Exit as an app item rather than the predefined one, so that it asks first when a
     // manual transaction is open (hold_exit_for_transactions; CYBERNEURA-DEV-1398)
     let quit_label = if cfg!(target_os = "macos") {
@@ -3030,7 +3029,7 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
 /// config_override_write_command.
 fn rebuild_menu(app: &tauri::AppHandle) {
     match build_menu(app).and_then(|menu| app.set_menu(menu)) {
-        Ok(_) => {}
+        Ok(_) => update::refresh_menu(app),
         Err(e) => eprintln!("[menu] failed to rebuild the menu: {e}"),
     }
 }
@@ -3375,6 +3374,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         // Save the window size and position on exit and restore them at startup
         .plugin(tauri_plugin_window_state::Builder::default().build())
+        // Used only from Rust (update.rs); the webview gets no updater permission
+        .plugin(tauri_plugin_updater::Builder::new().build())
         // If set_menu is done in setup, the macOS app menu gets fixed by tauri's default menu
         // installed before that, so it is passed here
         .menu(build_menu)
@@ -3431,7 +3432,7 @@ pub fn run() {
                     eprintln!("[menu] failed to emit show licenses event: {e}");
                 }
             }
-            "check_for_updates" => update_check::check_for_updates(app),
+            update::MENU_ID => update::check(app),
             #[cfg(target_os = "macos")]
             "install_cli" => install_cli(app.clone()),
             "view_override_config" => {
@@ -3580,10 +3581,47 @@ pub fn run() {
                 }
             }
             // End the chat agents with the app. Waits (bounded) for them to exit, so that the
-            // SIGKILL fallback has run and no agent process outlives Queryfolio
-            tauri::RunEvent::Exit => agent_process::stop_all_and_wait(app),
+            // SIGKILL fallback has run and no agent process outlives Queryfolio. Then start the
+            // new version if Check for Updates… installed one
+            tauri::RunEvent::Exit => {
+                agent_process::stop_all_and_wait(app);
+                update::relaunch_if_installed(app);
+            }
             _ => {}
         });
+}
+
+/// Why an update must not restart the app now, or None. Restarting drops the connections, which
+/// rolls open manual transactions back without the confirmation that quitting shows
+async fn transactions_blocking_update(app: &tauri::AppHandle) -> Option<String> {
+    use std::sync::atomic::Ordering;
+    use tauri::Manager;
+    let state = app.state::<AppState>();
+    if state.exit_confirmed.load(Ordering::SeqCst) || state.exit_prompt_open.load(Ordering::SeqCst)
+    {
+        return Some(
+            "Queryfolio is quitting, or asking whether to quit. Choose Check for Updates… again \
+             if it stays open."
+                .into(),
+        );
+    }
+    let open = state.db.open_transactions().await;
+    if !open.is_empty() {
+        let names: Vec<String> = open.into_iter().map(|(name, _)| name).collect();
+        return Some(format!(
+            "A manual transaction is open on: {}. Commit or roll it back from the editor toolbar, \
+             then choose Check for Updates… again.",
+            names.join(", ")
+        ));
+    }
+    if state.db.transaction_ending() {
+        return Some(
+            "A COMMIT or ROLLBACK is still running. Choose Check for Updates… again once it has \
+             finished."
+                .into(),
+        );
+    }
+    None
 }
 
 /// Label of the quit confirmation's button that rolls back and quits
@@ -3594,10 +3632,15 @@ const ROLL_BACK_AND_QUIT: &str = "Roll Back and Quit";
 /// quits, Cancel keeps the app (and the transactions) open. Rolling back is the only way out:
 /// a commit nobody looked at is not something to do on the way out. If the confirmation cannot
 /// be shown the app stays open, and if the process dies anyway the server rolls back when the
-/// connections drop
+/// connections drop.
+///
+/// Also holds, without a dialog, for the moment an update replaces the installed app (update.rs)
 fn hold_exit_for_transactions(app: &tauri::AppHandle) -> bool {
     use std::sync::atomic::Ordering;
     use tauri::Manager;
+    if update::installing(app) {
+        return true;
+    }
     let state = app.state::<AppState>();
     if state.exit_confirmed.load(Ordering::SeqCst) {
         return false;
@@ -3659,10 +3702,18 @@ fn hold_exit_for_transactions(app: &tauri::AppHandle) -> bool {
         .await
         .unwrap_or_default();
         let state = app.state::<AppState>();
-        state.exit_prompt_open.store(false, Ordering::SeqCst);
-        if matches!(&choice, MessageDialogResult::Custom(label) if label == ROLL_BACK_AND_QUIT) {
-            state.db.rollback_all_transactions().await;
+        let roll_back =
+            matches!(&choice, MessageDialogResult::Custom(label) if label == ROLL_BACK_AND_QUIT);
+        if roll_back {
+            // Before the transactions are taken out: an update that finishes its download now
+            // must see either them or this (transactions_blocking_update), or it would start
+            // replacing the app while this quits. A second quit during the rollback then quits at
+            // once, and the server rolls back when the connections drop
             state.exit_confirmed.store(true, Ordering::SeqCst);
+        }
+        state.exit_prompt_open.store(false, Ordering::SeqCst);
+        if roll_back {
+            state.db.rollback_all_transactions().await;
             app.exit(0);
         }
     });
