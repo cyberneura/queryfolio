@@ -301,6 +301,23 @@ pub fn relaunch_if_installed(app: &AppHandle) {
         return;
     }
     app.cleanup_before_exit();
+    // tauri's restart opens the bundle with `open -g`, which leaves the new window behind
+    // whatever app comes to the front when this one quits
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .ok()
+        .and_then(|exe| crate::cli_install::app_bundle(&exe))
+    {
+        let opened = std::process::Command::new("/usr/bin/open")
+            .arg("-n")
+            .arg(&bundle)
+            .stdin(std::process::Stdio::null())
+            .output();
+        if opened.is_ok_and(|output| output.status.success()) {
+            std::process::exit(0);
+        }
+    }
     let mut env = app.env();
     env.args_os.truncate(1);
     tauri::process::restart(&env);

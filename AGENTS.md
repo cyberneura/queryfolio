@@ -276,7 +276,7 @@ order on Windows) is the only check: there is no automatic one. `update.rs` does
   the plugin would replace the executable's whole directory.
 - Restart on macOS: `RELAUNCH` is set and `app.exit(0)`; the `RunEvent::Exit` handler stops the chat
   agents and then `update::relaunch_if_installed` starts the new version **without arguments**
-  (`tauri::process::restart` with `args_os` cut to the executable). `AppHandle::restart` is not used:
+  (`open -n` on the bundle; tauri's own restart uses `open -g`, which leaves the window behind other apps; `tauri::process::restart` with `args_os` cut to the executable is the fallback). `AppHandle::restart` is not used:
   it relaunches with the launch arguments, and a `write <connection> <file> <content>` launch would
   write that old content again (an `open` launch would reopen that file). Without arguments the
   session restore reopens the tabs. It runs after the plugins have handled `Exit`, so single-instance
@@ -295,7 +295,8 @@ file is `Queryfolio.app.tar.gz`, made only when the `app` bundle is in `--bundle
 a key fails the build, but a valid key that does not match `TAURI_SIGNING_PRIVATE_KEY` is only a warning:
 the publish job's check (see the Release section) is what stops such a release.
 
-`tauri-plugin-updater` is held at 2.12 (`~2.12.0`): 2.13 and later need tauri 2.12.
+Keep `tauri-plugin-updater` at 2.14 or later (it needs tauri 2.12): before 2.13.2 there is no rollback
+when moving the new bundle into place fails on macOS, which can leave no app installed.
 
 `requireSignedVersion` is on: the app accepts only update files whose signature names the version
 they were built for (the trusted comment's `version:`, written by `@tauri-apps/cli` 2.11.5 and later;
@@ -321,6 +322,9 @@ listed at the lock's version, or if a listed version is not in the lock).
 - The Rust side uses cargo-about (`cargo install cargo-about --locked --features cli`).
   `targets` in `src-tauri/about.toml` narrows it to the distribution targets (mac / Windows) only.
   There are many dependencies, so one run takes about 6 minutes. If a license not in `accepted` appears, `--fail` stops it.
+  cargo-about resolves all targets together and can list a crate that no single target links (`zip` is
+  Windows-only for the updater, its `nix` dependency Unix-only); the script keeps only crates reached through
+  normal dependencies in the per-target `cargo metadata --filter-platform` of the three release targets.
   **Do not add GPL / LGPL / AGPL-family licenses to accepted** (it would change the distribution terms).
 - For crates that bundle and statically link C / C++ sources (openssl-src / libssh2-sys / libz-sys /
   libsqlite3-sys / libduckdb-sys), the licenses of the bundled libraries are listed in the
