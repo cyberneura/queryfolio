@@ -11,7 +11,10 @@
 #   This list was determined by having `vite build` emit a sourcemap and counting the node_modules
 #   packages that appear in its sources. If you add a devDependency that gets bundled, add it here too.
 # - Rust: cargo-about (`cargo install cargo-about --locked --features cli`).
-#   The config is src-tauri/about.toml and the format is src-tauri/about.hbs.
+#   The config is src-tauri/about.toml. Only crates that a release target actually ships are listed:
+#   cargo-about resolves all targets together, so it also lists a crate that no single target links
+#   (tauri-plugin-updater → zip is Windows only, and zip → nix is Unix only). The script walks the
+#   normal dependencies of each target (`cargo metadata --filter-platform`) and drops the rest.
 # - Native: libraries that crates ship C / C++ sources for and link statically (OpenSSL / libssh2 /
 #   zlib / SQLite / what DuckDB bundles in third_party). The crate's own license appears in the Rust
 #   section, but the license of the library it bundles is a separate one, so we read the text from the
@@ -38,11 +41,23 @@ TMP=$(mktemp "${OUT}.XXXXXX")
 PROD_JSON=$(mktemp "${OUT}.prod.XXXXXX")
 ALL_JSON=$(mktemp "${OUT}.all.XXXXXX")
 METADATA_JSON=$(mktemp "${OUT}.meta.XXXXXX")
-trap 'rm -f "$TMP" "$PROD_JSON" "$ALL_JSON" "$METADATA_JSON"' EXIT
+ABOUT_JSON=$(mktemp "${OUT}.about.XXXXXX")
+TARGETS=(aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc)
+TARGET_JSONS=()
+for target in "${TARGETS[@]}"; do
+  TARGET_JSONS+=("$(mktemp "${OUT}.${target}.XXXXXX")")
+done
+trap 'rm -f "$TMP" "$PROD_JSON" "$ALL_JSON" "$METADATA_JSON" "$ABOUT_JSON" "${TARGET_JSONS[@]}"' EXIT
 
 pnpm licenses list --prod --json > "$PROD_JSON"
 pnpm licenses list --json > "$ALL_JSON"
 cargo metadata --manifest-path src-tauri/Cargo.toml --locked --format-version 1 > "$METADATA_JSON"
+for i in "${!TARGETS[@]}"; do
+  cargo metadata --manifest-path src-tauri/Cargo.toml --locked --format-version 1 \
+    --filter-platform "${TARGETS[$i]}" > "${TARGET_JSONS[$i]}"
+done
+# --fail: if there is a crate whose license cannot be identified, fail instead of omitting it with a warning
+cargo about generate --manifest-path src-tauri/Cargo.toml --locked --fail --format json -o "$ABOUT_JSON"
 
 {
   cat <<'HEADER'
@@ -141,8 +156,41 @@ NODE
 
 HEADER
 
-  # --fail: if there is a crate whose license cannot be identified, fail instead of omitting it with a warning
-  cargo about generate --manifest-path src-tauri/Cargo.toml --locked --fail src-tauri/about.hbs
+  ABOUT_JSON="$ABOUT_JSON" node - "${TARGET_JSONS[@]}" <<'NODE'
+const fs = require("fs");
+
+const shipped = new Set();
+for (const file of process.argv.slice(2)) {
+  const metadata = JSON.parse(fs.readFileSync(file, "utf8"));
+  const packages = new Map(metadata.packages.map((p) => [p.id, p]));
+  const nodes = new Map(metadata.resolve.nodes.map((n) => [n.id, n]));
+  const stack = [...metadata.workspace_members];
+  const seen = new Set();
+  while (stack.length) {
+    const id = stack.pop();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const pkg = packages.get(id);
+    shipped.add(`${pkg.name} ${pkg.version}`);
+    for (const dep of nodes.get(id).deps) {
+      if (dep.dep_kinds.some((kind) => kind.kind === null)) stack.push(dep.pkg);
+    }
+  }
+}
+
+const about = JSON.parse(fs.readFileSync(process.env.ABOUT_JSON, "utf8"));
+for (const license of about.licenses) {
+  const users = license.used_by.filter((u) => shipped.has(`${u.crate.name} ${u.crate.version}`));
+  if (users.length === 0) continue;
+  let out = "=".repeat(80) + "\n" + `License: ${license.name}\n\nUsed by:\n`;
+  for (const { crate } of users) {
+    out += `  ${crate.name} ${crate.version}${crate.repository ? ` (${crate.repository})` : ""}\n`;
+  }
+  out += `\n${license.text}\n\n`;
+  process.stdout.write(out);
+}
+process.stdout.write("\n");
+NODE
 
   cat <<'HEADER'
 ################################################################################
