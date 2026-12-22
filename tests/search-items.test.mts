@@ -4,6 +4,8 @@ import {
   buildSearchItems,
   matchConnections,
   matchLoadedTables,
+  fileHitKey,
+  searchItemKey,
   type LoadedTables,
 } from "../src/lib/searchItems.ts";
 import type { ConnectionInfo, FileSearchHit, TableInfo } from "../src/lib/api.ts";
@@ -77,4 +79,36 @@ test("tables need a query; terms are whitespace-separated and match schema / nam
     ["orders", "sales.order_items"],
   );
   assert.deepEqual(matchLoadedTables(loaded, "prod", "shop", "order nothing"), []);
+});
+
+test("the same file name in two connections gives two candidates with different keys", () => {
+  // Arrange
+  const hit = (connection: string): FileSearchHit => ({
+    connection,
+    file_name: "waf-anomaly-196-check.sql",
+    name_match: true,
+    content_preview: null,
+  });
+
+  // Act
+  const keys = buildSearchItems([], [hit("prod"), hit("staging")], []).map(searchItemKey);
+
+  // Assert
+  assert.equal(new Set(keys).size, 2);
+});
+
+test("a separator character in names cannot make two file hits share a key", () => {
+  // Arrange: connection "A" + file "B\u0001r.sql" and connection "A\u0001B" + file "r.sql"
+  const hit = (connection: string, file_name: string): FileSearchHit => ({
+    connection,
+    file_name,
+    name_match: true,
+    content_preview: null,
+  });
+
+  // Act
+  const keys = [hit("A", "B\u0001r.sql"), hit("A\u0001B", "r.sql")].map(fileHitKey);
+
+  // Assert
+  assert.notEqual(keys[0], keys[1]);
 });

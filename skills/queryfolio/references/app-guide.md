@@ -18,7 +18,7 @@ help, settings. The panes can be resized by dragging their borders.
 | Keys | Action |
 |---|---|
 | Cmd+Enter | Run the statement at the cursor, or each selected statement in turn |
-| Cmd+K | Search connections, query files and loaded tables |
+| Cmd+K | Search connections, the query files of every connection, and loaded tables |
 | Cmd+W | Close the editor tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Switch editor tabs, last used first |
 | Cmd+, | Settings |
