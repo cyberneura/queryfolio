@@ -30,6 +30,9 @@
 
   const readonlyByConfig = $derived(appStore.selectedConnectionReadonly);
   const writable = $derived(appStore.writable && !readonlyByConfig);
+  const reconnecting = $derived(
+    appStore.selectedConnection !== null && appStore.isReconnecting(appStore.selectedConnection),
+  );
 
   // While running, switch the Run button to a Cancel button,
   // which cancels the query of the running tab (one per connection)
@@ -136,9 +139,11 @@
     {:else}
       <button
         class="rounded bg-green-700 px-3 py-1 text-xs text-white hover:bg-green-600 disabled:opacity-40"
-        title="Run the statement under the cursor (Cmd+Enter)"
+        title={reconnecting
+          ? "Wait for the reconnection to finish"
+          : "Run the statement under the cursor (Cmd+Enter)"}
         data-annotate="button-run-query"
-        disabled={!appStore.selectedConnection}
+        disabled={!appStore.selectedConnection || reconnecting}
         onclick={onRunCurrent}
       >
         <i class="bi bi-play-fill" aria-hidden="true"></i> Run

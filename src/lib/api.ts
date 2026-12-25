@@ -147,6 +147,23 @@ export const getConnections = () =>
 
 export const resetConnections = () => invoke<void>("reset_connections");
 
+export type QueryPhase = "connecting" | "running";
+export type QueryPhaseListener = (phase: QueryPhase) => void;
+
+const invokeWithQueryPhase = <T>(
+  command: string,
+  args: Record<string, unknown>,
+  onPhase?: QueryPhaseListener,
+) => {
+  const channel = onPhase ? new Channel<QueryPhase>(onPhase) : undefined;
+  return invoke<T>(command, { ...args, onPhase: channel ?? null }).finally(() => {
+    // A phase arriving after the result must not update a reused result tab.
+    if (channel) {
+      channel.onmessage = () => {};
+    }
+  });
+};
+
 /// writable is the state of the Writable switch (unspecified / false means read-only, the safe side).
 /// For a config connection with readonly: true, writes are rejected regardless of writable.
 /// If applyDefaultLimit is false, the default_limit from the config is not added automatically
@@ -166,8 +183,9 @@ export const runQuery = (
   logRefetch?: { expectedSchema: string | null },
   transaction?: number | null,
   fullFetch?: { expectedSchema: string | null },
+  onPhase?: QueryPhaseListener,
 ) =>
-  invoke<QueryResult>("run_query", {
+  invokeWithQueryPhase<QueryResult>("run_query", {
     connection,
     sql,
     maxRows,
@@ -176,7 +194,7 @@ export const runQuery = (
     logRefetch: logRefetch ?? null,
     transaction: transaction ?? null,
     fullFetch: fullFetch ?? null,
-  });
+  }, onPhase);
 
 /// Start a manual transaction on the connection (CYBERNEURA-DEV-1398) and return its id. The
 /// backend holds one pooled connection for it, and every run_query of the connection then runs
@@ -253,13 +271,14 @@ export const runLogToFile = (
   sql: string,
   fileName: string,
   expectedSchema: string | null,
+  onPhase?: QueryPhaseListener,
 ) =>
-  invoke<RunLogFile>("run_log_to_file", {
+  invokeWithQueryPhase<RunLogFile>("run_log_to_file", {
     connection,
     sql,
     fileName,
     expectedSchema,
-  });
+  }, onPhase);
 
 /// Returns the query execution history, newest first. search is a substring match on SQL (case-insensitive).
 /// `schema` keeps entries whose recorded database contains it (case-insensitive)
@@ -396,6 +415,18 @@ export const getActiveSchema = (connection: string) =>
 /// (opening a file / schema browser / query).
 export const disconnect = (connection: string) =>
   invoke<void>("disconnect", { connection });
+
+export type ConnectionStatus =
+  | "connecting" | "connected" | "disconnected" | "last_connected" | "unknown";
+
+export const connectionStatus = (connection: string) =>
+  invoke<ConnectionStatus>("connection_status", { connection });
+
+export type ReconnectMode = "manual" | "after_cancellation" | "cancelled_while_connecting";
+
+/// Returns whether a connection was opened.
+export const reconnect = (connection: string, mode: ReconnectMode) =>
+  invoke<boolean>("reconnect", { connection, mode });
 
 /// Returns the list of tables / views. refresh = true discards the cache and re-fetches.
 export const listTables = (connection: string, refresh?: boolean) =>

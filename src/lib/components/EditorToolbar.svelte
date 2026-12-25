@@ -1,6 +1,8 @@
 <script lang="ts">
   import { toast } from "svelte-sonner";
+  import { ask } from "@tauri-apps/plugin-dialog";
   import appStore from "$lib/stores/app.svelte";
+  import { connectionStatus, type ConnectionStatus } from "$lib/api";
   import type { EngineCapabilities } from "$lib/api";
 
   interface Props {
@@ -52,11 +54,98 @@
     capabilities?.supports_manual_transaction ?? false,
   );
   const txConnection = $derived(appStore.selectedConnection);
+  const reconnecting = $derived(
+    txConnection !== null && appStore.isReconnecting(txConnection),
+  );
+  const reconnectBlocker = $derived(
+    txConnection === null ? null : appStore.reconnectBlocker(txConnection),
+  );
+  let status = $state<ConnectionStatus | null>(null);
+  let connectionMenuOpen = $state(false);
+  let connectionMenu: HTMLDivElement | undefined = $state();
+  let connectionButton: HTMLButtonElement | undefined = $state();
+
+  const connectionStates = {
+    connecting: { label: "Connecting…", color: "bg-amber-400" },
+    connected: { label: "Connected", color: "bg-emerald-400" },
+    disconnected: { label: "Disconnected", color: "bg-red-400" },
+    last_connected: { label: "Last seen connected", color: "bg-zinc-500" },
+    unknown: { label: "Unknown", color: "bg-zinc-500" },
+  };
+  const waitingForConnection = $derived(
+    reconnecting || appStore.selectedConnectionRunningTab?.phase === "connecting",
+  );
+  const indicator = $derived(
+    connectionStates[waitingForConnection ? "connecting" : status ?? "unknown"],
+  );
+
+  $effect(() => {
+    // Reset the disclosure when its connection changes.
+    if (txConnection !== null) {
+      status = null;
+    }
+    connectionMenuOpen = false;
+  });
+
+  $effect(() => {
+    const connection = txConnection;
+    if (!connection || reconnecting) {
+      return;
+    }
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      const next = await connectionStatus(connection).catch(() => null);
+      if (!stopped) {
+        status = next;
+        timer = setTimeout(refresh, next === "connecting" ? 1_000 : 5_000);
+      }
+    };
+    void refresh();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  });
+
+  const dismissConnectionMenu = (event: PointerEvent) => {
+    if (connectionMenuOpen && !connectionMenu?.contains(event.target as Node)) {
+      connectionMenuOpen = false;
+    }
+  };
+  const onConnectionMenuKeydown = (event: KeyboardEvent) => {
+    if (connectionMenuOpen && event.key === "Escape") {
+      connectionMenuOpen = false;
+      connectionButton?.focus();
+    }
+  };
+
+  const reconnectSelected = async () => {
+    const connection = txConnection;
+    connectionMenuOpen = false;
+    connectionButton?.focus();
+    if (!connection) {
+      return;
+    }
+    // These engines keep SQL-started transactions on one session.
+    if (/^(duckdb|mssql|sqlserver)$/i.test(engine ?? "")) {
+      const confirmed = await ask(
+        "Reconnecting ends this database session and rolls back any uncommitted changes.",
+        { title: "Reconnect", kind: "warning", okLabel: "Reconnect", cancelLabel: "Cancel" },
+      ).catch(() => false);
+      if (!confirmed || txConnection !== connection) {
+        return;
+      }
+    }
+    void appStore.reconnect(connection);
+  };
+
   const txOpen = $derived(
     txConnection !== null && appStore.transactionOf(txConnection) !== null,
   );
   const txBusy = $derived(
     txConnection === null ||
+      reconnecting ||
       appStore.isTransactionPending(txConnection) ||
       appStore.selectedConnectionRunningTab !== null,
   );
@@ -166,11 +255,52 @@
   };
 </script>
 
+<svelte:window onpointerdowncapture={dismissConnectionMenu} onkeydown={onConnectionMenuKeydown} />
+
 <!-- On a narrow window (e.g. when the chat pane is open), wrap the buttons that do not fit,
      to prevent the button row from overflowing and becoming invisible -->
 <div
   class="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-zinc-700 bg-zinc-900 px-3 py-1"
 >
+  {#if txConnection}
+    <div class="relative" bind:this={connectionMenu}>
+      <button
+        type="button"
+        class="flex items-center gap-1.5 rounded px-1.5 py-1 text-[10px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+        data-annotate="button-connection-status"
+        aria-label={`Connection: ${indicator.label}`}
+        title={`Connection: ${indicator.label}`}
+        aria-expanded={connectionMenuOpen}
+        aria-controls={connectionMenuOpen ? "editor-connection-menu" : undefined}
+        bind:this={connectionButton}
+        onclick={() => {
+          connectionMenuOpen = !connectionMenuOpen;
+        }}
+      >
+        <span class="size-2 rounded-full {indicator.color}" aria-hidden="true"></span>
+        <i class="bi bi-chevron-down" aria-hidden="true"></i>
+      </button>
+      {#if connectionMenuOpen}
+        <div
+          id="editor-connection-menu"
+          class="absolute top-full left-0 z-30 mt-1 min-w-max rounded border border-zinc-700 bg-zinc-900 p-1 text-xs shadow-lg"
+        >
+          <p class="px-2 py-1.5 text-zinc-400" role="status">Connection: {indicator.label}</p>
+          <button
+            type="button"
+            class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-zinc-200 enabled:hover:bg-zinc-800 disabled:text-zinc-500"
+            data-annotate="button-reconnect"
+            disabled={reconnectBlocker !== null}
+            title={reconnectBlocker ?? undefined}
+            onclick={reconnectSelected}
+          >
+            <i class="bi bi-arrow-clockwise" aria-hidden="true"></i> Reconnect
+          </button>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
   {#if engine}
     <span
       class="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-zinc-400"
@@ -231,7 +361,7 @@
         class="max-w-64 rounded border border-zinc-600 bg-zinc-800 px-1.5 py-0.5 font-mono text-xs text-zinc-200 outline-none focus:border-blue-400 disabled:opacity-50"
         data-annotate="select-active-schema"
         value={appStore.activeSchema ?? ""}
-        disabled={appStore.selectedConnectionBatchRunning}
+        disabled={appStore.selectedConnectionBatchRunning || reconnecting}
         title={appStore.selectedConnectionBatchRunning
           ? "Locked while the selected statements run"
           : undefined}

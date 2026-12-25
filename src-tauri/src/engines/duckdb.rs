@@ -189,6 +189,7 @@ pub async fn run_query_cancellable(
     // Serialize execution per connection, then register the cancel target
     // (prevents cancellation crosstalk where the registration and the running statement diverge)
     let _exec = handle.exec.lock().await;
+    crate::db::report_query_phase(crate::db::QueryPhase::Running);
     let cancelled = Arc::new(AtomicBool::new(false));
     let guard = registry.register(
         connection_name,

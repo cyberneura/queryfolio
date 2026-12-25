@@ -621,11 +621,16 @@ pub async fn connect(
         .into_connection_info()?
         .set_redis_settings(redis_settings);
     let client = redis::Client::open(info)?;
+    verify_connection(&client).await?;
+    Ok(client)
+}
+
+pub(crate) async fn verify_connection(client: &redis::Client) -> Result<(), AppError> {
     // Like sqlx connect_with, check reachability and authentication at connect time.
     // PING also gets the connect timeout: with a peer that accepts TCP but never responds
     // (a stalled SSH tunnel / half-open service), this keeps get_pool (called before cancel
     // registration, while DbManager holds its lock) from hanging forever
-    let mut conn = open_connection(&client).await?;
+    let mut conn = open_connection(client).await?;
     let ping_cmd = redis::cmd("PING");
     let ping = ping_cmd.query_async::<String>(&mut conn);
     match tokio::time::timeout(CONNECT_TIMEOUT, ping).await {
@@ -639,7 +644,7 @@ pub async fn connect(
             )));
         }
     }
-    Ok(client)
+    Ok(())
 }
 
 async fn open_connection(client: &redis::Client) -> Result<MultiplexedConnection, AppError> {
@@ -723,6 +728,7 @@ async fn execute_commands(
     max_rows: usize,
 ) -> Result<QueryResult, AppError> {
     let mut conn = open_connection(client).await?;
+    crate::db::report_query_phase(crate::db::QueryPhase::Running);
     if commands.len() == 1 {
         let value = run_command(&mut conn, &commands[0]).await?;
         return Ok(shape_single(&commands[0], value, max_rows));
