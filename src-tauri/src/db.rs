@@ -321,8 +321,9 @@ impl DbManager {
             };
             (inner.generation(name), had_pool, pool)
         };
+        let rebuild_mssql_session = matches!(pool_to_probe, Some(DbPool::MsSql(_)));
         if let Some(pool) = pool_to_probe {
-            if pool_is_reachable(&pool).await? {
+            if pool_is_reachable(&pool).await {
                 return Ok(false);
             }
         }
@@ -347,7 +348,12 @@ impl DbManager {
             }
             // Join a pending initial attempt when it has no cached pool or tunnel.
             // There may already be an SSH agent prompt waiting for the user.
-            if inner.pools.contains_key(name) || inner.tunnels.contains_key(name) {
+            if rebuild_mssql_session && inner.has_live_tunnel(name) {
+                // Attention retired the TDS session. Use the same forward and resolve the
+                // current password again when get_pool builds the new SQL Server handle.
+                inner.pools.remove(name);
+                inner.bump_generation(name);
+            } else if inner.pools.contains_key(name) || inner.tunnels.contains_key(name) {
                 inner.discard_connection(name);
             }
         }
@@ -1060,34 +1066,33 @@ async fn probe_idle_pool<DB: sqlx::Database>(pool: &sqlx::Pool<DB>) -> Connectio
     }
 }
 
-async fn responds_in_time(probe: impl std::future::Future<Output = Result<(), AppError>>) -> bool {
-    matches!(
+async fn service_is_reachable(
+    probe: impl std::future::Future<Output = Result<(), AppError>>,
+) -> bool {
+    // An unanswered probe is inconclusive. An SSH agent may still be waiting for approval.
+    !matches!(
         tokio::time::timeout(CONNECTION_PROBE_TIMEOUT, probe).await,
-        Ok(Ok(()))
+        Ok(Err(_))
     )
 }
 
-async fn pool_is_reachable(pool: &DbPool) -> Result<bool, AppError> {
-    Ok(match pool {
+async fn pool_is_reachable(pool: &DbPool) -> bool {
+    match pool {
         DbPool::MySql(pool) => probe_idle_pool(pool).await != ConnectionStatus::Disconnected,
         DbPool::Postgres(pool) => probe_idle_pool(pool).await != ConnectionStatus::Disconnected,
         DbPool::Sqlite(pool) => !pool.is_closed(),
         DbPool::DuckDb(_) => true,
         DbPool::Redis(client) => {
-            responds_in_time(crate::engines::redis::verify_connection(client)).await
+            service_is_reachable(crate::engines::redis::verify_connection(client)).await
         }
         DbPool::Elasticsearch(client) => {
-            responds_in_time(crate::engines::elasticsearch::verify_connection(client)).await
+            service_is_reachable(crate::engines::elasticsearch::verify_connection(client)).await
         }
         DbPool::DynamoDb(client) => {
-            responds_in_time(crate::engines::dynamodb::verify_connection(client)).await
+            service_is_reachable(crate::engines::dynamodb::verify_connection(client)).await
         }
-        DbPool::MsSql(handle) => {
-            // Attention retires the SQL session. Open its replacement through the same forward.
-            crate::engines::mssql::restore_client(handle).await?;
-            true
-        }
-    })
+        DbPool::MsSql(handle) => crate::engines::mssql::has_client(handle),
+    }
 }
 
 /// An open manual transaction (CYBERNEURA-DEV-1398, DbManager::begin_transaction): the

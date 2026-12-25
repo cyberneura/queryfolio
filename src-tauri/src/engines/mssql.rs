@@ -1115,16 +1115,6 @@ pub(crate) fn has_client(handle: &MsSqlHandle) -> bool {
     handle.client.try_lock().map_or(true, |slot| slot.is_some())
 }
 
-pub(crate) async fn restore_client(handle: &MsSqlHandle) -> Result<(), AppError> {
-    let Ok(mut slot) = handle.client.try_lock() else {
-        return Ok(());
-    };
-    if slot.is_none() {
-        *slot = Some(open_client(&handle.config).await?);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
