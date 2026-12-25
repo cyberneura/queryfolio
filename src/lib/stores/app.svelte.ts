@@ -2512,7 +2512,7 @@ const reconnect = async (connection: string, mode: api.ReconnectMode = "manual")
   const hasEditorTab = editorTabs.some((tab) => tab.connection === connection);
   if (
     reconnectBlocker(connection, mode === "manual") ||
-    (!hasEditorTab && selectedConnection !== connection)
+    (!hasEditorTab && (mode !== "manual" || selectedConnection !== connection))
   ) {
     return;
   }

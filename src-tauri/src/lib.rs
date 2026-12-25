@@ -1101,7 +1101,12 @@ async fn abort_runs(state: &AppState, connection: &str, runs: &[u64], disconnect
     if !state.query_runs.claim_abort(connection, runs) {
         return;
     }
-    if disconnect {
+    // An independent Copy / Export may still use this tunnel. A full fetch waiting for
+    // the same manual transaction would inherit the stuck session, so retire it as usual.
+    if disconnect
+        && (state.query_runs.active(&full_fetch_key(connection)).is_empty()
+            || state.db.transaction(connection).await.is_some())
+    {
         eprintln!("[cancel] '{connection}': aborting a query that did not stop, reconnecting");
         // Disconnect before waking the run: once it returns, the frontend can start the next
         // query on this connection, and a disconnect after that would cut the new query's pool
@@ -3986,6 +3991,41 @@ mod cancel_tests {
         assert!(state.query_runs.active("export").is_empty());
         drop(full_fetch);
         assert!(!connection_has_queries(&state, "export"));
+    }
+
+    #[tokio::test]
+    async fn test_failed_cancel_preserves_independent_export_but_retires_shared_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("export.db");
+        std::fs::File::create(&file).unwrap();
+        let server: ServerConfig = serde_yaml::from_str(&format!(
+            "{{name: export, engine: sqlite, schema: {}}}",
+            serde_json::to_string(&file.to_string_lossy()).unwrap()
+        ))
+        .unwrap();
+        let state = AppState::default();
+        state.db.get_pool(&server).await.unwrap();
+        let _full_fetch = state.query_runs.start(&full_fetch_key("export"));
+
+        {
+            let _run = state.query_runs.start("export");
+            let ids = state.query_runs.active("export");
+            abort_runs(&state, "export", &ids, true).await;
+            assert_eq!(
+                state.db.connection_status("export", false).await,
+                db::ConnectionStatus::Connected
+            );
+        }
+
+        state.db.begin_transaction(&server).await.unwrap();
+        let _run = state.query_runs.start("export");
+        let ids = state.query_runs.active("export");
+        abort_runs(&state, "export", &ids, true).await;
+        assert!(state.db.transaction("export").await.is_none());
+        assert_eq!(
+            state.db.connection_status("export", false).await,
+            db::ConnectionStatus::Disconnected
+        );
     }
 
     /// Aborting `\c` while it connects to the new database must restore the previous one:

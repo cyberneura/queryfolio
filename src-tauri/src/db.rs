@@ -306,6 +306,8 @@ impl DbManager {
                     None => false,
                     Some(DbPool::MySql(pool)) => pool.size() > 0,
                     Some(DbPool::Postgres(pool)) => pool.size() > 0,
+                    Some(DbPool::Redis(_)) => false,
+                    Some(DbPool::MsSql(handle)) => crate::engines::mssql::has_client(handle),
                     Some(_) => true,
                 };
                 if !has_session {
@@ -320,7 +322,7 @@ impl DbManager {
             (inner.generation(name), had_pool, pool)
         };
         if let Some(pool) = pool_to_probe {
-            if pool_is_reachable(&pool).await {
+            if pool_is_reachable(&pool).await? {
                 return Ok(false);
             }
         }
@@ -1065,8 +1067,8 @@ async fn responds_in_time(probe: impl std::future::Future<Output = Result<(), Ap
     )
 }
 
-async fn pool_is_reachable(pool: &DbPool) -> bool {
-    match pool {
+async fn pool_is_reachable(pool: &DbPool) -> Result<bool, AppError> {
+    Ok(match pool {
         DbPool::MySql(pool) => probe_idle_pool(pool).await != ConnectionStatus::Disconnected,
         DbPool::Postgres(pool) => probe_idle_pool(pool).await != ConnectionStatus::Disconnected,
         DbPool::Sqlite(pool) => !pool.is_closed(),
@@ -1080,8 +1082,12 @@ async fn pool_is_reachable(pool: &DbPool) -> bool {
         DbPool::DynamoDb(client) => {
             responds_in_time(crate::engines::dynamodb::verify_connection(client)).await
         }
-        DbPool::MsSql(handle) => crate::engines::mssql::has_client(handle),
-    }
+        DbPool::MsSql(handle) => {
+            // Attention retires the SQL session. Open its replacement through the same forward.
+            crate::engines::mssql::restore_client(handle).await?;
+            true
+        }
+    })
 }
 
 /// An open manual transaction (CYBERNEURA-DEV-1398, DbManager::begin_transaction): the
