@@ -27,6 +27,7 @@ pub const DEFAULT_MAX_ROWS: usize = 1000;
 
 const POOL_MAX_CONNECTIONS: u32 = 3;
 const ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const CONNECTION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Interval, in VM instructions, at which SQLite's progress handler is called.
 /// Smaller values make cancellation more responsive but add execution overhead.
@@ -52,6 +53,40 @@ pub enum DbPool {
     /// SQL Server does not use sqlx and is wired up with tiberius (engines::mssql).
     /// It is a SQL engine, but a single connection is kept behind a Mutex.
     MsSql(crate::engines::mssql::MsSqlHandle),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionStatus {
+    Connecting,
+    Connected,
+    Disconnected,
+    LastConnected,
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconnectMode {
+    Manual,
+    AfterCancellation,
+    CancelledWhileConnecting,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum QueryPhase {
+    Connecting,
+    Running,
+}
+
+tokio::task_local! {
+    // A progress channel belongs to one invoke, including its connection retries.
+    pub(crate) static QUERY_PROGRESS: tauri::ipc::Channel<QueryPhase>;
+}
+
+pub(crate) fn report_query_phase(phase: QueryPhase) {
+    let _ = QUERY_PROGRESS.try_with(|channel| channel.send(phase));
 }
 
 #[derive(Debug, Serialize)]
@@ -163,6 +198,19 @@ impl DbManagerInner {
     fn bump_generation(&mut self, connection: &str) {
         *self.generations.entry(connection.to_string()).or_insert(0) += 1;
     }
+
+    fn discard_connection(&mut self, connection: &str) {
+        self.pools.remove(connection);
+        self.tunnels.remove(connection);
+        self.transactions.remove(connection);
+        self.bump_generation(connection);
+    }
+
+    fn has_live_tunnel(&mut self, connection: &str) -> bool {
+        self.tunnels
+            .get_mut(connection)
+            .is_none_or(SshTunnel::is_alive)
+    }
 }
 
 fn reloaded_while_connecting() -> AppError {
@@ -179,12 +227,161 @@ impl DbManager {
             .clone()
     }
 
+    fn is_connecting(&self, connection: &str) -> bool {
+        self.connecting
+            .lock()
+            .unwrap()
+            .get(connection)
+            .is_some_and(|lock| lock.try_lock().is_err())
+    }
+
+    fn cached_connection_status(
+        &self,
+        inner: &mut DbManagerInner,
+        connection: &str,
+    ) -> ConnectionStatus {
+        if inner.has_live_tunnel(connection) {
+            if let Some(pool) = inner.pools.get(connection) {
+                return match pool {
+                    DbPool::Redis(_) | DbPool::Elasticsearch(_) | DbPool::DynamoDb(_) => {
+                        ConnectionStatus::LastConnected
+                    }
+                    _ => ConnectionStatus::Connected,
+                };
+            }
+        }
+        if self.is_connecting(connection) {
+            ConnectionStatus::Connecting
+        } else {
+            ConnectionStatus::Disconnected
+        }
+    }
+
+    pub async fn connection_status(&self, connection: &str, verify_idle: bool) -> ConnectionStatus {
+        let (pool, generation) = {
+            let mut inner = self.inner.lock().await;
+            let status = self.cached_connection_status(&mut inner, connection);
+            if status != ConnectionStatus::Connected || !verify_idle {
+                return status;
+            }
+            (inner.pools[connection].clone(), inner.generation(connection))
+        };
+        let probe_status = match pool {
+            DbPool::MySql(pool) => probe_idle_pool(&pool).await,
+            DbPool::Postgres(pool) => probe_idle_pool(&pool).await,
+            DbPool::Sqlite(pool) if pool.is_closed() => ConnectionStatus::Disconnected,
+            DbPool::MsSql(handle) if !crate::engines::mssql::has_client(&handle) => {
+                ConnectionStatus::Disconnected
+            }
+            _ => ConnectionStatus::Connected,
+        };
+        let mut inner = self.inner.lock().await;
+        let status = self.cached_connection_status(&mut inner, connection);
+        if status == ConnectionStatus::Connected && inner.generation(connection) == generation {
+            return probe_status;
+        }
+        status
+    }
+
+    /// Explicit reconnects rebuild the pool and tunnel. After cancellation, probe the existing
+    /// connection first so cancelling a healthy query does not reopen its tunnel or ask for auth.
+    pub async fn reconnect(
+        &self,
+        server: &ServerConfig,
+        mode: ReconnectMode,
+        config_epoch: u64,
+    ) -> Result<bool, AppError> {
+        let name = &server.name;
+        let force = mode == ReconnectMode::Manual;
+        let (generation, had_pool, pool_to_probe) = {
+            let mut inner = self.inner.lock().await;
+            if inner.reset_epoch != config_epoch {
+                return Err(reloaded_while_connecting());
+            }
+            let had_pool = inner.pools.contains_key(name);
+            if mode == ReconnectMode::CancelledWhileConnecting && inner.has_live_tunnel(name) {
+                // A cancelled attempt without any established session may still have an SSH
+                // agent prompt waiting on a blocking worker. This includes an empty cached pool.
+                let has_session = match inner.pools.get(name) {
+                    None => false,
+                    Some(DbPool::MySql(pool)) => pool.size() > 0,
+                    Some(DbPool::Postgres(pool)) => pool.size() > 0,
+                    Some(DbPool::Redis(_)) => false,
+                    Some(DbPool::MsSql(handle)) => crate::engines::mssql::has_client(handle),
+                    Some(_) => true,
+                };
+                if !has_session {
+                    return Ok(false);
+                }
+            }
+            let pool = if !force && inner.has_live_tunnel(name) {
+                inner.pools.get(name).cloned()
+            } else {
+                None
+            };
+            (inner.generation(name), had_pool, pool)
+        };
+        let rebuild_mssql_session = matches!(pool_to_probe, Some(DbPool::MsSql(_)));
+        if let Some(pool) = pool_to_probe {
+            if pool_is_reachable(&pool).await {
+                return Ok(false);
+            }
+        }
+
+        {
+            let mut inner = self.inner.lock().await;
+            if !inner.still_current(name, generation)? {
+                return Ok(false);
+            }
+            if !force && !had_pool && inner.pools.contains_key(name) && inner.has_live_tunnel(name) {
+                // Another caller finished connecting after we read the snapshot.
+                return Ok(false);
+            }
+            inner.prune_closed_transactions();
+            if inner.transactions.contains_key(name) {
+                if !force {
+                    return Ok(false);
+                }
+                return Err(AppError::Session(
+                    "Commit or roll back the manual transaction before reconnecting".into(),
+                ));
+            }
+            // Join a pending initial attempt when it has no cached pool or tunnel.
+            // There may already be an SSH agent prompt waiting for the user.
+            if rebuild_mssql_session && inner.has_live_tunnel(name) {
+                // Attention retired the TDS session. Use the same forward and resolve the
+                // current password again when get_pool builds the new SQL Server handle.
+                inner.pools.remove(name);
+                inner.bump_generation(name);
+            } else if inner.pools.contains_key(name) || inner.tunnels.contains_key(name) {
+                inner.discard_connection(name);
+            }
+        }
+        self.get_pool_for_epoch(server, Some(config_epoch)).await?;
+        Ok(true)
+    }
+
     pub async fn get_pool(&self, server: &ServerConfig) -> Result<DbPool, AppError> {
         // Note the reset epoch the caller's ServerConfig belongs to before waiting
         // on the per-connection lock: a reload while waiting (e.g. behind another
         // caller that is connecting) must not let this stale config be cached
+        self.get_pool_for_epoch(server, None).await
+    }
+
+    pub async fn config_epoch(&self) -> u64 {
+        self.inner.lock().await.reset_epoch
+    }
+
+    async fn get_pool_for_epoch(
+        &self,
+        server: &ServerConfig,
+        expected_epoch: Option<u64>,
+    ) -> Result<DbPool, AppError> {
         let entry_epoch = {
             let inner = self.inner.lock().await;
+            if expected_epoch.is_some_and(|epoch| epoch != inner.reset_epoch) {
+                return Err(reloaded_while_connecting());
+            }
             if let Some(pool) = inner.pools.get(&server.name) {
                 return Ok(pool.clone());
             }
@@ -204,6 +401,10 @@ impl DbManager {
             // other connections are not blocked while this one connects
             let (server, tunnel_port, generation) = {
                 let inner = self.inner.lock().await;
+                let generation = inner.generation(&server.name);
+                if generation.0 != entry_epoch {
+                    return Err(reloaded_while_connecting());
+                }
                 if let Some(pool) = inner.pools.get(&server.name) {
                     return Ok(pool.clone());
                 }
@@ -213,10 +414,6 @@ impl DbManager {
                     server.schema = Some(schema.clone());
                 }
                 let tunnel_port = inner.tunnels.get(&server.name).map(|t| t.local_port);
-                let generation = inner.generation(&server.name);
-                if generation.0 != entry_epoch {
-                    return Err(reloaded_while_connecting());
-                }
                 (server, tunnel_port, generation)
             };
             let mut server = server;
@@ -448,11 +645,7 @@ impl DbManager {
     /// The active schema selection (schema_overrides) is UI state, so it is kept,
     /// so that the next reconnect uses the same schema.
     pub async fn disconnect(&self, connection: &str) {
-        let mut inner = self.inner.lock().await;
-        inner.pools.remove(connection);
-        inner.tunnels.remove(connection);
-        inner.transactions.remove(connection);
-        inner.bump_generation(connection);
+        self.inner.lock().await.discard_connection(connection);
     }
 
     /// Switches the active schema (database) of a connection.
@@ -845,6 +1038,60 @@ impl DbConnection {
             }
         }
         Ok(())
+    }
+}
+
+/// The toolbar can observe existing sessions without opening a socket or requesting credentials.
+async fn probe_idle_pool<DB: sqlx::Database>(pool: &sqlx::Pool<DB>) -> ConnectionStatus {
+    let Some(mut conn) = pool.try_acquire() else {
+        // With no idle session to ping, a nonempty pool may be busy with other work.
+        return if pool.size() > 0 && !pool.is_closed() {
+            ConnectionStatus::Connected
+        } else {
+            ConnectionStatus::Disconnected
+        };
+    };
+    let response = tokio::time::timeout(CONNECTION_PROBE_TIMEOUT, conn.ping()).await;
+    if matches!(response, Ok(Ok(()))) {
+        return ConnectionStatus::Connected;
+    }
+    // A failed socket does not condemn other sessions. Some may be doing work that is
+    // deliberately outside QueryRuns (such as Copy / Export) and must keep their tunnel.
+    let other_sessions = pool.size() > 1;
+    conn.close_on_drop();
+    if other_sessions || response.is_err() {
+        ConnectionStatus::Unknown
+    } else {
+        ConnectionStatus::Disconnected
+    }
+}
+
+async fn service_is_reachable(
+    probe: impl std::future::Future<Output = Result<(), AppError>>,
+) -> bool {
+    // An unanswered probe is inconclusive. An SSH agent may still be waiting for approval.
+    !matches!(
+        tokio::time::timeout(CONNECTION_PROBE_TIMEOUT, probe).await,
+        Ok(Err(_))
+    )
+}
+
+async fn pool_is_reachable(pool: &DbPool) -> bool {
+    match pool {
+        DbPool::MySql(pool) => probe_idle_pool(pool).await != ConnectionStatus::Disconnected,
+        DbPool::Postgres(pool) => probe_idle_pool(pool).await != ConnectionStatus::Disconnected,
+        DbPool::Sqlite(pool) => !pool.is_closed(),
+        DbPool::DuckDb(_) => true,
+        DbPool::Redis(client) => {
+            service_is_reachable(crate::engines::redis::verify_connection(client)).await
+        }
+        DbPool::Elasticsearch(client) => {
+            service_is_reachable(crate::engines::elasticsearch::verify_connection(client)).await
+        }
+        DbPool::DynamoDb(client) => {
+            service_is_reachable(crate::engines::dynamodb::verify_connection(client)).await
+        }
+        DbPool::MsSql(handle) => crate::engines::mssql::has_client(handle),
     }
 }
 
@@ -1657,6 +1904,7 @@ pub async fn run_query_cancellable(
         .await;
     }
     if let DbPool::Elasticsearch(client) = pool {
+        report_query_phase(QueryPhase::Running);
         return crate::engines::elasticsearch::run_query_cancellable(
             client,
             registry,
@@ -1687,6 +1935,7 @@ pub async fn run_query_cancellable(
     // so auto_limit is not passed; the row count is bounded by the
     // ExecuteStatement limit parameter + max_rows (on the module side)
     if let DbPool::DynamoDb(client) = pool {
+        report_query_phase(QueryPhase::Running);
         return crate::engines::dynamodb::run_query_cancellable(
             client,
             registry,
@@ -1945,6 +2194,7 @@ async fn run_on_connection_cancellable(
     };
 
     let guard = registry.register(connection_name, target, cancelled);
+    report_query_phase(QueryPhase::Running);
     let result = run_query_on(
         conn,
         sql,
@@ -4432,6 +4682,103 @@ mod tests {
         manager.disconnect("conn").await;
     }
 
+    #[tokio::test]
+    async fn test_reconnect_preserves_healthy_pool_and_schema_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selected.db");
+        std::fs::File::create(&path).unwrap();
+        let server: ServerConfig =
+            serde_yaml::from_str("{name: conn, engine: sqlite, schema: missing.db}").unwrap();
+        let manager = DbManager::default();
+        let config_epoch = manager.config_epoch().await;
+        manager
+            .set_schema_override(&server.name, path.to_str().unwrap().into())
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.connection_status(&server.name, true).await,
+            ConnectionStatus::Disconnected
+        );
+        assert!(!manager
+            .reconnect(&server, ReconnectMode::CancelledWhileConnecting, config_epoch)
+            .await
+            .unwrap());
+        assert!(manager.inner.lock().await.pools.is_empty());
+
+        assert!(manager
+            .reconnect(&server, ReconnectMode::AfterCancellation, config_epoch)
+            .await
+            .unwrap());
+        assert_eq!(
+            manager.connection_status(&server.name, true).await,
+            ConnectionStatus::Connected
+        );
+        let generation = manager.inner.lock().await.generation(&server.name);
+        assert!(!manager
+            .reconnect(&server, ReconnectMode::AfterCancellation, config_epoch)
+            .await
+            .unwrap());
+        assert_eq!(
+            manager.inner.lock().await.generation(&server.name),
+            generation
+        );
+
+        let transaction = manager.begin_transaction(&server).await.unwrap();
+        assert!(manager
+            .reconnect(&server, ReconnectMode::Manual, config_epoch)
+            .await
+            .is_err());
+        assert_eq!(
+            manager.transaction(&server.name).await.unwrap().id,
+            transaction
+        );
+        manager
+            .end_transaction(&server.name, transaction, false)
+            .await
+            .unwrap();
+
+        assert!(manager
+            .reconnect(&server, ReconnectMode::Manual, config_epoch)
+            .await
+            .unwrap());
+        assert_ne!(
+            manager.inner.lock().await.generation(&server.name),
+            generation
+        );
+        assert_eq!(
+            manager.schema_override(&server.name).await.as_deref(),
+            path.to_str()
+        );
+
+        let DbPool::Sqlite(pool) = manager.get_pool(&server).await.unwrap() else {
+            panic!("expected a SQLite pool");
+        };
+        pool.close().await;
+        assert_eq!(
+            manager.connection_status(&server.name, true).await,
+            ConnectionStatus::Disconnected
+        );
+        assert!(manager
+            .reconnect(&server, ReconnectMode::AfterCancellation, config_epoch)
+            .await
+            .unwrap());
+        let pool = manager.get_pool(&server).await.unwrap();
+        assert!(run_query(&pool, "SELECT 1", 10, None, false, false)
+            .await
+            .is_ok());
+
+        manager.reset().await;
+        assert!(manager
+            .reconnect(&server, ReconnectMode::Manual, config_epoch)
+            .await
+            .is_err());
+        assert!(manager
+            .get_pool_for_epoch(&server, Some(config_epoch))
+            .await
+            .is_err());
+        assert!(manager.inner.lock().await.pools.is_empty());
+    }
+
     /// A connection that is still connecting (here: a server that accepts TCP but
     /// never answers the handshake) must not block other connections. Establishing
     /// a pool used to hold the manager-wide lock, so every other connection's
@@ -4468,6 +4815,10 @@ mod tests {
         // Let the slow connection start connecting first
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(!slow_task.is_finished());
+        assert_eq!(
+            manager.connection_status("slow", true).await,
+            ConnectionStatus::Connecting
+        );
 
         let pool = tokio::time::timeout(std::time::Duration::from_secs(5), manager.get_pool(&fast))
             .await
@@ -4480,6 +4831,11 @@ mod tests {
         assert!(!slow_task.is_finished());
 
         slow_task.abort();
+        let _ = slow_task.await;
+        assert_eq!(
+            manager.connection_status("slow", true).await,
+            ConnectionStatus::Disconnected
+        );
         accept.abort();
     }
 
@@ -5496,6 +5852,46 @@ mod tests {
                 .unwrap();
         assert_eq!(result.row_count, 1);
         assert_eq!(result.rows[0][0], serde_json::json!(1));
+    }
+
+    #[tokio::test]
+    async fn test_query_phase_reports_running_after_acquiring_session() {
+        let pool = make_test_pool().await;
+        let DbPool::Sqlite(sqlite) = &pool else {
+            panic!("expected a SQLite pool");
+        };
+        let held = sqlite.acquire().await.unwrap();
+        let (phases, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let channel = tauri::ipc::Channel::new(move |body| {
+            let _ = phases.send(body);
+            Ok(())
+        });
+        let run = tokio::spawn(async move {
+            let registry = CancelRegistry::default();
+            QUERY_PROGRESS
+                .scope(channel, async {
+                    report_query_phase(QueryPhase::Connecting);
+                    run_query_cancellable(
+                        &pool,
+                        &registry,
+                        "conn",
+                        "SELECT 1",
+                        10,
+                        None,
+                        ReadonlyGuard::Off,
+                        false,
+                    )
+                    .await
+                })
+                .await
+        });
+
+        use tauri::ipc::InvokeResponseBody::Json;
+        assert!(matches!(observed.recv().await, Some(Json(s)) if s == "\"connecting\""));
+        assert!(observed.try_recv().is_err());
+        drop(held);
+        assert!(matches!(observed.recv().await, Some(Json(s)) if s == "\"running\""));
+        assert_eq!(run.await.unwrap().unwrap().row_count, 1);
     }
 
     #[tokio::test]

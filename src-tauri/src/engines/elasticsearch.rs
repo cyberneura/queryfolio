@@ -154,6 +154,11 @@ pub async fn connect(
             .map(str::to_string),
         password: server.password.clone(),
     };
+    verify_connection(&es).await?;
+    Ok(es)
+}
+
+pub(crate) async fn verify_connection(es: &EsClient) -> Result<(), AppError> {
     // As with sqlx's connect_with, check reachability and authentication at connect time.
     // The check request also gets a timeout: so that get_pool does not stall indefinitely on a peer
     // that accepts TCP but never responds (e.g. a stalled SSH tunnel)
@@ -162,7 +167,7 @@ pub async fn connect(
         path: "/".into(),
         body: None,
     };
-    let confirm = send_request(&es, &root);
+    let confirm = send_request(es, &root);
     match tokio::time::timeout(CONNECT_TIMEOUT, confirm).await {
         Ok(Ok((status, body))) => {
             if !status.is_success() {
@@ -177,7 +182,7 @@ pub async fn connect(
             )));
         }
     }
-    Ok(es)
+    Ok(())
 }
 
 impl EsClient {

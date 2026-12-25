@@ -33,6 +33,13 @@ There is no save shortcut to remember: query files are saved automatically.
 
 ## Running queries
 
+- The dot above the editor shows the selected connection's status. Click it to see the status
+  and choose **Reconnect**. When a query is cancelled, Queryfolio tests the connection and
+  reconnects if needed. Cancelling the first connection attempt leaves it stopped so a new login
+  prompt does not immediately appear. Engines that open connections per request show
+  **Last seen connected** after a successful connection.
+- A query shows **Connecting...** while it waits for a database connection, then **Running...**
+  when it proceeds to execution.
 - The **Read-only | Writable** switch in the toolbar is set to Read-only at every launch and after
   switching to another connection: only reading statements run. Click **Writable** to allow writes. On a
   `readonly: true` connection there is a lock on it and Writable cannot be clicked.

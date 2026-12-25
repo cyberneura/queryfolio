@@ -1,6 +1,7 @@
 import { toast } from "svelte-sonner";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { ask } from "@tauri-apps/plugin-dialog";
+import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import * as api from "$lib/api";
 import type { LoadedTables } from "$lib/searchItems";
 import type {
@@ -70,6 +71,7 @@ export interface ResultTab {
   /// Execution was aborted by a cancel request (shown differently from an error)
   cancelled: boolean;
   running: boolean;
+  phase: api.QueryPhase | null;
   /// Asking the AI for an error fix suggestion (spinner shown, prevents duplicate runs)
   fixing: boolean;
   /// Fix suggestion SQL returned by the AI (null if none). It is never run automatically;
@@ -1005,7 +1007,7 @@ const maybeDisconnectIfIdle = (connection: string) => {
   if (transactionOf(connection) !== null) {
     return;
   }
-  if (isConnectionRunning(connection)) {
+  if (isConnectionRunning(connection) || outputFetches.has(connection)) {
     return;
   }
   resourcesLoaded.delete(connection);
@@ -1238,6 +1240,10 @@ const changeActiveSchema = async (schema: string): Promise<boolean> => {
     // start exclude each other: runBatch / rerunTab refuse while the connection is switching
     if (isBatchRunning(connection)) {
       toast.warning("Wait for the running statements to finish before switching the database.");
+      return false;
+    }
+    if (isReconnecting(connection)) {
+      toast.warning("Wait for the reconnection to finish before switching the database.");
       return false;
     }
     switching = true;
@@ -2365,7 +2371,11 @@ const syncTransactions = async () => {
 
 /// Start a manual transaction on the connection (Manual in the editor toolbar)
 const startTransaction = async (connection: string): Promise<boolean> => {
-  if (isTransactionPending(connection) || transactionOf(connection) !== null) {
+  if (
+    isTransactionPending(connection) ||
+    isReconnecting(connection) ||
+    transactionOf(connection) !== null
+  ) {
     return false;
   }
   // The reload asked about the transactions open when it started; one begun meanwhile would
@@ -2468,6 +2478,7 @@ const setManualTransaction = async (connection: string, manual: boolean): Promis
 const isConnectionRunning = (connection: string): boolean =>
   // Between ending a transaction and the next BEGIN, a statement would run auto-committed
   isTransactionPending(connection) ||
+  isReconnecting(connection) ||
   resultTabs.some((t) => t.running && t.connection === connection) ||
   applyingConnections.has(connection) ||
   // AI chat tool execution also uses this connection's pool. If it is cut during execution,
@@ -2477,7 +2488,64 @@ const isConnectionRunning = (connection: string): boolean =>
 
 /// Number of database switches (setActiveSchema) in flight per connection. A count, because two
 /// switches can overlap and the first to finish must not lift the guard for the other
-const schemaSwitchingConnections = new Map<string, number>();
+const schemaSwitchingConnections = new SvelteMap<string, number>();
+
+const reconnectingConnections = new SvelteSet<string>();
+const outputFetches = new SvelteMap<string, number>();
+
+const isReconnecting = (connection: string) => reconnectingConnections.has(connection);
+
+const reconnectBlocker = (connection: string, force = true): string | null => {
+  if (force && transactionOf(connection) !== null) {
+    return "Commit or roll back the manual transaction before reconnecting.";
+  }
+  if (reloadsInProgress > 0 || schemaSwitchingConnections.has(connection)) {
+    return "Wait for the connection settings to finish updating.";
+  }
+  if (isConnectionRunning(connection) || outputFetches.has(connection)) {
+    return "Wait for the current operation to finish before reconnecting.";
+  }
+  return null;
+};
+
+const reconnect = async (connection: string, mode: api.ReconnectMode = "manual") => {
+  const hasEditorTab = editorTabs.some((tab) => tab.connection === connection);
+  if (
+    reconnectBlocker(connection, mode === "manual") ||
+    (!hasEditorTab && (mode !== "manual" || selectedConnection !== connection))
+  ) {
+    return;
+  }
+  reconnectingConnections.add(connection);
+  const resetGen = connectionsResetGen;
+  try {
+    if (
+      await api.reconnect(connection, mode) &&
+      resetGen === connectionsResetGen &&
+      selectedConnection === connection
+    ) {
+      void ensureConnectionResources(connection);
+    }
+  } catch (e) {
+    if (resetGen === connectionsResetGen && reloadsInProgress === 0) {
+      resourcesLoaded.delete(connection);
+      toast.error(`Could not reconnect to ${connection}`, {
+        description: toErrorMessage(e),
+      });
+    }
+  } finally {
+    reconnectingConnections.delete(connection);
+    if (
+      resetGen === connectionsResetGen &&
+      (hasEditorTab || selectedConnection !== connection)
+    ) {
+      maybeDisconnectIfIdle(connection);
+    }
+  }
+};
+
+const recoverAfterCancellation = (connection: string, phase: api.QueryPhase | null) =>
+  reconnect(connection, phase === "connecting" ? "cancelled_while_connecting" : "after_cancellation");
 
 /// Why a batch cannot start on the connection right now (null = it can). Checked synchronously
 /// right before executeBatchInTab marks the tab running, so nothing can slip in between
@@ -2539,6 +2607,7 @@ const prepareTargetTab = (newTab = false): ResultTab | null => {
     error: null,
     cancelled: false,
     running: false,
+    phase: null,
     fixing: false,
     fixSuggestion: null,
     batch: null,
@@ -2558,9 +2627,10 @@ const prepareTargetTab = (newTab = false): ResultTab | null => {
 /// stopped by Cancel. It must handle its own errors (a throw would be taken for a query failure)
 const executeTab = async (
   tab: ResultTab,
-  afterRun?: (result: QueryResult) => Promise<void>,
+  afterRun?: (result: QueryResult, setPhase: api.QueryPhaseListener) => Promise<void>,
 ): Promise<QueryResult | null> => {
   tab.running = true;
+  tab.phase = "connecting";
   // Clear before running so a failure does not lead to mistaking or wrongly exporting the previous result
   tab.result = null;
   tab.error = null;
@@ -2574,6 +2644,9 @@ const executeTab = async (
   let result: QueryResult | null = null;
   let error: string | null = null;
   let cancelled = false;
+  const setPhase: api.QueryPhaseListener = (phase) => {
+    tab.phase = phase;
+  };
   const transaction = transactionOf(tab.connection);
   try {
     result = await api.runQuery(
@@ -2584,9 +2657,11 @@ const executeTab = async (
       undefined,
       undefined,
       transaction,
+      undefined,
+      setPhase,
     );
     if (afterRun) {
-      await afterRun(result);
+      await afterRun(result, setPhase);
     }
   } catch (e) {
     const message = toErrorMessage(e);
@@ -2597,7 +2672,9 @@ const executeTab = async (
       error = message;
     }
   }
+  const stoppedPhase = tab.phase;
   tab.running = false;
+  tab.phase = null;
   queryCompletions += 1;
   // A cancel that could not stop the statement discards the pool, and the transaction with it
   if (transaction !== null) {
@@ -2628,6 +2705,9 @@ const executeTab = async (
     // so align the schema recorded in the tab with it too
     tab.schema = result.switched_schema;
     applySwitchedSchema(tab.connection, result.switched_schema);
+  }
+  if (cancelled) {
+    void recoverAfterCancellation(tab.connection, stoppedPhase);
   }
   // The tunnel cannot be cut while a query is running, so if only the query kept running after
   // all editor tabs were closed, re-evaluate the disconnect at this point, when it completes.
@@ -2814,6 +2894,10 @@ const fetchResultWithoutDefaultLimit = async (
   if (!(await api.canRerunForOutput(connection, sql))) {
     return null;
   }
+  if (isReconnecting(connection)) {
+    throw new Error("Wait for the reconnection to finish before fetching the full result.");
+  }
+  outputFetches.set(connection, (outputFetches.get(connection) ?? 0) + 1);
   try {
     return await api.runQuery(
       connection,
@@ -2832,6 +2916,14 @@ const fetchResultWithoutDefaultLimit = async (
       return SCHEMA_CHANGED;
     }
     throw e;
+  } finally {
+    const remaining = (outputFetches.get(connection) ?? 1) - 1;
+    if (remaining > 0) {
+      outputFetches.set(connection, remaining);
+    } else {
+      outputFetches.delete(connection);
+      maybeDisconnectIfIdle(connection);
+    }
   }
 };
 
@@ -2878,10 +2970,13 @@ const runQueryForLog = async (
   output: string | null,
 ): Promise<{ result: QueryResult; logFetch: RunLogFetch } | null> => {
   let logFetch: RunLogFetch = { kind: "shown" };
+  let cancelledConnection: string | null = null;
+  let refetchPhase: api.QueryPhase = "connecting";
   const afterRun = async (
     result: QueryResult,
     connection: string,
     schema: string | null,
+    setPhase: api.QueryPhaseListener,
   ) => {
     if (!runLogNeedsFullFetch(result)) {
       return;
@@ -2895,11 +2990,16 @@ const runQueryForLog = async (
       if (!(await api.canRerunForOutput(connection, sql))) {
         return;
       }
+      setPhase("connecting");
+      const onPhase: api.QueryPhaseListener = (phase) => {
+        refetchPhase = phase;
+        setPhase(phase);
+      };
       logFetch =
         output !== null
           ? {
               kind: "file",
-              file: await api.runLogToFile(connection, sql, output, schema),
+              file: await api.runLogToFile(connection, sql, output, schema, onPhase),
             }
           : {
               kind: "full",
@@ -2910,17 +3010,25 @@ const runQueryForLog = async (
                 undefined,
                 false,
                 { expectedSchema: schema },
+                undefined,
+                undefined,
+                onPhase,
               ),
             };
     } catch (e) {
       const message = toErrorMessage(e);
-      logFetch =
-        message === api.CANCELLED_ERROR_MESSAGE
-          ? { kind: "cancelled" }
-          : { kind: "failed", error: message };
+      if (message === api.CANCELLED_ERROR_MESSAGE) {
+        logFetch = { kind: "cancelled" };
+        cancelledConnection = connection;
+      } else {
+        logFetch = { kind: "failed", error: message };
+      }
     }
   };
   const result = await runQueryInTab(sql, afterRun);
+  if (result && cancelledConnection !== null) {
+    void recoverAfterCancellation(cancelledConnection, refetchPhase);
+  }
   return result ? { result, logFetch } : null;
 };
 
@@ -2931,6 +3039,7 @@ const runQueryInTab = async (
     result: QueryResult,
     connection: string,
     schema: string | null,
+    setPhase: api.QueryPhaseListener,
   ) => Promise<void>,
   newTab = false,
 ): Promise<QueryResult | null> => {
@@ -2990,7 +3099,7 @@ const runQueryInTab = async (
   tab.schema = schema;
   return await executeTab(
     tab,
-    afterRun && ((result) => afterRun(result, connection, schema)),
+    afterRun && ((result, setPhase) => afterRun(result, connection, schema, setPhase)),
   );
 };
 
@@ -3096,6 +3205,7 @@ const executeBatchInTab = async (tab: ResultTab, statements: string[]) => {
   tab.executedAt = Date.now();
   const startedAt = performance.now();
   tab.running = true;
+  tab.phase = null;
   activeTabId = tab.id;
   publish();
   // Writes are only allowed on the selected connection, and selecting another one turns Writable
@@ -3105,6 +3215,8 @@ const executeBatchInTab = async (tab: ResultTab, statements: string[]) => {
   let lostWritable = false;
   // A cancel that stopped the batch between two statements leaves no "cancelled" outcome
   let cancelRequested = false;
+  let stoppedPhase: api.QueryPhase | null = null;
+  let statementCancelled = false;
   let ignoreErrors = false;
   try {
     for (let i = 0; i < statements.length; i++) {
@@ -3127,6 +3239,7 @@ const executeBatchInTab = async (tab: ResultTab, statements: string[]) => {
       publish();
       let result: QueryResult | null = null;
       let error: string | null = null;
+      tab.phase = "connecting";
       try {
         result = await api.runQuery(
           connection,
@@ -3136,16 +3249,23 @@ const executeBatchInTab = async (tab: ResultTab, statements: string[]) => {
           undefined,
           undefined,
           batchTransaction,
+          undefined,
+          (phase) => {
+            tab.phase = phase;
+          },
         );
       } catch (e) {
         error = toErrorMessage(e);
       }
+      stoppedPhase = tab.phase;
+      tab.phase = null;
       queryCompletions += 1;
       // The tab was discarded during execution (settings reload): nowhere to report to
       if (!tabExists()) {
         return;
       }
       if (error === api.CANCELLED_ERROR_MESSAGE) {
+        statementCancelled = true;
         outcomes[i] = { status: "cancelled", rows: null, elapsedMs: null, message: "" };
         break;
       }
@@ -3192,6 +3312,7 @@ const executeBatchInTab = async (tab: ResultTab, statements: string[]) => {
     cancelRequested = batchCancelRequests.has(tab.id);
     batchCancelRequests.delete(tab.id);
     tab.running = false;
+    tab.phase = null;
     if (batchTransaction !== null) {
       void syncTransactions();
     }
@@ -3210,6 +3331,9 @@ const executeBatchInTab = async (tab: ResultTab, statements: string[]) => {
       cancelRequested,
     ),
   );
+  if (statementCancelled || (cancelRequested && outcomes.length > 0)) {
+    void recoverAfterCancellation(connection, stoppedPhase);
+  }
   maybeDisconnectIfIdle(connection);
   const failed = outcomes.filter((o) => o.status === "error").length;
   const succeeded = outcomes.filter((o) => o.status === "ok").length;
@@ -3462,6 +3586,10 @@ const sendChatMessage = async (text: string) => {
     return;
   }
   const connection = selectedConnection;
+  if (isReconnecting(connection)) {
+    toast.info("Wait for the reconnection to finish before sending a message.");
+    return;
+  }
   const generation = chatGeneration;
   chatMessages = [
     ...chatMessages,
@@ -4211,6 +4339,9 @@ export default {
   checkOpenFilesForExternalChanges: () => fileWatchTick(),
   loadSchemaMap,
   ensureConnectionResources,
+  isReconnecting,
+  reconnectBlocker,
+  reconnect,
   reloadConnections,
   selectConnection,
   changeActiveSchema,

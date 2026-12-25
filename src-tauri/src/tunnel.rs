@@ -50,6 +50,14 @@ struct ForwardTarget {
 }
 
 impl SshTunnel {
+    pub(crate) fn is_alive(&mut self) -> bool {
+        !self.shutdown.load(Ordering::SeqCst)
+            && self
+                .child
+                .as_mut()
+                .is_none_or(|child| matches!(child.try_wait(), Ok(None)))
+    }
+
     /// Starts the tunnel. To detect authentication errors early,
     /// first try establishing a session once, then set up the listener.
     pub fn start(
@@ -273,6 +281,7 @@ fn accept_loop(
             }
             Err(e) => {
                 eprintln!("[SshTunnel] accept error: {e}");
+                shutdown.store(true, Ordering::SeqCst);
                 return;
             }
         }

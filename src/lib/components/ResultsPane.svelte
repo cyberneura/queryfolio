@@ -117,6 +117,9 @@
   let exportMenuOpen = $state(false);
 
   const activeTab = $derived(appStore.activeResultTab);
+  const runningLabel = $derived(
+    activeTab?.phase === "connecting" ? "Connecting..." : "Running...",
+  );
 
   // ---- Client-side sort of the fetched rows (CYBERNEURA-DEV-1206) ----
   // The sort belongs to one result (tab + executedAt): switching tabs or re-running
@@ -2274,8 +2277,8 @@
         {formatTime(activeTab.executedAt)}
       </span>
       {#if activeTab.running}
-        <span class="text-blue-400">
-          Running...{#if activeTab.batch && activeTab.result}
+        <span class="text-blue-400" role="status" data-annotate="text-query-phase">
+          {runningLabel}{#if activeTab.batch && activeTab.result}
             {@const done = activeTab.result.rows.filter(
               (row) => row[1] !== "running" && row[1] !== "not run",
             ).length}
@@ -2614,7 +2617,7 @@
           data-annotate="text-error-message">{appStore.errorMessage}</pre>
       {:else if activeTab?.running && activeTab.batch === null}
         <!-- A batch keeps its per-statement summary visible while it runs -->
-        <p class="px-3 py-2 text-xs text-blue-400">Running...</p>
+        <p class="px-3 py-2 text-xs text-blue-400">{runningLabel}</p>
       {:else if activeTab?.error}
         <div class="px-3 py-2">
           <div class="flex items-start gap-2">

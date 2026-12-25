@@ -340,6 +340,7 @@ pub async fn run_query_cancellable(
     } else {
         take_client(handle, &mut slot).await?
     };
+    crate::db::report_query_phase(crate::db::QueryPhase::Running);
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let notify = Arc::new(tokio::sync::Notify::new());
@@ -1108,6 +1109,10 @@ pub async fn fetch_all_columns(
 pub async fn list_databases(handle: &MsSqlHandle) -> Result<Vec<String>, AppError> {
     let rows = query_rows(handle, "SELECT name FROM sys.databases ORDER BY name", &[]).await?;
     Ok(rows.iter().map(|row| text(row.first())).collect())
+}
+
+pub(crate) fn has_client(handle: &MsSqlHandle) -> bool {
+    handle.client.try_lock().map_or(true, |slot| slot.is_some())
 }
 
 #[cfg(test)]

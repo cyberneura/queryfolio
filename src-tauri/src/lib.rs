@@ -597,6 +597,7 @@ async fn reset_connections(
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn run_query(
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
     connection: String,
     sql: String,
@@ -615,6 +616,7 @@ async fn run_query(
     // The id of the manual transaction the frontend believes is open on the connection
     // (CYBERNEURA-DEV-1398). When it is no longer the open one, nothing runs (see run_query_in_mode)
     transaction: Option<u64>,
+    on_phase: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<QueryResult, AppError> {
     let mode = if let Some(Refetch { expected_schema }) = log_refetch {
         QueryMode::LogRefetch { expected_schema }
@@ -628,7 +630,31 @@ async fn run_query(
             "A full re-fetch needs the database the displayed result came from".into(),
         ));
     };
-    run_query_in_mode(&state, connection, sql, max_rows, writable, mode, transaction).await
+    with_query_progress(
+        webview,
+        on_phase,
+        run_query_in_mode(&state, connection, sql, max_rows, writable, mode, transaction),
+    )
+    .await
+}
+
+async fn with_query_progress<T>(
+    webview: tauri::Webview,
+    on_phase: Option<tauri::ipc::JavaScriptChannelId>,
+    run: impl std::future::Future<Output = T>,
+) -> T {
+    match on_phase {
+        Some(channel) => {
+            db::QUERY_PROGRESS
+                .scope(channel.channel_on(webview), run)
+                .await
+        }
+        None => run.await,
+    }
+}
+
+fn full_fetch_key(connection: &str) -> String {
+    format!("{connection}\u{1}full-fetch")
 }
 
 /// run_query's log_refetch / full_fetch argument
@@ -701,7 +727,10 @@ async fn run_query_in_mode(
     // is still getting a connection
     let registered = !mode.is_full_fetch();
     let run_guard = registered.then(|| state.query_runs.start(&connection));
+    // Keep the connection alive for Copy / Export without exposing it to the editor's Cancel.
+    let _full_fetch = (!registered).then(|| state.query_runs.start(&full_fetch_key(&connection)));
     let run = run_guard.as_ref();
+    db::report_query_phase(db::QueryPhase::Connecting);
     let prepared = db::abortable(run, async {
         let server = state.find_server(&connection).await?;
         // Note the active schema at execution time for history recording
@@ -825,7 +854,7 @@ async fn run_query_in_mode(
         let cancel_key = if registered {
             connection.clone()
         } else {
-            format!("{connection}\u{1}full-fetch")
+            full_fetch_key(&connection)
         };
         let (cancels, connection, sql) = (&state.query_cancels, &cancel_key, &sql);
         let allow_dangerous = server.allow_dangerous_statements;
@@ -1072,7 +1101,12 @@ async fn abort_runs(state: &AppState, connection: &str, runs: &[u64], disconnect
     if !state.query_runs.claim_abort(connection, runs) {
         return;
     }
-    if disconnect {
+    // An independent Copy / Export may still use this tunnel. A full fetch waiting for
+    // the same manual transaction would inherit the stuck session, so retire it as usual.
+    if disconnect
+        && (state.query_runs.active(&full_fetch_key(connection)).is_empty()
+            || state.db.transaction(connection).await.is_some())
+    {
         eprintln!("[cancel] '{connection}': aborting a query that did not stop, reconnecting");
         // Disconnect before waking the run: once it returns, the frontend can start the next
         // query on this connection, and a disconnect after that would cut the new query's pool
@@ -1356,22 +1390,28 @@ async fn write_run_log_output(
 /// and refused if the active schema is no longer the one the displayed run used
 #[tauri::command]
 async fn run_log_to_file(
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
     connection: String,
     sql: String,
     file_name: String,
     expected_schema: Option<String>,
+    on_phase: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<run_log_output::RunLogFile, AppError> {
     // A bad name is refused before the statement runs
     query_files::run_log_output_name(&file_name)?;
-    let result = run_query_in_mode(
-        &state,
-        connection.clone(),
-        sql,
-        Some(RUN_LOG_FILE_MAX_ROWS),
-        None,
-        QueryMode::LogRefetch { expected_schema },
-        None,
+    let result = with_query_progress(
+        webview,
+        on_phase,
+        run_query_in_mode(
+            &state,
+            connection.clone(),
+            sql,
+            Some(RUN_LOG_FILE_MAX_ROWS),
+            None,
+            QueryMode::LogRefetch { expected_schema },
+            None,
+        ),
     )
     .await?;
     let rows = run_log_output::RunLogRows {
@@ -1558,6 +1598,36 @@ async fn disconnect(
 ) -> Result<(), AppError> {
     state.db.disconnect(&connection).await;
     Ok(())
+}
+
+#[tauri::command]
+async fn connection_status(
+    state: tauri::State<'_, AppState>,
+    connection: String,
+) -> Result<db::ConnectionStatus, AppError> {
+    let idle = !connection_has_queries(&state, &connection);
+    Ok(state.db.connection_status(&connection, idle).await)
+}
+
+fn connection_has_queries(state: &AppState, connection: &str) -> bool {
+    !state.query_runs.active(connection).is_empty()
+        || !state.query_runs.active(&full_fetch_key(connection)).is_empty()
+}
+
+#[tauri::command]
+async fn reconnect(
+    state: tauri::State<'_, AppState>,
+    connection: String,
+    mode: db::ReconnectMode,
+) -> Result<bool, AppError> {
+    let config_epoch = state.db.config_epoch().await;
+    let server = state.find_server(&connection).await?;
+    if connection_has_queries(&state, &connection) {
+        return Err(AppError::Session(
+            "Wait for the running query to finish or cancel it before reconnecting".into(),
+        ));
+    }
+    state.db.reconnect(&server, mode, config_epoch).await
 }
 
 /// Starts a manual transaction on the connection and returns its id (CYBERNEURA-DEV-1398,
@@ -3583,6 +3653,8 @@ pub fn run() {
             set_active_schema,
             get_active_schema,
             disconnect,
+            connection_status,
+            reconnect,
             list_tables,
             scan_redis_keys,
             list_columns,
@@ -3910,6 +3982,51 @@ mod export_encoding_tests {
 #[cfg(test)]
 mod cancel_tests {
     use super::*;
+
+    #[test]
+    fn test_full_fetch_blocks_reconnect_without_joining_editor_cancel_targets() {
+        let state = AppState::default();
+        let full_fetch = state.query_runs.start(&full_fetch_key("export"));
+        assert!(connection_has_queries(&state, "export"));
+        assert!(state.query_runs.active("export").is_empty());
+        drop(full_fetch);
+        assert!(!connection_has_queries(&state, "export"));
+    }
+
+    #[tokio::test]
+    async fn test_failed_cancel_preserves_independent_export_but_retires_shared_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("export.db");
+        std::fs::File::create(&file).unwrap();
+        let server: ServerConfig = serde_yaml::from_str(&format!(
+            "{{name: export, engine: sqlite, schema: {}}}",
+            serde_json::to_string(&file.to_string_lossy()).unwrap()
+        ))
+        .unwrap();
+        let state = AppState::default();
+        state.db.get_pool(&server).await.unwrap();
+        let _full_fetch = state.query_runs.start(&full_fetch_key("export"));
+
+        {
+            let _run = state.query_runs.start("export");
+            let ids = state.query_runs.active("export");
+            abort_runs(&state, "export", &ids, true).await;
+            assert_eq!(
+                state.db.connection_status("export", false).await,
+                db::ConnectionStatus::Connected
+            );
+        }
+
+        state.db.begin_transaction(&server).await.unwrap();
+        let _run = state.query_runs.start("export");
+        let ids = state.query_runs.active("export");
+        abort_runs(&state, "export", &ids, true).await;
+        assert!(state.db.transaction("export").await.is_none());
+        assert_eq!(
+            state.db.connection_status("export", false).await,
+            db::ConnectionStatus::Disconnected
+        );
+    }
 
     /// Aborting `\c` while it connects to the new database must restore the previous one:
     /// the frontend never hears of the switch, so a backend left on the new database would

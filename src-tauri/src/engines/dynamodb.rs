@@ -230,9 +230,14 @@ async fn build_client(server: &ServerConfig) -> Result<DynamoClient, AppError> {
 /// its lock) does not hang forever on a peer that accepts TCP but never responds.
 pub async fn connect(server: &ServerConfig) -> Result<DynamoClient, AppError> {
     let client = build_client(server).await?;
+    verify_connection(&client).await?;
+    Ok(client)
+}
+
+pub(crate) async fn verify_connection(client: &DynamoClient) -> Result<(), AppError> {
     let confirm = client.client.list_tables().limit(1).send();
     match tokio::time::timeout(CONNECT_TIMEOUT, confirm).await {
-        Ok(Ok(_)) => Ok(client),
+        Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => {
             // With a least-privilege IAM policy (allowing only ExecuteStatement on specific
             // tables), ListTables gets AccessDenied. That state means "credentials and
@@ -244,7 +249,7 @@ pub async fn connect(server: &ServerConfig) -> Result<DynamoClient, AppError> {
             // also match a denial from the APIs that issue the credentials (an ended
             // `aws login` session, STS refusing role_arn)
             if e.code().is_some_and(|c| c.contains("AccessDenied")) {
-                return Ok(client);
+                return Ok(());
             }
             Err(sdk_error("Failed to connect to DynamoDB", e))
         }
