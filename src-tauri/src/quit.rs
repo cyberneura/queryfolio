@@ -2,9 +2,9 @@
 //!
 //! - ⌘Q shows a "Quit Queryfolio?" sheet on the main window. Quit, or a second ⌘Q, quits.
 //! - Choosing `Quit Queryfolio` in the menu with the mouse quits without this sheet.
-//! - With a manual transaction open, ⌘Q shows the existing transaction confirmation
+//! - With a manual transaction open or pending changes in the result grid, ⌘Q shows their confirmation
 //!   ([`crate::hold_exit_for_transactions`]) instead, so the two are never shown one after the
-//!   other. A ⌘Q while that confirmation is up is swallowed: quitting there means rolling back,
+//!   other. A ⌘Q while that confirmation is up is swallowed: quitting there loses work,
 //!   which only its own button does.
 //!
 //! The Dock's Quit, logging out and shutting down go through `terminate:` and are not affected.

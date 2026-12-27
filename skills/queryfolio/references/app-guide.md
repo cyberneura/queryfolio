@@ -111,7 +111,8 @@ string unless **raw** is checked.
   `SELECT` on one table).
 - **Edit cells, delete and duplicate rows** (MySQL / PostgreSQL / SQLite, Writable on): the result must come
   from a `SELECT` on one table that includes the primary key. **Preview** shows the statements, **Submit**
-  runs them in one transaction.
+  runs them in one transaction. A tab with pending changes (amber dot) is not reused by the next run;
+  closing it, re-running it or quitting asks before the changes are discarded.
 - The arrow in a foreign key cell opens the referenced row (MySQL / PostgreSQL / SQLite).
 - Pin a result tab to keep it; otherwise the next run reuses it.
 

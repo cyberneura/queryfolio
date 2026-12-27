@@ -1,6 +1,7 @@
 <script lang="ts">
   import { withoutDangerousMarker } from "$lib/dangerousMarker";
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import { writeText } from "@tauri-apps/plugin-clipboard-manager";
   import { save } from "@tauri-apps/plugin-dialog";
   import { toast } from "svelte-sonner";
@@ -47,6 +48,7 @@
     type AddedRow,
     type BuiltStatements,
   } from "$lib/rowChanges";
+  import { countPendingChanges, pendingChangesLabel } from "$lib/pendingChanges";
   import CellInspector from "./CellInspector.svelte";
   import RowDetailPanel from "./RowDetailPanel.svelte";
   import AiAnalysisModal from "./AiAnalysisModal.svelte";
@@ -1468,6 +1470,14 @@
     readonly: boolean;
   } | null>(null);
   let editingValue = $state("");
+  // Tabs whose changes are being submitted (one per connection at most, see submitCellEdits)
+  const submittingTabs = new SvelteSet<number>();
+  /// The active tab's changes are being submitted, or a config reload is about to discard the
+  /// tab: a change made now would be gone with the result that is replaced
+  const editsFrozen = $derived(
+    activeTab !== null &&
+      (submittingTabs.has(activeTab.id) || appStore.reloadingConnections),
+  );
   // Statements (DELETE / UPDATE / INSERT) shown in the Preview modal (null while hidden)
   let previewStatements = $state<string[] | null>(null);
   // Record for discarding the edit state of a tab whose result was refetched (executedAt changed)
@@ -1487,8 +1497,10 @@
   /// The generated UPDATE is unqualified by schema and runs against "the connection's current active schema",
   /// so if the schema was switched after execution, it would update a same-named table in a different schema.
   /// On schema mismatch we make it non-editable to prevent this.
+  /// Not while the edits are frozen either (editsFrozen).
   const canEditActiveConnection = $derived(
     activeTab !== null &&
+      !editsFrozen &&
       activeTab.connection === appStore.selectedConnection &&
       (appStore.selectedCapabilities?.supports_editable_cells ?? true) &&
       appStore.writable &&
@@ -1518,6 +1530,44 @@
       (activeDeleted ? activeDeleted.size : 0) +
       activeAdded.length,
   );
+  // Pending changes of every result tab, including the cell being typed into. The store reads it
+  // before it reuses, drops, closes or re-runs a tab (CYBERNEURA-DEV-1657)
+  const pendingCounts = $derived.by(() => {
+    const ec = editingCell;
+    const counts = new Map<number, number>();
+    for (const tab of appStore.resultTabs) {
+      let typing: string | null = null;
+      if (ec && !ec.readonly && ec.tabId === tab.id && tab.result) {
+        const original = tab.result.rows[ec.rowIndex]?.[ec.colIndex];
+        if (editingValue !== editText(original)) {
+          typing = `${ec.rowIndex}:${tab.result.columns[ec.colIndex]}`;
+        }
+      }
+      const count = countPendingChanges({
+        edits: pendingEdits.get(tab.id),
+        deleted: deletedRows.get(tab.id)?.size ?? 0,
+        added: addedRows.get(tab.id)?.length ?? 0,
+        typing,
+      });
+      if (count > 0) counts.set(tab.id, count);
+    }
+    return counts;
+  });
+  appStore.setPendingChangeSource(() => pendingCounts);
+  onDestroy(() => appStore.setPendingChangeSource(() => new Map()));
+  const pendingTotal = $derived(
+    [...pendingCounts.values()].reduce((sum, n) => sum + n, 0),
+  );
+  // The backend asks before quitting (and does not restart for an update) while there are any.
+  // Sent one after another, so that an older number cannot arrive last
+  let pendingTotalSent: Promise<void> = Promise.resolve();
+  $effect(() => {
+    const total = pendingTotal;
+    pendingTotalSent = pendingTotalSent
+      .then(() => api.setPendingChangeCount(total))
+      .catch((e) => console.warn("[results] failed to report pending changes:", e));
+  });
+
   // Disable Submit while applying (or while a query is running on the same connection) to prevent
   // double Submit and parallel execution (a double defense with the isConnectionRunning guard on the submitCellEdits side).
   const submitDisabled = $derived(
@@ -1777,12 +1827,17 @@
     if (editingCell?.tabId === tabId) editingCell = null;
   };
 
-  // Forget the row changes of closed tabs (they hold copies of row values)
+  // Forget the pending changes of closed tabs (they hold copies of row values)
   $effect(() => {
     const open = new Set(appStore.resultTabs.map((t) => t.id));
     untrack(() => {
-      for (const id of [...deletedRows.keys(), ...addedRows.keys()]) {
-        if (!open.has(id)) dropRowChanges(id);
+      const ids = new Set([
+        ...pendingEdits.keys(),
+        ...deletedRows.keys(),
+        ...addedRows.keys(),
+      ]);
+      for (const id of ids) {
+        if (!open.has(id)) clearPending(id);
       }
     });
   });
@@ -1959,6 +2014,8 @@
 
   /// The statements, or [] after telling why they cannot be built
   const activeStatementsOrWarn = (): string[] => {
+    // A cell still open (its input did not lose the focus) belongs to the statements too
+    commitCellEdit();
     const built = buildActiveStatements();
     if (!built.ok) {
       toast.warning(built.reason);
@@ -2005,9 +2062,16 @@
 
   const submitEdits = async () => {
     const tab = activeTab;
+    if (tab && submittingTabs.has(tab.id)) return;
     const stmts = activeStatementsOrWarn();
     if (!tab || stmts.length === 0) return;
-    const ok = await appStore.submitCellEdits(tab.id, stmts);
+    submittingTabs.add(tab.id);
+    let ok = false;
+    try {
+      ok = await appStore.submitCellEdits(tab.id, stmts);
+    } finally {
+      submittingTabs.delete(tab.id);
+    }
     if (ok) {
       // On success, re-execution replaces the result and the effect discards the pending edits, but clear them explicitly too
       clearPending(tab.id);
@@ -2218,6 +2282,13 @@
             >
               {tabLabel(tab)}
             </button>
+            {#if pendingCounts.has(tab.id)}
+              <span
+                class="px-0.5 text-amber-400"
+                title={pendingChangesLabel(pendingCounts.get(tab.id) ?? 0)}
+                data-annotate="result-tab-pending-{tab.id}">●</span
+              >
+            {/if}
             <button
               class="rounded px-0.5 hover:bg-zinc-700 {tab.pinned
                 ? 'text-amber-400'
@@ -2242,7 +2313,7 @@
                 : "Close this tab"}
               data-annotate="button-result-tab-close-{tab.id}"
               disabled={tab.running}
-              onclick={() => appStore.closeResultTab(tab.id)}
+              onclick={() => void appStore.closeResultTab(tab.id)}
             >
               <i class="bi bi-x" aria-hidden="true"></i>
             </button>
@@ -2562,7 +2633,7 @@
       data-annotate="bar-pending-edits"
     >
       <span class="font-semibold">
-        {pendingCount} pending change{pendingCount === 1 ? "" : "s"}
+        {pendingChangesLabel(pendingCount)}
       </span>
       <span class="ml-auto flex items-center gap-1">
         <button
@@ -2594,6 +2665,7 @@
           class="rounded border border-zinc-600 px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-700"
           title="Discard all pending changes"
           data-annotate="button-edits-cancel"
+          disabled={editsFrozen}
           onclick={cancelAllEdits}
         >
           <i class="bi bi-x" aria-hidden="true"></i> Cancel
@@ -2612,9 +2684,21 @@
       onscroll={syncGridMetrics}
     >
       {#if appStore.errorMessage}
-        <pre
-          class="whitespace-pre-wrap px-3 py-2 font-mono text-xs text-red-400"
-          data-annotate="text-error-message">{appStore.errorMessage}</pre>
+        <!-- It covers the result (and its pending changes), so it can be dismissed -->
+        <div class="flex items-start gap-2 px-3 py-2">
+          <pre
+            class="min-w-0 flex-1 whitespace-pre-wrap font-mono text-xs text-red-400"
+            data-annotate="text-error-message">{appStore.errorMessage}</pre>
+          <button
+            class="shrink-0 rounded px-1 text-xs text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
+            title="Dismiss this message"
+            aria-label="Dismiss this message"
+            data-annotate="button-error-dismiss"
+            onclick={() => appStore.dismissErrorMessage()}
+          >
+            <i class="bi bi-x-lg" aria-hidden="true"></i>
+          </button>
+        </div>
       {:else if activeTab?.running && activeTab.batch === null}
         <!-- A batch keeps its per-statement summary visible while it runs -->
         <p class="px-3 py-2 text-xs text-blue-400">{runningLabel}</p>
@@ -2991,6 +3075,7 @@
                     class="block w-full px-2 py-0.5 text-right text-emerald-400 hover:text-red-300"
                     title="Remove this new row"
                     aria-label="Remove this new row"
+                    disabled={editsFrozen}
                     data-annotate="button-remove-added-row-{addedIndex}"
                     onclick={() => removeAddedRow(added.id)}
                   >
@@ -3011,6 +3096,7 @@
                           ? "Primary key: leave empty to let the database fill it (auto-increment / default)"
                           : "Value of the new row"}
                         data-annotate="input-added-cell-{addedIndex}-{colIndex}"
+                        readonly={editsFrozen}
                         oninput={(e) => setAddedCell(added.id, column, e.currentTarget.value)}
                       />
                     {:else}
