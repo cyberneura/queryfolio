@@ -616,6 +616,8 @@ async fn run_query(
     // The Copy / Export re-fetch (CYBERNEURA-DEV-1572): see QueryMode::FullFetch. Required
     // together with apply_default_limit = false
     full_fetch: Option<Refetch>,
+    // Re-run of a result tab (CYBERNEURA-DEV-1658): see QueryMode::Rerun
+    rerun: Option<Refetch>,
     // The id of the manual transaction the frontend believes is open on the connection
     // (CYBERNEURA-DEV-1398). When it is no longer the open one, nothing runs (see run_query_in_mode)
     transaction: Option<u64>,
@@ -624,7 +626,10 @@ async fn run_query(
     let mode = if let Some(Refetch { expected_schema }) = log_refetch {
         QueryMode::LogRefetch { expected_schema }
     } else if apply_default_limit.unwrap_or(true) {
-        QueryMode::Display
+        match rerun {
+            Some(Refetch { expected_schema }) => QueryMode::Rerun { expected_schema },
+            None => QueryMode::Display,
+        }
     } else if let Some(Refetch { expected_schema }) = full_fetch {
         QueryMode::FullFetch { expected_schema }
     } else {
@@ -660,11 +665,11 @@ fn full_fetch_key(connection: &str) -> String {
     format!("{connection}\u{1}full-fetch")
 }
 
-/// run_query's log_refetch / full_fetch argument
+/// run_query's log_refetch / full_fetch / rerun argument
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Refetch {
-    /// The active schema the displayed run used
+    /// The active schema the displayed run used (rerun: the one the user agreed to run on)
     expected_schema: Option<String>,
 }
 
@@ -674,6 +679,10 @@ enum QueryMode {
     /// The run shown in the result table: default_limit applies, and it is registered as the
     /// connection's running query (what Cancel stops)
     Display,
+    /// Re-run of a result tab: like Display, but refused when the active schema is no longer
+    /// expected_schema. The frontend asks when the database differs from the result's; this
+    /// catches a switch between that check and the run (the statement may be a write)
+    Rerun { expected_schema: Option<String> },
     /// Copy / Export re-fetching every row: no default_limit, and not registered — it can run
     /// alongside the displayed run, so a Cancel must not abort it or drop the tunnel it uses.
     /// Refused when the active schema is no longer expected_schema (CYBERNEURA-DEV-1572): the
@@ -700,10 +709,13 @@ impl QueryMode {
     }
 
     /// A re-fetch reads the rows of a result already on screen, so it has to run against the
-    /// same database: refused when the active schema changed after the displayed run
+    /// same database: refused when the active schema changed after the displayed run. The same
+    /// goes for a re-run and the database it was asked for
     fn check_schema(&self, schema: &Option<String>) -> Result<(), AppError> {
         match self {
-            QueryMode::LogRefetch { expected_schema } | QueryMode::FullFetch { expected_schema }
+            QueryMode::LogRefetch { expected_schema }
+            | QueryMode::FullFetch { expected_schema }
+            | QueryMode::Rerun { expected_schema }
                 if schema != expected_schema =>
             {
                 Err(AppError::SchemaChanged)
@@ -724,7 +736,7 @@ async fn run_query_in_mode(
 ) -> Result<QueryResult, AppError> {
     // Row handling is separated between the display for the result table (apply_default_limit)
     // and the fetch of all rows (Copy / Export, Run and Log)
-    let apply_default_limit = mode == QueryMode::Display;
+    let apply_default_limit = matches!(mode, QueryMode::Display | QueryMode::Rerun { .. });
     // Only executions the frontend shows as running are registered.
     // Registered before anything can wait, so that cancel_query reaches this run even while it
     // is still getting a connection
@@ -746,7 +758,9 @@ async fn run_query_in_mode(
         } else {
             0
         };
-        mode.check_schema(&schema)?;
+        // Compared in the form the frontend knows (get_active_schema): Redis without a database
+        // in the config is "0" there
+        mode.check_schema(&db::resolve_active_schema(&server.engine, schema.as_deref()))?;
         Ok((server, schema, default_limit))
     })
     .await;
@@ -874,9 +888,17 @@ async fn run_query_in_mode(
             );
             return db::abortable(run, work).await;
         }
+        let (mode, server_ref) = (&mode, &server);
         let work = state
             .db
             .with_pool(&server, db::PasswordRetry::BeforeStatement, |pool: DbPool| async move {
+                // Again now that the pool is in hand: the database can be switched while
+                // connecting, and the pool is then one of the new database
+                let schema = state.db.schema_override(&server_ref.name).await;
+                mode.check_schema(&db::resolve_active_schema(
+                    &server_ref.engine,
+                    schema.as_deref().or(server_ref.schema.as_deref()),
+                ))?;
                 db::run_query_cancellable(
                     &pool,
                     cancels,
@@ -4166,6 +4188,7 @@ mod refetch_schema_tests {
         for mode in [
             QueryMode::FullFetch { expected_schema: shown.clone() },
             QueryMode::LogRefetch { expected_schema: shown.clone() },
+            QueryMode::Rerun { expected_schema: shown.clone() },
         ] {
             assert!(mode.check_schema(&shown).is_ok());
             let err = mode.check_schema(&other).unwrap_err();

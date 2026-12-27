@@ -33,6 +33,7 @@ import { buildEngineHelpContext } from "$lib/help";
 import { parsePlanTree, planTreeToText } from "$lib/planTree";
 import { isSchemaChangedError } from "$lib/outputRefetch";
 import { pendingChangesLabel } from "$lib/pendingChanges";
+import { rerunQuestion } from "$lib/rerunCheck";
 import {
   RESTORE_TABS_KEY,
   SESSION_TABS_KEY,
@@ -2364,37 +2365,34 @@ const confirmRollback = (message: string, okLabel: string): Promise<boolean> =>
 
 /// Ask before something that throws away the pending changes of the result grid. Resolves to
 /// false when the dialog cannot be shown (keep the changes)
-const confirmDiscard = (message: string, okLabel: string): Promise<boolean> =>
+const confirmDiscard = (
+  message: string,
+  okLabel: string,
+  title = "Pending changes",
+): Promise<boolean> =>
   ask(message, {
-    title: "Pending changes",
+    title,
     kind: "warning",
     okLabel,
     cancelLabel: "Cancel",
   }).catch(() => false);
 
-/// Result tabs whose discard confirmation is showing (a second click does not open another)
-const discardPrompts = new Set<number>();
+/// Result tabs with a confirmation showing (a second click does not open another)
+const tabPrompts = new Set<number>();
 
-/// Ask before closing / re-running a result tab with pending changes. True when there are none
-const confirmDiscardTabChanges = async (
+/// Show a confirmation about a result tab, one at a time (false while another is up)
+const confirmForTab = async (
   tabId: number,
-  okLabel: string,
+  show: () => Promise<boolean>,
 ): Promise<boolean> => {
-  const pending = pendingChangesOf(tabId);
-  if (pending === 0) {
-    return true;
-  }
-  if (discardPrompts.has(tabId)) {
+  if (tabPrompts.has(tabId)) {
     return false;
   }
-  discardPrompts.add(tabId);
+  tabPrompts.add(tabId);
   try {
-    return await confirmDiscard(
-      `${pendingChangesLabel(pending)} will be discarded.`,
-      okLabel,
-    );
+    return await show();
   } finally {
-    discardPrompts.delete(tabId);
+    tabPrompts.delete(tabId);
   }
 };
 
@@ -2699,9 +2697,12 @@ const prepareTargetTab = (newTab = false): ResultTab | null => {
 /// afterRun runs after a successful query **while the tab is still running**, so that work the
 /// run depends on (the Run and Log re-fetch) keeps the connection marked as running and can be
 /// stopped by Cancel. It must handle its own errors (a throw would be taken for a query failure)
+///
+/// rerun: the database a re-run was agreed to run on (the backend refuses any other)
 const executeTab = async (
   tab: ResultTab,
   afterRun?: (result: QueryResult, setPhase: api.QueryPhaseListener) => Promise<void>,
+  rerun?: { expectedSchema: string | null },
 ): Promise<QueryResult | null> => {
   tab.running = true;
   tab.phase = "connecting";
@@ -2733,6 +2734,7 @@ const executeTab = async (
       transaction,
       undefined,
       setPhase,
+      rerun,
     );
     if (afterRun) {
       await afterRun(result, setPhase);
@@ -3259,8 +3261,14 @@ const batchCancelRequests = new Set<number>();
 /// The tab stays `running` for the whole batch (including while waiting on the error prompt),
 /// which keeps other runs off the connection and the tunnel open between statements.
 /// A failed statement stops the batch until the user chooses to ignore errors (after which later
-/// failures no longer stop it); a cancel or a declined dangerous-statement confirmation stops it
-const executeBatchInTab = async (tab: ResultTab, statements: string[]) => {
+/// failures no longer stop it); a cancel or a declined dangerous-statement confirmation stops it.
+/// rerun: see executeTab. Checked with the first statement only: the database cannot be switched
+/// from the toolbar while a batch runs, and a `USE` in the batch itself moves the rest on purpose
+const executeBatchInTab = async (
+  tab: ResultTab,
+  statements: string[],
+  rerun?: { expectedSchema: string | null },
+) => {
   const tabExists = () => resultTabs.some((t) => t.id === tab.id);
   const connection = tab.connection;
   // Every statement is sent with the transaction the batch started in: if it ends meanwhile,
@@ -3327,6 +3335,7 @@ const executeBatchInTab = async (tab: ResultTab, statements: string[]) => {
           (phase) => {
             tab.phase = phase;
           },
+          i === 0 ? rerun : undefined,
         );
       } catch (e) {
         error = toErrorMessage(e);
@@ -3349,6 +3358,10 @@ const executeBatchInTab = async (tab: ResultTab, statements: string[]) => {
         // A statement cancelled just as it failed reports the error; the cancel still stops the
         // batch, without asking first
         if (batchCancelRequests.has(tab.id)) {
+          break;
+        }
+        // Not an error of the statement: the rest would run on a database nobody agreed to
+        if (rerun && isSchemaChangedError(error)) {
           break;
         }
         // No prompt after the last statement: there is nothing left to decide
@@ -3791,7 +3804,8 @@ const endChatTransition = () => {
 };
 
 /// Re-run the SQL recorded in the tab on the same connection. Asks first when the tab has pending
-/// changes, except for the re-fetch after Submit (afterSubmit), which has just applied them
+/// changes or the connection's database is no longer the one the result came from, except for the
+/// re-fetch after Submit (afterSubmit): the changes were just applied, on the database Submit checked
 const rerunTab = async (id: number, afterSubmit = false) => {
   const tab = resultTabs.find((t) => t.id === id);
   if (!tab || tab.running || !tab.sql.trim()) {
@@ -3805,18 +3819,27 @@ const rerunTab = async (id: number, afterSubmit = false) => {
     return;
   }
   const transaction = transactionOf(tab.connection);
-  const pending = pendingChangesOf(id);
-  if (!afterSubmit && !(await confirmDiscardTabChanges(id, "Discard and Re-run"))) {
-    return;
-  }
+  const { sql, executedAt } = tab;
   errorMessage = null;
   // The connection's active schema may have changed since the time of execution, so
   // re-fetch it so the display does not diverge from the actual target (continue the run even on failure)
   let schema = tab.schema;
-  try {
-    schema = (await api.getActiveSchema(tab.connection)) ?? schema;
-  } catch {
-    // If the fetch fails, keep the recorded schema display
+  if (!afterSubmit) {
+    try {
+      schema = await api.getActiveSchema(tab.connection);
+    } catch {
+      // Keep the recorded one: the backend refuses the run if it is not the active one
+    }
+  }
+  const pending = pendingChangesOf(id);
+  const question = afterSubmit ? null : rerunQuestion(pending, tab.schema, schema);
+  if (
+    question &&
+    !(await confirmForTab(id, () =>
+      confirmDiscard(question.message, question.okLabel, question.title),
+    ))
+  ) {
+    return;
   }
   // The last await before the run: the confirmation is skipped while Writable is off, so Writable
   // must not be able to turn on between it and the run.
@@ -3838,22 +3861,27 @@ const rerunTab = async (id: number, afterSubmit = false) => {
   if (transactionChangedSince(tab.connection, transaction)) {
     return;
   }
+  // Another run took the tab over and finished during the awaits: not the result that was re-run
+  if (tab.sql !== sql || tab.executedAt !== executedAt) {
+    return;
+  }
   // Edited during the awaits: not what was agreed to be discarded
   if (!afterSubmit && pendingChangesOf(id) !== pending) {
     toast.warning("The result was edited while the re-run was being prepared. Re-run it again.");
     return;
   }
-  tab.schema = schema;
   if (tab.batch) {
     const blocker = batchStartBlocker(tab.connection);
     if (blocker) {
       toast.warning(blocker);
       return;
     }
-    await executeBatchInTab(tab, tab.batch);
+    tab.schema = schema;
+    await executeBatchInTab(tab, tab.batch, { expectedSchema: schema });
     return;
   }
-  await executeTab(tab);
+  tab.schema = schema;
+  await executeTab(tab, undefined, { expectedSchema: schema });
 };
 
 /// Apply the result grid's pending changes (DELETE / UPDATE / INSERT) in one transaction.
@@ -3926,9 +3954,13 @@ const selectResultTab = (id: number) => {
 };
 
 const closeResultTab = async (id: number) => {
+  const pending = pendingChangesOf(id);
   if (
+    pending > 0 &&
     !resultTabs.find((t) => t.id === id)?.running &&
-    !(await confirmDiscardTabChanges(id, "Discard and Close"))
+    !(await confirmForTab(id, () =>
+      confirmDiscard(`${pendingChangesLabel(pending)} will be discarded.`, "Discard and Close"),
+    ))
   ) {
     return;
   }

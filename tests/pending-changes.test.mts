@@ -43,8 +43,8 @@ test("a tab with pending changes is neither reused nor discarded for the next qu
 
 test("closing and re-running ask first, the re-fetch after Submit does not", () => {
   const close = bodyOf("closeResultTab");
-  assert.ok(close.indexOf("confirmDiscardTabChanges") < close.indexOf("resultTabs = "));
-  assert.match(close, /confirmDiscardTabChanges/);
-  assert.match(bodyOf("rerunTab"), /!afterSubmit && !\(await confirmDiscardTabChanges/);
+  assert.ok(close.indexOf("confirmForTab") < close.indexOf("resultTabs = "));
+  assert.match(close, /confirmForTab/);
+  assert.match(bodyOf("rerunTab"), /afterSubmit \? null : rerunQuestion\(pending/);
   assert.match(bodyOf("submitCellEdits"), /await rerunTab\(tabId, true\);/);
 });
