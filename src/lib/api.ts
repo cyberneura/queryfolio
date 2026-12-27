@@ -216,6 +216,11 @@ export interface OpenTransaction {
 /// discarded pool ends one without the frontend asking)
 export const listTransactions = () => invoke<OpenTransaction[]>("list_transactions");
 
+/// Tell the backend how many changes of the result grid are waiting for Submit (it asks before
+/// quitting and does not restart for an update while there are any)
+export const setPendingChangeCount = (count: number) =>
+  invoke<void>("set_pending_change_count", { count });
+
 /// The start of the backend's AppError::TransactionEnded: run_query was given a transaction id
 /// that is no longer open, and ran nothing
 export const TRANSACTION_ENDED_ERROR_PREFIX =

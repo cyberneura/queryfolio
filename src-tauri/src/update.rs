@@ -257,8 +257,8 @@ async fn run(app: &AppHandle) -> Result<(), String> {
         message(
             app,
             format!(
-                "Queryfolio {version} is installed, but a manual transaction was begun in the meantime, \
-                 so Queryfolio did not restart. The new version starts the next time you open Queryfolio."
+                "Queryfolio {version} is installed, but a manual transaction was begun or a result was edited in the \
+                 meantime, so Queryfolio did not restart. The new version starts the next time you open Queryfolio."
             ),
         )
         .title("Restart Queryfolio to finish the update")

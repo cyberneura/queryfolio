@@ -32,6 +32,7 @@ import {
 import { buildEngineHelpContext } from "$lib/help";
 import { parsePlanTree, planTreeToText } from "$lib/planTree";
 import { isSchemaChangedError } from "$lib/outputRefetch";
+import { pendingChangesLabel } from "$lib/pendingChanges";
 import {
   RESTORE_TABS_KEY,
   SESSION_TABS_KEY,
@@ -53,7 +54,8 @@ const FILE_WATCH_INTERVAL_MS = 2500;
 /// by comparing tab contents, so alongside the watcher ticks we also periodically re-fetch the list itself (CYBERNEURA-DEV-774)
 const FILE_LIST_REFRESH_INTERVAL_MS = 10_000;
 
-/// Maximum number of result tabs. When exceeded, the oldest non-pinned tab is discarded.
+/// Maximum number of result tabs. When exceeded, the oldest tab that is neither pinned, running nor
+/// holding pending changes is discarded.
 const MAX_RESULT_TABS = 10;
 
 /// State of one tab in the results pane. In addition to the result set, it keeps
@@ -153,6 +155,14 @@ const files = $derived(fileEntries.map((e) => e.file_name));
 let editorTabs = $state<EditorTab[]>([]);
 let activeEditorTabId = $state<number | null>(null);
 let resultTabs = $state<ResultTab[]>([]);
+/// Changes of the result grid waiting for Submit, by tab id. They live in ResultsPane, which
+/// registers this getter; it is read when needed, so an edit made a moment ago is included
+let pendingChangeCounts: () => ReadonlyMap<number, number> = () => new Map();
+const setPendingChangeSource = (source: () => ReadonlyMap<number, number>) => {
+  pendingChangeCounts = source;
+};
+const pendingChangesOf = (tabId: number): number =>
+  pendingChangeCounts().get(tabId) ?? 0;
 let activeTabId = $state<number | null>(null);
 let errorMessage = $state<string | null>(null);
 let loadingConnections = $state(false);
@@ -556,6 +566,19 @@ const reloadConnectionsUnguarded = async (): Promise<boolean> => {
   }
   // Tabs are discarded, so save all unsaved tabs first, not just the pending one
   if (!(await saveAllDirtyTabs())) {
+    return false;
+  }
+  // The result tabs are discarded below, and the changes not submitted yet with them.
+  // Asked before the transactions are rolled back, so that Cancel leaves everything as it was
+  const pending = resultTabs.reduce((sum, t) => sum + pendingChangesOf(t.id), 0);
+  if (
+    pending > 0 &&
+    !(await confirmDiscard(
+      `Reloading the config closes the result tabs. ${pendingChangesLabel(pending)} will be discarded.`,
+      "Discard and Reload",
+    ))
+  ) {
+    errorMessage = "Reload cancelled: a result tab has pending changes.";
     return false;
   }
   // The backend reset closes every pool, and the manual transactions with them
@@ -2339,6 +2362,42 @@ const confirmRollback = (message: string, okLabel: string): Promise<boolean> =>
     cancelLabel: "Cancel",
   }).catch(() => false);
 
+/// Ask before something that throws away the pending changes of the result grid. Resolves to
+/// false when the dialog cannot be shown (keep the changes)
+const confirmDiscard = (message: string, okLabel: string): Promise<boolean> =>
+  ask(message, {
+    title: "Pending changes",
+    kind: "warning",
+    okLabel,
+    cancelLabel: "Cancel",
+  }).catch(() => false);
+
+/// Result tabs whose discard confirmation is showing (a second click does not open another)
+const discardPrompts = new Set<number>();
+
+/// Ask before closing / re-running a result tab with pending changes. True when there are none
+const confirmDiscardTabChanges = async (
+  tabId: number,
+  okLabel: string,
+): Promise<boolean> => {
+  const pending = pendingChangesOf(tabId);
+  if (pending === 0) {
+    return true;
+  }
+  if (discardPrompts.has(tabId)) {
+    return false;
+  }
+  discardPrompts.add(tabId);
+  try {
+    return await confirmDiscard(
+      `${pendingChangesLabel(pending)} will be discarded.`,
+      okLabel,
+    );
+  } finally {
+    discardPrompts.delete(tabId);
+  }
+};
+
 /// Re-read the open transactions from the backend, the source of truth: a cancel that could
 /// not stop its statement discards the connection's pool, and the transaction with it. Warns
 /// about a transaction that ended without the user ending it
@@ -2568,6 +2627,8 @@ const isBatchRunning = (connection: string): boolean =>
 /// Decide the tab to write the execution result to.
 /// If there is an active non-pinned tab that is not running, reuse it; otherwise create a new tab.
 /// On reaching the limit, discard the oldest non-pinned tab that is not running.
+/// A tab with pending changes is neither reused nor discarded: checking a value with another
+/// SELECT before Submit must not lose the edits (CYBERNEURA-DEV-1657).
 /// Returns null when no room can be made (already notified by toast).
 const prepareTargetTab = (newTab = false): ResultTab | null => {
   const current = resultTabs.find((t) => t.id === activeTabId);
@@ -2575,14 +2636,26 @@ const prepareTargetTab = (newTab = false): ResultTab | null => {
   // the active tab may still be running another connection's query. Reusing it would
   // overwrite that query's result, so the new query gets its own tab.
   // newTab: always open a new tab (following a foreign key keeps the result it came from)
-  if (!newTab && current && !current.pinned && !current.running) {
+  if (
+    !newTab &&
+    current &&
+    !current.pinned &&
+    !current.running &&
+    pendingChangesOf(current.id) === 0
+  ) {
     return current;
   }
   if (resultTabs.length >= MAX_RESULT_TABS) {
     // A running tab is not discarded either (its result would be thrown away on completion).
     // With newTab the active tab is the result being navigated from, so it stays too
     const oldest = resultTabs
-      .filter((t) => !t.pinned && !t.running && !(newTab && t.id === activeTabId))
+      .filter(
+        (t) =>
+          !t.pinned &&
+          !t.running &&
+          pendingChangesOf(t.id) === 0 &&
+          !(newTab && t.id === activeTabId),
+      )
       .reduce<ResultTab | null>(
         (acc, t) => (acc === null || t.executedAt < acc.executedAt ? t : acc),
         null,
@@ -2590,7 +2663,8 @@ const prepareTargetTab = (newTab = false): ResultTab | null => {
     // Tab management notifications use toast so they do not cover the results pane
     if (!oldest) {
       toast.warning(
-        "All result tabs are pinned or running. Unpin or close a tab to run a new query.",
+        "All result tabs are pinned, running or holding pending changes. " +
+          "Unpin or close a tab, or submit or cancel its changes, to run a new query.",
       );
       return null;
     }
@@ -3716,8 +3790,9 @@ const endChatTransition = () => {
   chatTransitions = Math.max(0, chatTransitions - 1);
 };
 
-/// Re-run the SQL recorded in the tab on the same connection
-const rerunTab = async (id: number) => {
+/// Re-run the SQL recorded in the tab on the same connection. Asks first when the tab has pending
+/// changes, except for the re-fetch after Submit (afterSubmit), which has just applied them
+const rerunTab = async (id: number, afterSubmit = false) => {
   const tab = resultTabs.find((t) => t.id === id);
   if (!tab || tab.running || !tab.sql.trim()) {
     return;
@@ -3730,6 +3805,10 @@ const rerunTab = async (id: number) => {
     return;
   }
   const transaction = transactionOf(tab.connection);
+  const pending = pendingChangesOf(id);
+  if (!afterSubmit && !(await confirmDiscardTabChanges(id, "Discard and Re-run"))) {
+    return;
+  }
   errorMessage = null;
   // The connection's active schema may have changed since the time of execution, so
   // re-fetch it so the display does not diverge from the actual target (continue the run even on failure)
@@ -3745,6 +3824,10 @@ const rerunTab = async (id: number) => {
   if (!tab.batch && !(await confirmIfDangerous(tab.connection, tab.sql))) {
     return;
   }
+  // Closed or discarded (settings reload) while a confirmation was open
+  if (!resultTabs.some((t) => t.id === id)) {
+    return;
+  }
   // Check again after the awaits (another run may have started on this connection meanwhile)
   if (tab.running || isConnectionRunning(tab.connection)) {
     toast.warning(
@@ -3753,6 +3836,11 @@ const rerunTab = async (id: number) => {
     return;
   }
   if (transactionChangedSince(tab.connection, transaction)) {
+    return;
+  }
+  // Edited during the awaits: not what was agreed to be discarded
+  if (!afterSubmit && pendingChangesOf(id) !== pending) {
+    toast.warning("The result was edited while the re-run was being prepared. Re-run it again.");
     return;
   }
   tab.schema = schema;
@@ -3827,7 +3915,7 @@ const submitCellEdits = async (
   }
   toast.success(`Applied ${affected} row change${affected === 1 ? "" : "s"}`);
   // Re-fetch to align the display with the DB's actual values (the apply itself has already succeeded)
-  await rerunTab(tabId);
+  await rerunTab(tabId, true);
   return true;
 };
 
@@ -3837,7 +3925,14 @@ const selectResultTab = (id: number) => {
   }
 };
 
-const closeResultTab = (id: number) => {
+const closeResultTab = async (id: number) => {
+  if (
+    !resultTabs.find((t) => t.id === id)?.running &&
+    !(await confirmDiscardTabChanges(id, "Discard and Close"))
+  ) {
+    return;
+  }
+  // Looked up after the confirmation: the tabs may have changed meanwhile
   const index = resultTabs.findIndex((t) => t.id === id);
   if (index < 0) {
     return;
@@ -4202,6 +4297,10 @@ export default {
       ) ?? null
     );
   },
+  /// Close the error shown over the results pane
+  dismissErrorMessage: () => {
+    errorMessage = null;
+  },
   get loadingConnections() {
     return loadingConnections;
   },
@@ -4383,6 +4482,7 @@ export default {
   cancelQuery,
   rerunTab,
   submitCellEdits,
+  setPendingChangeSource,
   selectResultTab,
   revealNotifiedTab,
   closeResultTab,
