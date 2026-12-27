@@ -253,13 +253,18 @@ export function literalFromValue(
   return quoteString(engine, String(value));
 }
 
+/// The new value of a cell: the typed text, or null for "Set to NULL" (CYBERNEURA-DEV-1659).
+/// Typing `NULL` is text and becomes the string 'NULL'
+export type CellInput = string | null;
+
 /// Converts the new value entered by the user into an SQL literal, using the original cell's type as a hint.
 /// Numeric columns get numeric literals, boolean columns get boolean literals, anything else becomes a string.
 export function literalFromInput(
   engine: NormalizedEngine,
   original: unknown,
-  input: string,
+  input: CellInput,
 ): string {
+  if (input === null) return "NULL";
   if (typeof original === "number") {
     return NUMERIC_RE.test(input.trim())
       ? input.trim()
@@ -303,7 +308,7 @@ export interface CellEdit {
   rowIndex: number;
   column: string;
   original: unknown;
-  input: string;
+  input: CellInput;
 }
 
 /// Builds an array of UPDATE statements from the primary key and the edits (1 row = 1 statement; multiple edits on the same row are

@@ -27,6 +27,7 @@
     normalizeTableName,
     type NormalizedEngine,
     type CellEdit,
+    type CellInput,
   } from "$lib/editableResult";
   import { nextSort, sortedRowOrder, type SortState } from "$lib/resultSort";
   import {
@@ -43,6 +44,7 @@
     addedCellText,
     buildPendingStatements,
     duplicateRow,
+    isAddedCellNull,
     isBinaryDisplayValue,
     MAX_ADDED_ROWS,
     type AddedRow,
@@ -1042,11 +1044,13 @@
     return false;
   };
 
-  // Right-click menu of a row (cell or row number): Show row
-  let contextMenu = $state<{ x: number; y: number; rowIndex: number } | null>(
-    null,
-  );
-  const openContextMenu = (e: MouseEvent, rowIndex: number) => {
+  // Right-click menu of a fetched row (a cell, or the row number: colIndex null), or of a cell
+  // of a duplicated row
+  type MenuTarget =
+    | { rowIndex: number; colIndex: number | null }
+    | { added: { id: number; column: string } };
+  let contextMenu = $state<({ x: number; y: number } & MenuTarget) | null>(null);
+  const openContextMenu = (e: MouseEvent, target: MenuTarget) => {
     const tab = activeTab;
     if (!tab?.result || tab.batch !== null) {
       return;
@@ -1054,11 +1058,11 @@
     e.preventDefault();
     // Keep the menu inside the window (a row at the bottom / right edge)
     const MENU_WIDTH = 180;
-    const MENU_HEIGHT = 110;
+    const MENU_HEIGHT = 140;
     contextMenu = {
       x: Math.max(0, Math.min(e.clientX, window.innerWidth - MENU_WIDTH)),
       y: Math.max(0, Math.min(e.clientY, window.innerHeight - MENU_HEIGHT)),
-      rowIndex,
+      ...target,
     };
   };
 
@@ -1470,6 +1474,9 @@
     readonly: boolean;
   } | null>(null);
   let editingValue = $state("");
+  // Whether the user typed into the open cell. A cell set to NULL opens empty, and only typing
+  // turns it into text (an emptied input is then '')
+  let editingTouched = $state(false);
   // Tabs whose changes are being submitted (one per connection at most, see submitCellEdits)
   const submittingTabs = new SvelteSet<number>();
   /// The active tab's changes are being submitted, or a config reload is about to discard the
@@ -1539,7 +1546,7 @@
       let typing: string | null = null;
       if (ec && !ec.readonly && ec.tabId === tab.id && tab.result) {
         const original = tab.result.rows[ec.rowIndex]?.[ec.colIndex];
-        if (editingValue !== editText(original)) {
+        if (editingTouched && isChangedInput(original)) {
           typing = `${ec.rowIndex}:${tab.result.columns[ec.colIndex]}`;
         }
       }
@@ -1691,20 +1698,25 @@
   const isRowDeleted = (rowIndex: number): boolean =>
     activeDeleted?.has(rowIndex) ?? false;
 
-  // Object (JSON / blob) cells are excluded from inline editing. A row marked for deletion
+  // Object (JSON / blob) cells are excluded from inline editing
+  const isInlineValue = (v: unknown): boolean =>
+    typeof v !== "object" || v === null;
+
+  // A row marked for deletion
   // is not editable (the deletion wins)
   const isCellEditable = (rowIndex: number, colIndex: number): boolean => {
     if (!isColumnEditable(colIndex)) return false;
     if (!rowPkComplete(rowIndex)) return false;
     if (isRowDeleted(rowIndex)) return false;
-    const v = activeTab?.result?.rows[rowIndex]?.[colIndex];
-    return typeof v !== "object" || v === null;
+    return isInlineValue(activeTab?.result?.rows[rowIndex]?.[colIndex]);
   };
 
-  const pendingInput = (rowIndex: number, colIndex: number): string | null => {
+  const pendingEdit = (
+    rowIndex: number,
+    colIndex: number,
+  ): CellEdit | undefined => {
     const col = activeTab?.result?.columns[colIndex];
-    if (!col || !activePending) return null;
-    return activePending.get(`${rowIndex}:${col}`)?.input ?? null;
+    return col === undefined ? undefined : activePending?.get(`${rowIndex}:${col}`);
   };
 
   const isEditingCell = (rowIndex: number, colIndex: number): boolean =>
@@ -1725,8 +1737,14 @@
     const existing = activePending?.get(`${rowIndex}:${col}`);
     const original = activeTab.result.rows[rowIndex][colIndex];
     editingCell = { tabId: activeTab.id, rowIndex, colIndex, readonly: false };
-    editingValue = existing ? existing.input : editText(original);
+    editingValue = editText(existing ? existing.input : original);
+    editingTouched = false;
   };
+
+  // Whether the typed text differs from the fetched value. A NULL cell opens empty, so an input
+  // emptied after typing is '' there, not the NULL it started from
+  const isChangedInput = (original: unknown): boolean =>
+    original === null || original === undefined || editingValue !== editText(original);
 
   // Commit the edited value into a pending edit. **The target tab is looked up from
   // editingCell.tabId, not activeTab**: the triggers for committing include switching to another result tab
@@ -1751,8 +1769,13 @@
     const original = row[ec.colIndex];
     const key = `${ec.rowIndex}:${col}`;
     const map = new Map(pendingEdits.get(tab.id) ?? []);
-    // If it is restored to the same as the original display, release the pending edit
-    if (editingValue === editText(original)) {
+    if (!editingTouched) {
+      // Opened and left as it was: whatever is pending stays (NULL looks like an empty input)
+      editingCell = null;
+      return;
+    }
+    // If it is restored to the original value, release the pending edit
+    if (!isChangedInput(original)) {
       map.delete(key);
     } else {
       map.set(key, {
@@ -1770,6 +1793,74 @@
 
   const cancelCellEdit = () => {
     editingCell = null;
+  };
+
+  // ------- Set to NULL (CYBERNEURA-DEV-1659) -------
+
+  /// The cells "Set to NULL" of the right-click menu applies to: the editable cells of the
+  /// selection when it covers the clicked cell, otherwise just that cell. Cells that are NULL
+  /// already are left out
+  const nullTargets = $derived.by<{ rowIndex: number; colIndex: number }[]>(() => {
+    const menu = contextMenu;
+    const result = activeTab?.result;
+    if (!menu || !("rowIndex" in menu) || menu.colIndex === null || !result) {
+      return [];
+    }
+    const { rowIndex, colIndex } = menu;
+    const displayIndex = rowToDisplay.get(rowIndex);
+    if (displayIndex === undefined) return [];
+    const canBecomeNull = (row: number, col: number): boolean => {
+      const edit = pendingEdit(row, col);
+      return edit ? edit.input !== null : result.rows[row]?.[col] != null;
+    };
+    const r = selectedRange;
+    if (
+      !r ||
+      displayIndex < r.rowStart ||
+      displayIndex > r.rowEnd ||
+      colIndex < r.colStart ||
+      colIndex > r.colEnd
+    ) {
+      return isCellEditable(rowIndex, colIndex) && canBecomeNull(rowIndex, colIndex)
+        ? [{ rowIndex, colIndex }]
+        : [];
+    }
+    // Columns first: a result can have many columns, and most checks are per column or per row
+    const columns: number[] = [];
+    for (let c = r.colStart; c <= r.colEnd; c++) {
+      if (isColumnEditable(c)) columns.push(c);
+    }
+    return rowOrder
+      .slice(r.rowStart, r.rowEnd + 1)
+      .filter((row) => rowPkComplete(row) && !isRowDeleted(row))
+      .flatMap((row) =>
+        columns
+          .filter((c) => isInlineValue(result.rows[row]?.[c]) && canBecomeNull(row, c))
+          .map((c) => ({ rowIndex: row, colIndex: c })),
+      );
+  });
+
+  /// Adds the cells to the pending edits as NULL. A cell fetched as NULL has nothing to change:
+  /// what was typed into it is released
+  const setCellsToNull = (cells: { rowIndex: number; colIndex: number }[]) => {
+    const tab = activeTab;
+    const result = tab?.result;
+    if (!tab || !result || !canEditActiveConnection) return;
+    commitCellEdit();
+    const map = new Map(pendingEdits.get(tab.id) ?? []);
+    for (const { rowIndex, colIndex } of cells) {
+      const column = result.columns[colIndex];
+      const original = result.rows[rowIndex]?.[colIndex];
+      const key = `${rowIndex}:${column}`;
+      if (original === null || original === undefined) {
+        map.delete(key);
+      } else {
+        map.set(key, { rowIndex, column, original, input: null });
+      }
+    }
+    if (map.size > 0) pendingEdits.set(tab.id, map);
+    else pendingEdits.delete(tab.id);
+    pendingEdits = new Map(pendingEdits);
   };
 
   // When the row being edited leaves the virtualization render range, commit it on the spot.
@@ -1931,7 +2022,7 @@
     });
   };
 
-  const setAddedCell = (id: number, column: string, input: string) => {
+  const setAddedCell = (id: number, column: string, input: CellInput) => {
     const tab = activeTab;
     if (!tab) return;
     const list = addedRows.get(tab.id);
@@ -2929,21 +3020,20 @@
                     data-annotate="button-result-row-header-{displayIndex}"
                     onpointerdown={(e) => beginSelect("row", displayIndex, 0, e)}
                     onpointerenter={(e) => extendSelect("row", displayIndex, 0, e)}
-                    oncontextmenu={(e) => openContextMenu(e, rowIndex)}
+                    oncontextmenu={(e) => openContextMenu(e, { rowIndex, colIndex: null })}
                   >
                     {displayIndex + 1}
                   </button>
                 </td>
                 {#each row as value, colIndex (colIndex)}
-                  {@const pending = pendingInput(rowIndex, colIndex)}
+                  {@const pending = pendingEdit(rowIndex, colIndex)}
                   {@const editable = isCellEditable(rowIndex, colIndex)}
-                  {@const fk = foreignKeyOf(colIndex, value)}
+                  {@const fk = pending?.input === null ? null : foreignKeyOf(colIndex, value)}
                   <!-- Click opens the cell inspector, drag does rectangular selection,
                        double-click edits (non-editable cells get a read-only view).
                        For truncate, the button/input is laid over the whole cell -->
                   <td
-                    class="relative border-b border-r border-zinc-800 p-0 {pending !==
-                    null
+                    class="relative border-b border-r border-zinc-800 p-0 {pending
                       ? 'bg-amber-900/40'
                       : deleted
                         ? ''
@@ -2971,7 +3061,12 @@
                           class="block w-full bg-zinc-950 px-2 py-0.5 font-mono text-xs text-amber-100 ring-1 ring-amber-500 outline-none"
                           data-annotate="input-result-cell-{displayIndex}-{colIndex}"
                           bind:value={editingValue}
+                          placeholder={!editingTouched &&
+                          pendingEdit(rowIndex, colIndex)?.input === null
+                            ? "NULL"
+                            : ""}
                           autofocus
+                          oninput={() => (editingTouched = true)}
                           onkeydown={onEditKeydown}
                           onblur={commitCellEdit}
                         />
@@ -2982,8 +3077,10 @@
                           ? 'pr-5'
                           : ''} {editable
                           ? 'cursor-cell'
-                          : 'cursor-pointer'} {pending !== null
-                          ? 'text-amber-200'
+                          : 'cursor-pointer'} {pending
+                          ? pending.input === null
+                            ? 'italic text-amber-200/70'
+                            : 'text-amber-200'
                           : deleted
                             ? 'text-red-300/80 line-through'
                             : value === null
@@ -3006,9 +3103,9 @@
                           onCellClick(rowIndex, colIndex);
                         }}
                         ondblclick={() => beginCellEdit(rowIndex, colIndex)}
-                        oncontextmenu={(e) => openContextMenu(e, rowIndex)}
+                        oncontextmenu={(e) => openContextMenu(e, { rowIndex, colIndex })}
                       >
-                        {pending !== null ? pending : cellText(value)}
+                        {pending ? (pending.input ?? "NULL") : cellText(value)}
                       </button>
                       {#if fk}
                         <!-- Follow the foreign key: the referenced row in a new result tab.
@@ -3089,15 +3186,25 @@
                   <td class="border-b border-r border-zinc-800 p-0">
                     {#if insertable}
                       <input
-                        class="block w-full bg-transparent px-2 py-0.5 font-mono text-xs text-emerald-100 outline-none placeholder:text-emerald-700 focus:bg-zinc-950 focus:ring-1 focus:ring-emerald-500"
+                        class="block w-full bg-transparent px-2 py-0.5 font-mono text-xs text-emerald-100 outline-none placeholder:text-emerald-700 placeholder:italic focus:bg-zinc-950 focus:ring-1 focus:ring-emerald-500"
                         value={addedCellText(added, column, colIndex, activeEditContext?.pkColumns ?? [])}
-                        placeholder={isPk ? "(default)" : ""}
+                        placeholder={isPk
+                          ? "(default)"
+                          : isAddedCellNull(added, column, colIndex, activeEditContext?.pkColumns ?? [])
+                            ? "NULL"
+                            : ""}
                         title={isPk
                           ? "Primary key: leave empty to let the database fill it (auto-increment / default)"
                           : "Value of the new row"}
                         data-annotate="input-added-cell-{addedIndex}-{colIndex}"
                         readonly={editsFrozen}
                         oninput={(e) => setAddedCell(added.id, column, e.currentTarget.value)}
+                        oncontextmenu={(e) => {
+                          // The primary key is not set to NULL (left empty = left out)
+                          if (!isPk && rowChangesAllowed) {
+                            openContextMenu(e, { added: { id: added.id, column } });
+                          }
+                        }}
                       />
                     {:else}
                       <span
@@ -3167,7 +3274,8 @@
   </div>
 </div>
 
-<!-- Right-click menu of a result row -->
+<!-- Right-click menu of a result row. The handlers act before they close the menu: the
+     {@const} values are computed from contextMenu again when they are read -->
 {#if contextMenu}
   <button
     class="fixed inset-0 z-40 cursor-default"
@@ -3184,51 +3292,81 @@
     style="left:{contextMenu.x}px; top:{contextMenu.y}px"
     role="menu"
   >
-    <button
-      class="block w-full px-3 py-1 text-left hover:bg-zinc-700 hover:text-zinc-100"
-      role="menuitem"
-      data-annotate="menu-result-show-row"
-      onclick={() => {
-        const rowIndex = contextMenu?.rowIndex;
-        contextMenu = null;
-        if (rowIndex !== undefined) {
+    {#if "added" in contextMenu}
+      {@const { id, column } = contextMenu.added}
+      <button
+        class="block w-full px-3 py-1 text-left hover:bg-zinc-700 hover:text-zinc-100"
+        role="menuitem"
+        data-annotate="menu-result-added-set-null"
+        onclick={() => {
+          if (rowChangesAllowed) setAddedCell(id, column, null);
+          contextMenu = null;
+        }}
+      >
+        Set to NULL
+      </button>
+    {:else}
+      {@const { rowIndex } = contextMenu}
+      <button
+        class="block w-full px-3 py-1 text-left hover:bg-zinc-700 hover:text-zinc-100"
+        role="menuitem"
+        data-annotate="menu-result-show-row"
+        onclick={() => {
           showRowFromMenu(rowIndex);
-        }
-      }}
-    >
-      Show row <span class="ml-2 text-zinc-500">Space</span>
-    </button>
-    {#if rowChangesAllowed}
-      {@const menuRows = actionRows(contextMenu.rowIndex)}
-      {@const allDeleted =
-        menuRows.length > 0 && menuRows.every((r) => isRowDeleted(r))}
-      {@const plural = menuRows.length > 1 ? `${menuRows.length} rows` : "row"}
-      <div class="my-1 border-t border-zinc-700"></div>
-      <button
-        class="block w-full px-3 py-1 text-left hover:bg-zinc-700 hover:text-zinc-100"
-        role="menuitem"
-        data-annotate="menu-result-delete-rows"
-        onclick={() => {
           contextMenu = null;
-          toggleDeleteRows(menuRows);
-          gridEl?.focus({ preventScroll: true });
         }}
       >
-        {allDeleted ? "Restore" : "Delete"} {plural}
-        <span class="ml-2 text-zinc-500">Delete</span>
+        Show row <span class="ml-2 text-zinc-500">Space</span>
       </button>
-      <button
-        class="block w-full px-3 py-1 text-left hover:bg-zinc-700 hover:text-zinc-100"
-        role="menuitem"
-        data-annotate="menu-result-duplicate-rows"
-        onclick={() => {
-          contextMenu = null;
-          duplicateRows(menuRows);
-          gridEl?.focus({ preventScroll: true });
-        }}
-      >
-        Duplicate {plural} <span class="ml-2 text-zinc-500">⌘D</span>
-      </button>
+      {#if nullTargets.length > 0}
+        <button
+          class="block w-full px-3 py-1 text-left hover:bg-zinc-700 hover:text-zinc-100"
+          role="menuitem"
+          data-annotate="menu-result-set-null"
+          onclick={() => {
+            setCellsToNull(nullTargets);
+            contextMenu = null;
+            gridEl?.focus({ preventScroll: true });
+          }}
+        >
+          {nullTargets.length === 1
+            ? "Set to NULL"
+            : `Set ${nullTargets.length} cells to NULL`}
+        </button>
+      {/if}
+      {#if rowChangesAllowed}
+        {@const menuRows = actionRows(rowIndex)}
+        {@const allDeleted =
+          menuRows.some((r) => isRowDeleted(r)) &&
+          menuRows.every((r) => isRowDeleted(r) || !rowPkComplete(r))}
+        {@const plural = menuRows.length > 1 ? `${menuRows.length} rows` : "row"}
+        <div class="my-1 border-t border-zinc-700"></div>
+        <button
+          class="block w-full px-3 py-1 text-left hover:bg-zinc-700 hover:text-zinc-100"
+          role="menuitem"
+          data-annotate="menu-result-delete-rows"
+          onclick={() => {
+            toggleDeleteRows(menuRows);
+            contextMenu = null;
+            gridEl?.focus({ preventScroll: true });
+          }}
+        >
+          {allDeleted ? "Restore" : "Delete"} {plural}
+          <span class="ml-2 text-zinc-500">Delete</span>
+        </button>
+        <button
+          class="block w-full px-3 py-1 text-left hover:bg-zinc-700 hover:text-zinc-100"
+          role="menuitem"
+          data-annotate="menu-result-duplicate-rows"
+          onclick={() => {
+            duplicateRows(menuRows);
+            contextMenu = null;
+            gridEl?.focus({ preventScroll: true });
+          }}
+        >
+          Duplicate {plural} <span class="ml-2 text-zinc-500">⌘D</span>
+        </button>
+      {/if}
     {/if}
   </div>
 {/if}

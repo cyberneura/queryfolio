@@ -23,6 +23,7 @@ import {
   quoteIdent,
   quoteQualified,
   type CellEdit,
+  type CellInput,
   type NormalizedEngine,
 } from "./editableResult.ts";
 import { insertLiteral } from "./insertStatements.ts";
@@ -40,11 +41,12 @@ export function isBinaryDisplayValue(value: unknown): boolean {
 }
 
 /// A pending row made by Duplicate row. `source` is the copied row (the original values, kept
-/// as type hints for typed input), `inputs` the values typed into its cells by column name.
+/// as type hints for typed input), `inputs` the values typed into its cells (or set to NULL) by
+/// column name.
 export interface AddedRow {
   id: number;
   source: readonly unknown[];
-  inputs: ReadonlyMap<string, string>;
+  inputs: ReadonlyMap<string, CellInput>;
 }
 
 export type BuiltStatements =
@@ -71,7 +73,7 @@ export function buildDeleteStatements(
 }
 
 /// The text shown in a cell of a duplicated row: the typed value, otherwise the copied value
-/// (empty for primary key columns, which start empty).
+/// (empty for primary key columns, which start empty, and for NULL: see isAddedCellNull).
 export function addedCellText(
   row: AddedRow,
   column: string,
@@ -79,11 +81,24 @@ export function addedCellText(
   pkColumns: readonly string[],
 ): string {
   const typed = row.inputs.get(column);
-  if (typed !== undefined) return typed;
+  if (typed !== undefined) return typed ?? "";
   if (pkColumns.includes(column)) return "";
   const v = row.source[colIndex];
   if (v === null || v === undefined) return "";
   return typeof v === "object" ? JSON.stringify(v) : String(v);
+}
+
+/// Whether a cell of a duplicated row will be inserted as NULL: set to NULL, or a copied NULL
+/// (an empty text is '' instead). Not for primary key columns: an empty one is left out
+export function isAddedCellNull(
+  row: AddedRow,
+  column: string,
+  colIndex: number,
+  pkColumns: readonly string[],
+): boolean {
+  if (pkColumns.includes(column)) return false;
+  const typed = row.inputs.get(column);
+  return typed !== undefined ? typed === null : row.source[colIndex] == null;
 }
 
 /// A duplicated row of `source`. The primary key columns start empty (left out of the INSERT).
@@ -117,7 +132,7 @@ export function buildInsertStatements(
       if (!insertableColumns.has(column)) continue;
       const typed = row.inputs.get(column);
       const isPk = pkColumns.includes(column);
-      if (isPk && (typed === undefined || typed.trim() === "")) continue;
+      if (isPk && (typed == null || typed.trim() === "")) continue;
       const value = typed !== undefined ? typed : row.source[c];
       if (typeof value === "string" && value.includes("\u0000")) {
         return {

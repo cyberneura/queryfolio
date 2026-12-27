@@ -110,7 +110,8 @@ string unless **raw** is checked.
 - Copy / Export as TSV, CSV, JSON, Markdown or SQL `INSERT` (`INSERT`: MySQL / PostgreSQL / SQLite, from a
   `SELECT` on one table).
 - **Edit cells, delete and duplicate rows** (MySQL / PostgreSQL / SQLite, Writable on): the result must come
-  from a `SELECT` on one table that includes the primary key. **Preview** shows the statements, **Submit**
+  from a `SELECT` on one table that includes the primary key. Right-click a cell or a selection > **Set to NULL**
+  for NULL (an emptied cell is `''`, typed `NULL` is text). **Preview** shows the statements, **Submit**
   runs them in one transaction. A tab with pending changes (amber dot) is not reused by the next run;
   closing it, re-running it or quitting asks before the changes are discarded.
 - The arrow in a foreign key cell opens the referenced row (MySQL / PostgreSQL / SQLite).

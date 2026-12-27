@@ -7,12 +7,14 @@ import {
   buildPendingStatements,
   duplicateRow,
   editsOutsideDeletedRows,
+  isAddedCellNull,
   isBinaryDisplayValue,
   type AddedRow,
 } from "../src/lib/rowChanges.ts";
 import {
   buildUpdateStatements,
   extractOriginalTable,
+  literalFromInput,
   singleTableSelectTable,
   type CellEdit,
 } from "../src/lib/editableResult.ts";
@@ -24,7 +26,7 @@ const rows = [
   [3, "carol", 30],
 ];
 
-const added = (source: unknown[], inputs: Record<string, string> = {}, id = 1): AddedRow => ({
+const added = (source: unknown[], inputs: Record<string, string | null> = {}, id = 1): AddedRow => ({
   id,
   source,
   inputs: new Map(Object.entries(inputs)),
@@ -305,4 +307,44 @@ test("extractOriginalTable returns null when the spelling cannot be found", () =
   assert.equal(extractOriginalTable("SELECT * FROM Users$x", "users$"), null);
   assert.equal(extractOriginalTable("SELECT * FROM Users_2", "users"), null);
   assert.equal(extractOriginalTable("SELECT * FROM other", "users"), null);
+});
+
+// CYBERNEURA-DEV-1659
+test("Set to NULL writes the keyword NULL whatever the original type is", () => {
+  for (const engine of ["mysql", "postgres", "sqlite"] as const) {
+    for (const original of ["text", 10, true, null, { a: 1 }]) {
+      assert.equal(literalFromInput(engine, original, null), "NULL");
+      assert.equal(literalFromInput(engine, original, ""), "''");
+      assert.equal(literalFromInput(engine, original, "NULL"), "'NULL'");
+    }
+  }
+  const edits: CellEdit[] = [
+    { rowIndex: 0, column: "name", original: "alice", input: null },
+    { rowIndex: 0, column: "score", original: 10, input: null },
+    { rowIndex: 2, column: "name", original: "carol", input: "" },
+  ];
+  assert.deepEqual(buildUpdateStatements("mysql", "users", ["id"], columns, rows, edits), [
+    "UPDATE `users` SET `name` = NULL, `score` = NULL WHERE `id` = 1",
+    "UPDATE `users` SET `name` = '' WHERE `id` = 3",
+  ]);
+});
+
+test("a duplicated row inserts NULL for a cell set to NULL, and shows it apart from ''", () => {
+  const row = added(rows[0], { name: null, score: "" });
+  assert.deepEqual(
+    buildInsertStatements("postgres", "users", ["id"], new Set(columns), columns, [row]),
+    { ok: true, statements: [`INSERT INTO "users" ("name", "score") VALUES (NULL, '')`] },
+  );
+  assert.equal(addedCellText(row, "name", 1, ["id"]), "");
+  assert.equal(isAddedCellNull(row, "name", 1, ["id"]), true);
+  assert.equal(isAddedCellNull(row, "score", 2, ["id"]), false);
+  // A copied NULL is NULL too; an empty primary key is left out, not inserted as NULL
+  assert.equal(isAddedCellNull(added(rows[1]), "score", 2, ["id"]), true);
+  assert.equal(isAddedCellNull(added(rows[0]), "id", 0, ["id"]), false);
+  // A binary column that cannot be copied can still be set to NULL
+  assert.deepEqual(
+    buildInsertStatements("mysql", "t", ["id"], new Set(["id", "name"]), ["id", "name"],
+      [added([1, "base64:AAE="], { name: null })], new Set(["name"])),
+    { ok: true, statements: ["INSERT INTO `t` (`name`) VALUES (NULL)"] },
+  );
 });
