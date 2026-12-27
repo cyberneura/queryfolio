@@ -245,7 +245,8 @@ pub async fn signal_process(
 fn mysql_process(fields: Vec<ProcessField>) -> ProcessInfo {
     let get = |name: &str| field(&fields, name);
     let command = get("Command");
-    let idle = command.as_deref().is_some_and(mysql_command_is_idle);
+    let idle = command.as_deref().is_some_and(mysql_command_is_idle)
+        || get("State").as_deref().is_some_and(mysql_state_is_idle);
     ProcessInfo {
         id: get("Id").unwrap_or_default(),
         user: get("User"),
@@ -267,6 +268,20 @@ fn mysql_command_is_idle(command: &str) -> bool {
     ["Sleep", "Daemon", "Binlog Dump", "Binlog Dump GTID"]
         .iter()
         .any(|c| command.eq_ignore_ascii_case(c))
+}
+
+/// Only known replication event waits are idle. Lock, dependency, retry and delay waits
+/// remain active so that replication problems are still visible without Show idle.
+fn mysql_state_is_idle(state: &str) -> bool {
+    [
+        "Waiting for an event from Coordinator",
+        "Slave has read all relay log; waiting for more updates",
+        "Replica has read all relay log; waiting for more updates",
+        "Waiting for master to send event",
+        "Waiting for source to send event",
+    ]
+    .iter()
+    .any(|idle| state.trim().eq_ignore_ascii_case(idle))
 }
 
 /// Seconds in the current state: since the statement started for active sessions, since the
@@ -448,6 +463,43 @@ mod tests {
         }
         for command in ["Query", "Execute", "Connect", "Killed"] {
             assert!(!mysql_command_is_idle(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn test_mysql_replication_event_waits_are_idle() {
+        for state in [
+            "Waiting for an event from Coordinator",
+            "Slave has read all relay log; waiting for more updates",
+            "Replica has read all relay log; waiting for more updates",
+            "Waiting for master to send event",
+            "Waiting for source to send event",
+            "  waiting for an event from coordinator  ",
+        ] {
+            for command in ["Query", "Connect"] {
+                let p = mysql_process(fields(&[
+                    ("Id", Some("7")),
+                    ("Command", Some(command)),
+                    ("State", Some(state)),
+                ]));
+                assert!(p.idle, "{command}: {state}");
+                assert_eq!(p.state.as_deref(), Some(state));
+            }
+        }
+        for state in [
+            "",
+            "Sending data",
+            "Waiting for table metadata lock",
+            "Waiting for dependent transaction to commit",
+            "Waiting for Replica Workers to free pending events",
+            "Waiting until SOURCE_DELAY seconds after source executed event",
+            "Waiting for master to send event (unknown suffix)",
+        ] {
+            let p = mysql_process(fields(&[
+                ("Command", Some("Query")),
+                ("State", Some(state)),
+            ]));
+            assert!(!p.idle, "{state}");
         }
     }
 
