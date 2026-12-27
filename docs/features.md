@@ -111,7 +111,8 @@ quitting while a transaction is open asks first, and rolls back by default.
 
 When a result comes from a `SELECT` on one table that includes the primary key (MySQL, PostgreSQL, SQLite), you can
 change it in the grid with Writable on: type into a cell, press Delete to mark rows for deletion, or press Cmd+D to
-add a copy of a row. Nothing is sent yet. **Preview** shows the `UPDATE`, `DELETE` and `INSERT` statements, **Edit**
+add a copy of a row. Right-click a cell or a selection > **Set to NULL** writes NULL; emptying a cell writes an
+empty string. Nothing is sent yet. **Preview** shows the `UPDATE`, `DELETE` and `INSERT` statements, **Edit**
 puts them in the editor, and **Submit** runs them all in one transaction. If a deletion would remove more than one
 row, the whole Submit is rolled back.
 
