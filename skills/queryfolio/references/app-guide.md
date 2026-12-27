@@ -115,6 +115,8 @@ string unless **raw** is checked.
   closing it, re-running it or quitting asks before the changes are discarded.
 - The arrow in a foreign key cell opens the referenced row (MySQL / PostgreSQL / SQLite).
 - Pin a result tab to keep it; otherwise the next run reuses it.
+- **Re-run** runs the tab's SQL on the connection's current database. If that is not the one the result came
+  from, it asks first and names both.
 
 ## Dump (MySQL / PostgreSQL)
 

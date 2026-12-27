@@ -118,6 +118,9 @@ row, the whole Submit is rolled back.
 You can run another `SELECT` to check a value first: a result tab with pending changes keeps them, and the new
 result opens in its own tab. Closing or re-running the tab, or quitting, asks before the changes are discarded.
 
+**Re-run** also asks when the connection has been switched to another database since the result was fetched, and
+names both databases.
+
 ## Follow a foreign key from a cell
 
 ![The arrow in a customer_id cell opened the matching customer in a new result tab, and the SELECT was added to the file](images/foreign-key.png)
