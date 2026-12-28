@@ -1,7 +1,7 @@
 import { toast } from "svelte-sonner";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { ask } from "@tauri-apps/plugin-dialog";
-import { SvelteMap, SvelteSet } from "svelte/reactivity";
+import { SvelteMap } from "svelte/reactivity";
 import * as api from "$lib/api";
 import type { LoadedTables } from "$lib/searchItems";
 import type {
@@ -73,6 +73,8 @@ export interface ResultTab {
   error: string | null;
   /// Execution was aborted by a cancel request (shown differently from an error)
   cancelled: boolean;
+  /// What to show then (null: "Query cancelled")
+  cancelMessage: string | null;
   running: boolean;
   phase: api.QueryPhase | null;
   /// Asking the AI for an error fix suggestion (spinner shown, prevents duplicate runs)
@@ -1275,6 +1277,7 @@ const changeActiveSchema = async (schema: string): Promise<boolean> => {
       connection,
       (schemaSwitchingConnections.get(connection) ?? 0) + 1,
     );
+    schemaSwitches.set(connection, schemaSwitchesOf(connection) + 1);
     await api.setActiveSchema(connection, schema);
     // If we moved to another connection during the switch, do not apply that schema display to the new connection
     if (selectedConnection !== connection) {
@@ -2547,16 +2550,34 @@ const isConnectionRunning = (connection: string): boolean =>
 /// switches can overlap and the first to finish must not lift the guard for the other
 const schemaSwitchingConnections = new SvelteMap<string, number>();
 
-const reconnectingConnections = new SvelteSet<string>();
+/// How often the user switched the database per connection. Run and Log compares it to notice a
+/// switch away and back, which the name of the active database does not show
+const schemaSwitches = new Map<string, number>();
+const schemaSwitchesOf = (connection: string | null): number =>
+  (connection !== null && schemaSwitches.get(connection)) || 0;
+
+/// Reconnects in flight, with a number: a forced one can start while another runs, and the older
+/// must not clear the mark of the newer
+const reconnectingConnections = new SvelteMap<string, number>();
+let reconnectSeq = 0;
+/// Counts the forced reconnects. The TABLES / KEYS panes load again when it changes: a load that
+/// was in flight failed with the old connection
+let forcedReconnects = $state(0);
 const outputFetches = new SvelteMap<string, number>();
 
 const isReconnecting = (connection: string) => reconnectingConnections.has(connection);
 
+/// Why the connection cannot be reconnected now (null = it can). The user's Reconnect (force) ends
+/// whatever is running, because work that never answers is the usual reason to press it; only a
+/// config reload is waited for, which drops every connection by itself
 const reconnectBlocker = (connection: string, force = true): string | null => {
-  if (force && transactionOf(connection) !== null) {
-    return "Commit or roll back the manual transaction before reconnecting.";
+  if (reloadsInProgress > 0) {
+    return "Wait for the connection settings to finish updating.";
   }
-  if (reloadsInProgress > 0 || schemaSwitchingConnections.has(connection)) {
+  if (force) {
+    return null;
+  }
+  if (schemaSwitchingConnections.has(connection)) {
     return "Wait for the connection settings to finish updating.";
   }
   if (isConnectionRunning(connection) || outputFetches.has(connection)) {
@@ -2573,8 +2594,24 @@ const reconnect = async (connection: string, mode: api.ReconnectMode = "manual")
   ) {
     return;
   }
-  reconnectingConnections.add(connection);
+  const seq = ++reconnectSeq;
+  reconnectingConnections.set(connection, seq);
   const resetGen = connectionsResetGen;
+  if (mode === "manual") {
+    // A batch waiting between two statements has nothing the backend could end
+    for (const tab of resultTabs) {
+      if (tab.running && tab.batch !== null && tab.connection === connection) {
+        batchCancelRequests.add(tab.id);
+        stopBatchErrorPrompts((prompt) => prompt.tabId === tab.id);
+      }
+    }
+    // The backend drops the transaction with its connection (the toolbar asked first)
+    if (transactionOf(connection) !== null) {
+      setTransaction(connection, null);
+    }
+    resourcesLoaded.delete(connection);
+    bumpConnectionLifecycle(connection);
+  }
   try {
     if (
       await api.reconnect(connection, mode) &&
@@ -2591,8 +2628,18 @@ const reconnect = async (connection: string, mode: api.ReconnectMode = "manual")
       });
     }
   } finally {
-    reconnectingConnections.delete(connection);
+    const latest = reconnectingConnections.get(connection) === seq;
+    if (latest) {
+      reconnectingConnections.delete(connection);
+    }
+    if (mode === "manual") {
+      void syncTransactions();
+      if (latest) {
+        forcedReconnects += 1;
+      }
+    }
     if (
+      latest &&
       resetGen === connectionsResetGen &&
       (hasEditorTab || selectedConnection !== connection)
     ) {
@@ -2678,6 +2725,7 @@ const prepareTargetTab = (newTab = false): ResultTab | null => {
     result: null,
     error: null,
     cancelled: false,
+    cancelMessage: null,
     running: false,
     phase: null,
     fixing: false,
@@ -2699,10 +2747,14 @@ const prepareTargetTab = (newTab = false): ResultTab | null => {
 /// stopped by Cancel. It must handle its own errors (a throw would be taken for a query failure)
 ///
 /// rerun: the database a re-run was agreed to run on (the backend refuses any other)
+///
+/// onError receives the message when the run failed (not when it was cancelled or its tab was
+/// discarded)
 const executeTab = async (
   tab: ResultTab,
   afterRun?: (result: QueryResult, setPhase: api.QueryPhaseListener) => Promise<void>,
   rerun?: { expectedSchema: string | null },
+  onError?: (message: string) => void,
 ): Promise<QueryResult | null> => {
   tab.running = true;
   tab.phase = "connecting";
@@ -2719,6 +2771,7 @@ const executeTab = async (
   let result: QueryResult | null = null;
   let error: string | null = null;
   let cancelled = false;
+  let cancelMessage: string | null = null;
   const setPhase: api.QueryPhaseListener = (phase) => {
     tab.phase = phase;
   };
@@ -2742,8 +2795,9 @@ const executeTab = async (
   } catch (e) {
     const message = toErrorMessage(e);
     // An abort by cancel is not an error; show it as "Query cancelled"
-    if (message === api.CANCELLED_ERROR_MESSAGE) {
+    if (api.isStoppedByUser(message)) {
       cancelled = true;
+      cancelMessage = message;
     } else {
       error = message;
     }
@@ -2764,6 +2818,10 @@ const executeTab = async (
   tab.result = result;
   tab.error = error;
   tab.cancelled = cancelled;
+  tab.cancelMessage = cancelMessage;
+  if (error !== null) {
+    onError?.(error);
+  }
   reportFinishedRun(
     tab.id,
     singleRunReport(tab.connection, performance.now() - startedAt, result, error, cancelled),
@@ -3040,11 +3098,15 @@ export type RunLogFetch =
 /// runs it read-only under the agent guard whatever the Writable switch says (a statement whose
 /// SELECT has side effects must not repeat them) and refuses it when the active schema changed
 /// after the displayed run. Like the Copy / Export re-fetch, a statement that is not safe to run
-/// again (`can_rerun_for_output`) is not, and the displayed result is logged
+/// again (`can_rerun_for_output`) is not, and the displayed result is logged.
+///
+/// Returns `{ error }` when the run failed, and null when there is nothing to log (not run,
+/// cancelled, or the result tab was discarded)
 const runQueryForLog = async (
   sql: string,
   output: string | null,
-): Promise<{ result: QueryResult; logFetch: RunLogFetch } | null> => {
+): Promise<{ result: QueryResult; logFetch: RunLogFetch } | { error: string } | null> => {
+  let runError: string | null = null;
   let logFetch: RunLogFetch = { kind: "shown" };
   let cancelledConnection: string | null = null;
   let refetchPhase: api.QueryPhase = "connecting";
@@ -3093,7 +3155,7 @@ const runQueryForLog = async (
             };
     } catch (e) {
       const message = toErrorMessage(e);
-      if (message === api.CANCELLED_ERROR_MESSAGE) {
+      if (api.isStoppedByUser(message)) {
         logFetch = { kind: "cancelled" };
         cancelledConnection = connection;
       } else {
@@ -3101,14 +3163,20 @@ const runQueryForLog = async (
       }
     }
   };
-  const result = await runQueryInTab(sql, afterRun);
+  const result = await runQueryInTab(sql, afterRun, false, (message) => {
+    runError = message;
+  });
+  if (runError !== null) {
+    return { error: runError };
+  }
   if (result && cancelledConnection !== null) {
     void recoverAfterCancellation(cancelledConnection, refetchPhase);
   }
   return result ? { result, logFetch } : null;
 };
 
-/// runQuery / runQueryForLog: the guards, the result tab, and the run (afterRun: see executeTab)
+/// runQuery / runQueryForLog: the guards, the result tab, and the run (afterRun / onError: see
+/// executeTab)
 const runQueryInTab = async (
   sql: string,
   afterRun?: (
@@ -3118,6 +3186,7 @@ const runQueryInTab = async (
     setPhase: api.QueryPhaseListener,
   ) => Promise<void>,
   newTab = false,
+  onError?: (message: string) => void,
 ): Promise<QueryResult | null> => {
   // Fix the target connection before the await. Even if the connection switches during later awaits (save,
   // dangerous-statement confirmation modal), the confirmed connection and the executing connection must not diverge
@@ -3176,6 +3245,8 @@ const runQueryInTab = async (
   return await executeTab(
     tab,
     afterRun && ((result, setPhase) => afterRun(result, connection, schema, setPhase)),
+    undefined,
+    onError,
   );
 };
 
@@ -3347,9 +3418,14 @@ const executeBatchInTab = async (
       if (!tabExists()) {
         return;
       }
-      if (error === api.CANCELLED_ERROR_MESSAGE) {
+      if (error !== null && api.isStoppedByUser(error)) {
         statementCancelled = true;
-        outcomes[i] = { status: "cancelled", rows: null, elapsedMs: null, message: "" };
+        outcomes[i] = {
+          status: "cancelled",
+          rows: null,
+          elapsedMs: null,
+          message: error === api.CANCELLED_ERROR_MESSAGE ? "" : error,
+        };
         break;
       }
       if (error !== null) {
@@ -4471,8 +4547,12 @@ export default {
   loadSchemaMap,
   ensureConnectionResources,
   isReconnecting,
+  schemaSwitchesOf,
   reconnectBlocker,
   reconnect,
+  get forcedReconnects() {
+    return forcedReconnects;
+  },
   reloadConnections,
   selectConnection,
   changeActiveSchema,

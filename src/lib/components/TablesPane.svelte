@@ -302,6 +302,7 @@
     const connection = appStore.selectedConnection;
     const listSchemas = appStore.tablesPaneListsSchemas;
     void appStore.activeSchema;
+    void appStore.forcedReconnects;
     const timer = setTimeout(() => {
       void load(connection, listSchemas);
     }, RELOAD_DEBOUNCE_MS);

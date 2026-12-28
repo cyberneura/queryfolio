@@ -60,6 +60,12 @@ pub enum AppError {
     #[error("Query cancelled")]
     Cancelled,
 
+    /// Reconnect dropped the connection under this work (db::ConnectionSession). A statement
+    /// already sent may have taken effect on the server, which the message says. The frontend
+    /// matches this string to treat the run like a cancelled one
+    #[error("The connection was reset by Reconnect. A statement already sent may or may not have completed.")]
+    ConnectionReset,
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -122,5 +128,19 @@ impl Serialize for AppError {
         S: Serializer,
     {
         serializer.serialize_str(&self.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frontend recognizes these errors by their text
+    #[test]
+    fn stop_messages_match_the_frontend() {
+        let api = include_str!("../../src/lib/api.ts");
+        for error in [AppError::Cancelled, AppError::ConnectionReset] {
+            assert!(api.contains(&format!("\"{error}\"")), "{error}");
+        }
     }
 }

@@ -112,6 +112,7 @@
   $effect(() => {
     const connection = appStore.selectedConnection;
     void appStore.activeSchema;
+    void appStore.forcedReconnects;
     void pattern;
     const timer = setTimeout(() => {
       void load(connection, false);

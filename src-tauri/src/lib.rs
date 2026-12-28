@@ -817,6 +817,7 @@ async fn run_query_in_mode(
         // back). A passed id that is not the open transaction means the frontend still shows a
         // transaction that ended: run nothing, or the statement would auto-commit while the
         // user expects a Rollback to undo it
+        let session = state.db.session(&connection);
         let transaction = state.db.transaction(&connection).await;
         if let Some(expected) = expected_transaction {
             if transaction.as_ref().map(|tx| tx.id) != Some(expected) {
@@ -886,7 +887,7 @@ async fn run_query_in_mode(
                 readonly_guard,
                 allow_dangerous,
             );
-            return db::abortable(run, work).await;
+            return db::abortable(run, session.run(work)).await;
         }
         let (mode, server_ref) = (&mode, &server);
         let work = state
@@ -988,7 +989,8 @@ async fn switch_active_schema(
     // Confirm that it can actually connect with the switched connection. If it fails here, roll back.
     // Only this part is abortable: an abort that dropped the whole function would skip the
     // rollback and leave the backend on the new database while the frontend shows the old one
-    let confirm = db::abortable(run, async {
+    let session = state.db.session(&server.name);
+    let confirm = db::abortable(run, session.run(async {
         let pool: DbPool = state.db.get_pool(server).await?;
         let sql = match db::parse_engine(&server.engine)? {
             db::Engine::MySql => "SELECT DATABASE() AS `database`",
@@ -1023,7 +1025,7 @@ async fn switch_active_schema(
             false,
         )
         .await
-    })
+    }))
     .await;
 
     match confirm {
@@ -1049,9 +1051,9 @@ async fn switch_active_schema(
                 .db
                 .rollback_schema_override(&server.name, &schema, previous)
                 .await;
-            // The frontend determines cancellation by an exact match on "Query cancelled" and
+            // The frontend determines cancellation by an exact match on the message and
             // shows a dedicated display, so the reason is returned as is without wrapping
-            if matches!(e, AppError::Cancelled) {
+            if matches!(e, AppError::Cancelled | AppError::ConnectionReset) {
                 return Err(e);
             }
             Err(AppError::Config(format!(
@@ -1647,6 +1649,11 @@ async fn reconnect(
 ) -> Result<bool, AppError> {
     let config_epoch = state.db.config_epoch().await;
     let server = state.find_server(&connection).await?;
+    if mode == db::ReconnectMode::Manual {
+        state.schema_cache.invalidate_connection(&connection).await;
+        let stop = state.query_cancels.stop_all(&connection);
+        return state.db.force_reconnect(&server, config_epoch, stop).await;
+    }
     if connection_has_queries(&state, &connection) {
         return Err(AppError::Session(
             "Wait for the running query to finish or cancel it before reconnecting".into(),
@@ -2379,7 +2386,8 @@ async fn run_ai_chat(
                         // Whether it was actually sent to the DB (a marker so that an abort
                         // that did not send it is not recorded as "executed")
                         let mut started = false;
-                        let outcome = async {
+                        let session = state.db.session(&server.name);
+                        let outcome = session.run(async {
                             // The agent path imposes a narrower whitelist than the usual
                             // readonly guard (rejecting CALL / PRAGMA / multiple statements)
                             if let Some(reason) = db::agent_rejection_reason(&sql, engine) {
@@ -2457,7 +2465,7 @@ async fn run_ai_chat(
                                     }
                                 }
                             }
-                        }
+                        })
                         .await;
                         // Even when ending with an abort, SQL that was sent to the DB is kept in the record
                         // (the result is not shown to the model or the user, but "what was executed" is not

@@ -1164,6 +1164,32 @@
     }, 1500);
   };
 
+  // The run whose error was just copied (its button shows a check mark for 3 seconds). Tied to
+  // the run, so another tab's error or the next one does not look copied
+  let copiedErrorRun = $state<string | null>(null);
+  let copiedErrorTimer: ReturnType<typeof setTimeout> | undefined;
+  const errorCopied = $derived(
+    activeTab !== null && copiedErrorRun === `${activeTab.id}:${activeTab.executedAt}`,
+  );
+
+  const copyError = async () => {
+    if (!activeTab?.error) {
+      return;
+    }
+    const run = `${activeTab.id}:${activeTab.executedAt}`;
+    try {
+      await writeText(activeTab.error);
+    } catch (e) {
+      toast.error(`Could not copy: ${e}`);
+      return;
+    }
+    copiedErrorRun = run;
+    clearTimeout(copiedErrorTimer);
+    copiedErrorTimer = setTimeout(() => {
+      copiedErrorRun = null;
+    }, 3000);
+  };
+
   // Cell background color: the cell open in the inspector is emphasized first,
   // then the rectangular selection range is lightly emphasized.
   // rowIndex = original row index (inspector), displayIndex = position on screen (selection)
@@ -2799,6 +2825,19 @@
             <pre
               class="min-w-0 flex-1 whitespace-pre-wrap font-mono text-xs text-red-400"
               data-annotate="text-error-message">{activeTab.error}</pre>
+            <button
+              class="flex shrink-0 items-center rounded border border-zinc-700 px-2 py-0.5 text-xs text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
+              title={errorCopied ? "Copied" : "Copy the error message"}
+              aria-label={errorCopied ? "Copied" : "Copy the error message"}
+              data-annotate="button-copy-error"
+              onclick={copyError}
+            >
+              <!-- text-xs line height, so it is as tall as Fix with AI next to it -->
+              <i
+                class="bi leading-4 {errorCopied ? 'bi-check2 text-emerald-400' : 'bi-copy'}"
+                aria-hidden="true"
+              ></i>
+            </button>
             {#if activeTabSupportsAi}
               <button
                 class="flex shrink-0 items-center gap-1 rounded border border-blue-500/50 bg-blue-500/15 px-2 py-0.5 text-xs text-blue-300 hover:bg-blue-500/25 disabled:cursor-not-allowed disabled:opacity-50"
@@ -2880,7 +2919,7 @@
           class="px-3 py-2 text-xs text-amber-400"
           data-annotate="text-query-cancelled"
         >
-          Query cancelled
+          {activeTab.cancelMessage ?? "Query cancelled"}
         </p>
       {:else if activeTab && activePlanTree && showPlanTree}
         {#key `${activeTab.id}:${activeTab.executedAt}`}

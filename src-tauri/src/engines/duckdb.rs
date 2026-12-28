@@ -61,7 +61,7 @@ const MAX_NESTING_DEPTH: usize = 32;
 /// that is actually running (without relying on the frontend preventing parallel runs).
 #[derive(Clone)]
 pub struct DuckDbHandle {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<OpenConnection>,
     interrupt: Arc<duckdb::InterruptHandle>,
     exec: Arc<tokio::sync::Mutex<()>>,
 }
@@ -85,9 +85,50 @@ fn database_path(server: &ServerConfig) -> Result<std::path::PathBuf, AppError> 
     Ok(expand_tilde(path))
 }
 
+impl DuckDbHandle {
+    /// Interrupts the running statement (one that a forced reconnect leaves behind)
+    pub fn interrupt(&self) {
+        self.interrupt.interrupt();
+    }
+}
+
+/// The open database. `file` is released only after `conn` is closed (fields drop in order)
+struct OpenConnection {
+    conn: Mutex<Connection>,
+    _file: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// How long to wait for a previous instance of the same file to close
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// connect, but never while another instance opened with the same `file` lock exists or is being
+/// opened. A statement or an open on a blocking thread outlives its future, and two instances of
+/// one database in a process can corrupt it
+pub async fn connect_exclusive(
+    server: &ServerConfig,
+    file: Arc<tokio::sync::Mutex<()>>,
+) -> Result<DuckDbHandle, AppError> {
+    let file = tokio::time::timeout(CLOSE_TIMEOUT, file.lock_owned())
+        .await
+        .map_err(|_| {
+            AppError::DuckDb(
+                "A previous statement is still using the database file. Try again in a moment."
+                    .into(),
+            )
+        })?;
+    open(server, Some(file)).await
+}
+
 /// Establishes the connection. Returns an error if the file does not exist
 /// (Connection::open silently creates a new file when it is missing, so check first).
 pub async fn connect(server: &ServerConfig) -> Result<DuckDbHandle, AppError> {
+    open(server, None).await
+}
+
+async fn open(
+    server: &ServerConfig,
+    file: Option<tokio::sync::OwnedMutexGuard<()>>,
+) -> Result<DuckDbHandle, AppError> {
     let file_path = database_path(server)?;
     if !file_path.exists() {
         return Err(AppError::Config(format!(
@@ -97,12 +138,19 @@ pub async fn connect(server: &ServerConfig) -> Result<DuckDbHandle, AppError> {
     }
     // Opening the file is local I/O only, but WAL replay and the like can take
     // a while, so do it on a blocking thread
-    let conn = tokio::task::spawn_blocking(move || Connection::open(&file_path))
-        .await
-        .map_err(|e| AppError::DuckDb(format!("DuckDB open task failed: {e}")))??;
-    let interrupt = conn.interrupt_handle();
+    let (conn, interrupt) = tokio::task::spawn_blocking(move || {
+        let conn = Connection::open(&file_path)?;
+        let interrupt = conn.interrupt_handle();
+        let conn = OpenConnection {
+            conn: Mutex::new(conn),
+            _file: file,
+        };
+        Ok::<_, duckdb::Error>((conn, interrupt))
+    })
+    .await
+    .map_err(|e| AppError::DuckDb(format!("DuckDB open task failed: {e}")))??;
     Ok(DuckDbHandle {
-        conn: Arc::new(Mutex::new(conn)),
+        conn: Arc::new(conn),
         interrupt,
         exec: Arc::new(tokio::sync::Mutex::new(())),
     })
@@ -213,7 +261,7 @@ pub async fn run_query_cancellable(
     // table function that writes)
     let readonly_tx = readonly != ReadonlyGuard::Off;
     let result = tokio::task::spawn_blocking(move || {
-        execute_blocking(&conn, &sql_owned, max_rows, fetch, readonly_tx, &cancelled)
+        execute_blocking(&conn.conn, &sql_owned, max_rows, fetch, readonly_tx, &cancelled)
     })
     .await
     .map_err(|e| AppError::DuckDb(format!("DuckDB task failed: {e}")))?;
@@ -544,7 +592,7 @@ async fn query_rows(
     let _exec = handle.exec.lock().await;
     let conn = handle.conn.clone();
     tokio::task::spawn_blocking(move || {
-        let conn = conn.lock().map_err(|_| {
+        let conn = conn.conn.lock().map_err(|_| {
             AppError::DuckDb("The DuckDB connection is poisoned".into())
         })?;
         let mut stmt = conn.prepare(sql)?;

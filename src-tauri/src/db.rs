@@ -125,16 +125,18 @@ pub struct QueryResult {
 ///
 /// The maps are guarded by one tokio Mutex (`inner`), but establishing a pool
 /// (SSH tunnel + DB handshake, which can take seconds or hang until a timeout)
-/// is done outside it, under a per-connection lock (`connecting`). Holding
+/// is done outside it, under a per-connection lock (`ConnectionSession::connecting`). Holding
 /// `inner` across the connect would make a slow connection block queries on
 /// every other connection. The per-connection lock still prevents creating the
 /// same connection's pool / tunnel twice.
 #[derive(Default)]
 pub struct DbManager {
     inner: tokio::sync::Mutex<DbManagerInner>,
-    /// Per-connection lock held while a pool / tunnel is being established, and while a
-    /// password_command password is being refreshed
-    connecting: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The current session of each connection, replaced by a forced reconnect
+    sessions: std::sync::Mutex<HashMap<String, Arc<ConnectionSession>>>,
+    /// Per DuckDB connection, held for as long as its file is open (duckdb::connect_exclusive).
+    /// Outside the session, because the file can stay open past the session's end
+    duckdb_files: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Failed password refreshes per pool, keyed by the pool's current connect options
     /// (ConnectOptionsSnapshot::key; see refresh_password)
     password_refresh_failures: std::sync::Mutex<HashMap<usize, u64>>,
@@ -217,9 +219,50 @@ fn reloaded_while_connecting() -> AppError {
     AppError::Config("The configuration was reloaded while connecting. Run the query again.".into())
 }
 
+/// Everything done on a connection between two forced reconnects. Reconnect retires the session,
+/// which ends its work at once instead of waiting for it: a tunnel or server that went silent
+/// may never answer, and an attempt to connect can wait for a prompt nobody sees
+#[derive(Default)]
+pub struct ConnectionSession {
+    /// Held while a pool / tunnel is being established, and while a password_command password is
+    /// being refreshed. Part of the session so that a new one never queues behind a stuck attempt
+    connecting: tokio::sync::Mutex<()>,
+    retired: tokio_util::sync::CancellationToken,
+}
+
+impl ConnectionSession {
+    /// Runs `work` unless the session is retired (then AppError::ConnectionReset). Take the
+    /// session before the pool or transaction that `work` uses
+    pub async fn run<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, AppError>>,
+    ) -> Result<T, AppError> {
+        if self.retired.is_cancelled() {
+            return Err(AppError::ConnectionReset);
+        }
+        tokio::select! {
+            // A result that is already there wins: a write that went through must not be
+            // reported as unknown
+            biased;
+            result = work => match result {
+                // Stopped by the same Reconnect (CancelRegistry::stop_all)
+                Err(AppError::Cancelled) if self.retired.is_cancelled() => {
+                    Err(AppError::ConnectionReset)
+                }
+                result => result,
+            },
+            _ = self.retired.cancelled() => Err(AppError::ConnectionReset),
+        }
+    }
+}
+
+/// How long a forced reconnect keeps the old pool and tunnel for stopping, in the background, the
+/// queries that still run on the server
+const RETIRED_CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl DbManager {
-    fn connect_lock(&self, connection: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.connecting
+    pub fn session(&self, connection: &str) -> Arc<ConnectionSession> {
+        self.sessions
             .lock()
             .unwrap()
             .entry(connection.to_string())
@@ -228,11 +271,67 @@ impl DbManager {
     }
 
     fn is_connecting(&self, connection: &str) -> bool {
-        self.connecting
+        self.sessions
             .lock()
             .unwrap()
             .get(connection)
-            .is_some_and(|lock| lock.try_lock().is_err())
+            .is_some_and(|session| session.connecting.try_lock().is_err())
+    }
+
+    /// The user's Reconnect: drops the connection's pool, tunnel and manual transaction, ends
+    /// whatever is using or establishing them, and connects again. It waits for none of that
+    /// work, so it also gets out of a connection that no longer answers.
+    ///
+    /// `stop` cancels the running queries on the server (CancelRegistry::stop_all). It runs in the
+    /// background over the old connection, which may well be dead.
+    ///
+    /// Returns false when another forced reconnect took over meanwhile.
+    pub async fn force_reconnect(
+        &self,
+        server: &ServerConfig,
+        config_epoch: u64,
+        stop: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<bool, AppError> {
+        let name = &server.name;
+        let (session, pool, tunnel) = {
+            let mut inner = self.inner.lock().await;
+            if inner.reset_epoch != config_epoch {
+                return Err(reloaded_while_connecting());
+            }
+            let session = Arc::new(ConnectionSession::default());
+            let retired = self
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(name.clone(), session.clone());
+            // Under `inner`, so that `establish` sees either the old state or the retirement
+            if let Some(retired) = retired {
+                retired.retired.cancel();
+            }
+            let pool = inner.pools.remove(name);
+            let tunnel = inner.tunnels.remove(name);
+            inner.discard_connection(name);
+            (session, pool, tunnel)
+        };
+        let pool = match pool {
+            // Dropped at once: opening the file again waits for it to be closed
+            Some(DbPool::DuckDb(handle)) => {
+                handle.interrupt();
+                None
+            }
+            pool => pool,
+        };
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(RETIRED_CANCEL_TIMEOUT, stop).await;
+            drop(pool);
+            drop(tunnel);
+        });
+        let connect = Box::pin(self.establish(server, config_epoch, &session));
+        tokio::select! {
+            biased;
+            _ = session.retired.cancelled() => Ok(false),
+            result = connect => result.map(|_| true),
+        }
     }
 
     fn cached_connection_status(
@@ -283,8 +382,9 @@ impl DbManager {
         status
     }
 
-    /// Explicit reconnects rebuild the pool and tunnel. After cancellation, probe the existing
-    /// connection first so cancelling a healthy query does not reopen its tunnel or ask for auth.
+    /// Recovers the connection after a cancelled query. Probes the existing connection first so
+    /// cancelling a healthy query does not reopen its tunnel or ask for auth. (The user's
+    /// Reconnect is force_reconnect.)
     pub async fn reconnect(
         &self,
         server: &ServerConfig,
@@ -292,7 +392,6 @@ impl DbManager {
         config_epoch: u64,
     ) -> Result<bool, AppError> {
         let name = &server.name;
-        let force = mode == ReconnectMode::Manual;
         let (generation, had_pool, pool_to_probe) = {
             let mut inner = self.inner.lock().await;
             if inner.reset_epoch != config_epoch {
@@ -314,7 +413,7 @@ impl DbManager {
                     return Ok(false);
                 }
             }
-            let pool = if !force && inner.has_live_tunnel(name) {
+            let pool = if inner.has_live_tunnel(name) {
                 inner.pools.get(name).cloned()
             } else {
                 None
@@ -333,18 +432,13 @@ impl DbManager {
             if !inner.still_current(name, generation)? {
                 return Ok(false);
             }
-            if !force && !had_pool && inner.pools.contains_key(name) && inner.has_live_tunnel(name) {
+            if !had_pool && inner.pools.contains_key(name) && inner.has_live_tunnel(name) {
                 // Another caller finished connecting after we read the snapshot.
                 return Ok(false);
             }
             inner.prune_closed_transactions();
             if inner.transactions.contains_key(name) {
-                if !force {
-                    return Ok(false);
-                }
-                return Err(AppError::Session(
-                    "Commit or roll back the manual transaction before reconnecting".into(),
-                ));
+                return Ok(false);
             }
             // Join a pending initial attempt when it has no cached pool or tunnel.
             // There may already be an SSH agent prompt waiting for the user.
@@ -387,10 +481,30 @@ impl DbManager {
             }
             inner.reset_epoch
         };
+        loop {
+            let session = self.session(&server.name);
+            tokio::select! {
+                biased;
+                // A forced reconnect replaced the session: join its attempt
+                _ = session.retired.cancelled() => {}
+                // Boxed: the state of connecting is large, and every command that uses a pool
+                // would carry it inline (debug builds overflowed the stack)
+                result = Box::pin(self.establish(server, entry_epoch, &session)) => return result,
+            }
+        }
+    }
+
+    /// Connects and caches the pool / tunnel, or returns the pool another caller cached. Run it
+    /// against `session.retired`: it does not finish once the session is retired
+    async fn establish(
+        &self,
+        server: &ServerConfig,
+        entry_epoch: u64,
+        session: &ConnectionSession,
+    ) -> Result<DbPool, AppError> {
         // Only one task establishes a given connection at a time. Others wait
         // here and then pick up the pool it cached
-        let connect_lock = self.connect_lock(&server.name);
-        let _connecting = connect_lock.lock().await;
+        let _connecting = session.connecting.lock().await;
 
         // The output of password_command, fetched at most once per get_pool even when the loop
         // connects again. It goes only into the cloned ServerConfig (so every engine that reads
@@ -401,6 +515,11 @@ impl DbManager {
             // other connections are not blocked while this one connects
             let (server, tunnel_port, generation) = {
                 let inner = self.inner.lock().await;
+                if session.retired.is_cancelled() {
+                    // The new session has its own attempt; a second one would replace its tunnel
+                    drop(inner);
+                    return std::future::pending().await;
+                }
                 let generation = inner.generation(&server.name);
                 if generation.0 != entry_epoch {
                     return Err(reloaded_while_connecting());
@@ -486,7 +605,20 @@ impl DbManager {
                 ),
             };
 
-            let connected = connect(server, engine, &host, port).await;
+            let connected = if engine == Engine::DuckDb {
+                let file = self
+                    .duckdb_files
+                    .lock()
+                    .unwrap()
+                    .entry(server.name.clone())
+                    .or_default()
+                    .clone();
+                crate::engines::duckdb::connect_exclusive(server, file)
+                    .await
+                    .map(DbPool::DuckDb)
+            } else {
+                connect(server, engine, &host, port).await
+            };
             let mut inner = self.inner.lock().await;
             // The handshake itself may fail *because* of the change (a disconnect
             // kills the tunnel it was using), so look at the generation before
@@ -511,7 +643,7 @@ impl DbManager {
         }
     }
 
-    /// get_pool + run_with_password_refresh.
+    /// get_pool + run_with_password_refresh, ended by a forced reconnect (ConnectionSession).
     pub async fn with_pool<T, F, Fut>(
         &self,
         server: &ServerConfig,
@@ -522,8 +654,17 @@ impl DbManager {
         F: Fn(DbPool) -> Fut,
         Fut: std::future::Future<Output = Result<T, AppError>>,
     {
-        let pool = self.get_pool(server).await?;
-        self.run_with_password_refresh(server, pool, retry, op).await
+        loop {
+            let session = self.session(&server.name);
+            let pool = self.get_pool(server).await?;
+            if session.retired.is_cancelled() {
+                // Reconnected while connecting: nothing was sent yet, so use the new session
+                continue;
+            }
+            return session
+                .run(self.run_with_password_refresh(server, pool, retry, &op))
+                .await;
+        }
     }
 
     /// Runs `op` on the pool. On a password_command connection (Postgres / MySQL), if it fails
@@ -581,8 +722,8 @@ impl DbManager {
         seen: RefreshState,
         auth_error: AppError,
     ) -> Result<(), AppError> {
-        let connect_lock = self.connect_lock(&server.name);
-        let _refreshing = connect_lock.lock().await;
+        let session = self.session(&server.name);
+        let _refreshing = session.connecting.lock().await;
         if self.refresh_state(pool) != seen {
             return Ok(());
         }
@@ -808,6 +949,7 @@ impl DbManager {
         id: u64,
         commit: bool,
     ) -> Result<(), AppError> {
+        let session = self.session(connection);
         let tx = {
             let mut inner = self.inner.lock().await;
             match inner.transactions.get(connection) {
@@ -819,7 +961,7 @@ impl DbManager {
             return Err(AppError::TransactionEnded);
         };
         self.transactions_ending.fetch_add(1, Ordering::SeqCst);
-        let result = Self::finish(tx, commit).await;
+        let result = session.run(Self::finish(tx, commit)).await;
         self.transactions_ending.fetch_sub(1, Ordering::SeqCst);
         result
     }
@@ -1166,7 +1308,100 @@ pub struct CancelRegistry {
     next_id: AtomicU64,
 }
 
+/// What has to be done to stop a query, copied out of the registry so that its lock is not held
+/// across an await
+enum CancelAction {
+    Postgres { pid: i32, pool: sqlx::PgPool },
+    MySql { connection_id: u64, pool: sqlx::MySqlPool },
+    Notify { notify: Arc<tokio::sync::Notify> },
+    DuckDbInterrupt { interrupt: Arc<duckdb::InterruptHandle> },
+    None,
+}
+
+impl RunningQuery {
+    /// Marks the query cancelled and returns what is left to do
+    fn cancel(&self) -> CancelAction {
+        self.cancelled.store(true, Ordering::SeqCst);
+        match &self.target {
+            CancelTarget::Postgres { pid, pool } => CancelAction::Postgres {
+                pid: *pid,
+                pool: pool.clone(),
+            },
+            CancelTarget::MySql {
+                connection_id,
+                pool,
+            } => CancelAction::MySql {
+                connection_id: *connection_id,
+                pool: pool.clone(),
+            },
+            CancelTarget::Sqlite => CancelAction::None,
+            CancelTarget::ClientSide { notify } => CancelAction::Notify {
+                notify: notify.clone(),
+            },
+            CancelTarget::DuckDb { interrupt } => CancelAction::DuckDbInterrupt {
+                interrupt: interrupt.clone(),
+            },
+        }
+    }
+}
+
+impl CancelAction {
+    async fn issue(self) -> Result<(), AppError> {
+        match self {
+            CancelAction::Postgres { pid, pool } => {
+                sqlx::query("SELECT pg_cancel_backend($1)")
+                    .bind(pid)
+                    .execute(&pool)
+                    .await?;
+            }
+            CancelAction::MySql {
+                connection_id,
+                pool,
+            } => {
+                // KILL cannot use placeholders, but connection_id is a number
+                // returned by the server, so embedding it directly is fine
+                sqlx::query(AssertSqlSafe(format!("KILL QUERY {connection_id}")))
+                    .execute(&pool)
+                    .await?;
+            }
+            CancelAction::Notify { notify } => notify.notify_waiters(),
+            CancelAction::DuckDbInterrupt { interrupt } => interrupt.interrupt(),
+            CancelAction::None => {}
+        }
+        Ok(())
+    }
+}
+
 impl CancelRegistry {
+    /// Marks every query of the connection cancelled, those under a key derived from its name
+    /// (`<connection>\u{1}...`: Copy / Export, the AI chat) included. The returned future stops
+    /// them on the server, best effort; it borrows nothing, so it can outlive the queries
+    pub(crate) fn stop_all(
+        &self,
+        connection: &str,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let derived = format!("{connection}\u{1}");
+        let actions: Vec<CancelAction> = self
+            .running
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| *key == connection || key.starts_with(&derived))
+            .map(|(_, query)| query.cancel())
+            .collect();
+        async move {
+            for result in futures::future::join_all(
+                actions.into_iter().map(CancelAction::issue),
+            )
+            .await
+            {
+                if let Err(e) = result {
+                    eprintln!("[cancel] could not stop a query while reconnecting: {e}");
+                }
+            }
+        }
+    }
+
     /// Registers the start of an execution. The registration is released when the returned guard is dropped.
     pub(crate) fn register(
         &self,
@@ -1220,15 +1455,6 @@ impl CancelRegistry {
     }
 
     async fn cancel_matching(&self, connection: &str, id: Option<u64>) -> Result<bool, AppError> {
-        // Take only the information needed for issuing, then release the lock, so
-        // the Mutex guard is not held across an await
-        enum CancelAction {
-            Postgres { pid: i32, pool: sqlx::PgPool },
-            MySql { connection_id: u64, pool: sqlx::MySqlPool },
-            Notify { notify: Arc<tokio::sync::Notify> },
-            DuckDbInterrupt { interrupt: Arc<duckdb::InterruptHandle> },
-            None,
-        }
         let action = {
             let running = self.running.lock().unwrap();
             let Some(query) = running.get(connection) else {
@@ -1237,49 +1463,9 @@ impl CancelRegistry {
             if id.is_some_and(|id| id != query.id) {
                 return Ok(false);
             }
-            query.cancelled.store(true, Ordering::SeqCst);
-            match &query.target {
-                CancelTarget::Postgres { pid, pool } => CancelAction::Postgres {
-                    pid: *pid,
-                    pool: pool.clone(),
-                },
-                CancelTarget::MySql {
-                    connection_id,
-                    pool,
-                } => CancelAction::MySql {
-                    connection_id: *connection_id,
-                    pool: pool.clone(),
-                },
-                CancelTarget::Sqlite => CancelAction::None,
-                CancelTarget::ClientSide { notify } => CancelAction::Notify {
-                    notify: notify.clone(),
-                },
-                CancelTarget::DuckDb { interrupt } => CancelAction::DuckDbInterrupt {
-                    interrupt: interrupt.clone(),
-                },
-            }
+            query.cancel()
         };
-        match action {
-            CancelAction::Postgres { pid, pool } => {
-                sqlx::query("SELECT pg_cancel_backend($1)")
-                    .bind(pid)
-                    .execute(&pool)
-                    .await?;
-            }
-            CancelAction::MySql {
-                connection_id,
-                pool,
-            } => {
-                // KILL cannot use placeholders, but connection_id is a number
-                // returned by the server, so embedding it directly is fine
-                sqlx::query(AssertSqlSafe(format!("KILL QUERY {connection_id}")))
-                    .execute(&pool)
-                    .await?;
-            }
-            CancelAction::Notify { notify } => notify.notify_waiters(),
-            CancelAction::DuckDbInterrupt { interrupt } => interrupt.interrupt(),
-            CancelAction::None => {}
-        }
+        action.issue().await?;
         Ok(true)
     }
 
@@ -4724,10 +4910,10 @@ mod tests {
         );
 
         let transaction = manager.begin_transaction(&server).await.unwrap();
-        assert!(manager
-            .reconnect(&server, ReconnectMode::Manual, config_epoch)
+        assert!(!manager
+            .reconnect(&server, ReconnectMode::AfterCancellation, config_epoch)
             .await
-            .is_err());
+            .unwrap());
         assert_eq!(
             manager.transaction(&server.name).await.unwrap().id,
             transaction
@@ -4738,7 +4924,7 @@ mod tests {
             .unwrap();
 
         assert!(manager
-            .reconnect(&server, ReconnectMode::Manual, config_epoch)
+            .force_reconnect(&server, config_epoch, std::future::ready(()))
             .await
             .unwrap());
         assert_ne!(
@@ -4769,7 +4955,7 @@ mod tests {
 
         manager.reset().await;
         assert!(manager
-            .reconnect(&server, ReconnectMode::Manual, config_epoch)
+            .force_reconnect(&server, config_epoch, std::future::ready(()))
             .await
             .is_err());
         assert!(manager
@@ -4777,6 +4963,339 @@ mod tests {
             .await
             .is_err());
         assert!(manager.inner.lock().await.pools.is_empty());
+    }
+
+    fn file_server(name: &str, engine: &str, path: &std::path::Path) -> ServerConfig {
+        serde_yaml::from_str(&format!(
+            "{{name: {name}, engine: {engine}, schema: {}}}",
+            serde_json::to_string(&path.to_string_lossy()).unwrap()
+        ))
+        .unwrap()
+    }
+
+    /// Fails instead of hanging: everything here is about not waiting
+    async fn soon<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(5), work)
+            .await
+            .unwrap_or_else(|_| panic!("{what} did not finish"))
+    }
+
+    /// The case that used to need an app restart: something else on the connection is stuck
+    /// while connecting (an SSH agent prompt, a silent host) and holds the lock
+    #[tokio::test]
+    async fn test_force_reconnect_does_not_wait_for_a_stuck_attempt() {
+        // Arrange
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        std::fs::File::create(&path).unwrap();
+        let server = file_server("conn", "sqlite", &path);
+        let manager = Arc::new(DbManager::default());
+        let stuck = manager.session("conn");
+        let _held = stuck.connecting.lock().await;
+        let waiting = tokio::spawn({
+            let (manager, server) = (manager.clone(), server.clone());
+            async move { manager.get_pool(&server).await.map(|_| ()) }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            manager.connection_status("conn", false).await,
+            ConnectionStatus::Connecting
+        );
+
+        // Act
+        let epoch = manager.config_epoch().await;
+        let reconnected = soon(
+            "the reconnect",
+            manager.force_reconnect(&server, epoch, std::future::ready(())),
+        )
+        .await;
+
+        // Assert: the caller queued behind the stuck attempt gets the new pool too
+        assert!(reconnected.unwrap());
+        soon("the waiting caller", waiting).await.unwrap().unwrap();
+        assert_eq!(
+            manager.connection_status("conn", false).await,
+            ConnectionStatus::Connected
+        );
+    }
+
+    #[tokio::test]
+    async fn test_force_reconnect_ends_work_that_never_answers() {
+        // Arrange: a catalog request that never returns, and a statement holding a transaction
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        std::fs::File::create(&path).unwrap();
+        let server = file_server("conn", "sqlite", &path);
+        let manager = Arc::new(DbManager::default());
+        let id = manager.begin_transaction(&server).await.unwrap();
+        let tx = manager.transaction("conn").await.unwrap();
+        let _statement = tx.conn.lock().await;
+        let catalog = tokio::spawn({
+            let (manager, server) = (manager.clone(), server.clone());
+            async move {
+                manager
+                    .with_pool(&server, PasswordRetry::Idempotent, |_| {
+                        std::future::pending::<Result<(), AppError>>()
+                    })
+                    .await
+            }
+        });
+        let commit = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.end_transaction("conn", id, true).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // Act: the cancel of the old queries never answers either
+        let epoch = manager.config_epoch().await;
+        let reconnected = soon(
+            "the reconnect",
+            manager.force_reconnect(&server, epoch, std::future::pending()),
+        )
+        .await;
+
+        // Assert
+        assert!(reconnected.unwrap());
+        assert!(matches!(
+            soon("the catalog request", catalog).await.unwrap(),
+            Err(AppError::ConnectionReset)
+        ));
+        assert!(matches!(
+            soon("the commit", commit).await.unwrap(),
+            Err(AppError::ConnectionReset)
+        ));
+        assert!(!manager.transaction_ending());
+        assert!(manager.transaction("conn").await.is_none());
+        let pool = manager.get_pool(&server).await.unwrap();
+        assert!(run_query(&pool, "SELECT 1", 10, None, false, false).await.is_ok());
+    }
+
+    /// Reconnect can be pressed again while a reconnect hangs; the newer one takes over
+    #[tokio::test]
+    async fn test_force_reconnect_replaces_a_hanging_reconnect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let server: ServerConfig = serde_yaml::from_str(&format!(
+            "{{name: conn, engine: mysql, host: 127.0.0.1, port: {port}, ssl_mode: disable}}"
+        ))
+        .unwrap();
+        let manager = Arc::new(DbManager::default());
+        let press = || {
+            let (manager, server) = (manager.clone(), server.clone());
+            tokio::spawn(async move {
+                manager.force_reconnect(&server, 0, std::future::ready(())).await
+            })
+        };
+
+        let first = press();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!first.is_finished());
+        let second = press();
+
+        assert!(!soon("the first reconnect", first).await.unwrap().unwrap());
+        second.abort();
+        accept.abort();
+    }
+
+    /// DuckDB statements run on a blocking thread that dropping the future does not stop. The
+    /// file must be closed before it is opened again
+    #[tokio::test]
+    async fn test_force_reconnect_interrupts_duckdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.duckdb");
+        drop(duckdb::Connection::open(&path).unwrap());
+        let server = file_server("conn", "duckdb", &path);
+        let manager = Arc::new(DbManager::default());
+        let cancels = Arc::new(CancelRegistry::default());
+        let query = tokio::spawn({
+            let (manager, server, cancels) = (manager.clone(), server.clone(), cancels.clone());
+            async move {
+                manager
+                    .with_pool(&server, PasswordRetry::BeforeStatement, |pool| {
+                        let cancels = cancels.clone();
+                        async move {
+                            run_query_cancellable(
+                                &pool,
+                                &cancels,
+                                "conn",
+                                "SELECT sum(a.range * b.range) FROM range(10000000) a, range(10000000) b",
+                                10,
+                                None,
+                                ReadonlyGuard::Off,
+                                false,
+                            )
+                            .await
+                        }
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(cancels.is_running("conn"));
+
+        let reconnected = soon(
+            "the reconnect",
+            manager.force_reconnect(&server, 0, cancels.stop_all("conn")),
+        )
+        .await;
+
+        assert!(reconnected.unwrap());
+        assert!(soon("the query", query).await.unwrap().is_err());
+        let pool = manager.get_pool(&server).await.unwrap();
+        run_query_cancellable(
+            &pool, &cancels, "conn", "SELECT 1", 10, None, ReadonlyGuard::Off, false,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// While something still has the DuckDB file open, neither a second Reconnect nor another
+    /// caller may open it again
+    #[tokio::test]
+    async fn test_duckdb_file_is_never_opened_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.duckdb");
+        drop(duckdb::Connection::open(&path).unwrap());
+        let server = file_server("conn", "duckdb", &path);
+        let manager = Arc::new(DbManager::default());
+        // Stands in for a statement on a blocking thread that is slow to stop
+        let old = manager.get_pool(&server).await.unwrap();
+        let press = || {
+            let (manager, server) = (manager.clone(), server.clone());
+            tokio::spawn(async move {
+                manager.force_reconnect(&server, 0, std::future::ready(())).await
+            })
+        };
+
+        let first = press();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let second = press();
+        assert!(!soon("the first reconnect", first).await.unwrap().unwrap());
+        let other = tokio::spawn({
+            let (manager, server) = (manager.clone(), server.clone());
+            async move { manager.get_pool(&server).await.map(|_| ()) }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!second.is_finished());
+        assert!(!other.is_finished());
+
+        drop(old);
+        assert!(soon("the second reconnect", second).await.unwrap().unwrap());
+        soon("the other caller", other).await.unwrap().unwrap();
+    }
+
+    /// Runs only with QUERYFOLIO_TEST_MYSQL_URL. A proxy stands in for an SSH tunnel: `silent`
+    /// makes the open connections stop answering without closing them, as after a sleep or a
+    /// network change
+    #[tokio::test]
+    async fn test_force_reconnect_against_mysql() {
+        let Ok(url) = std::env::var("QUERYFOLIO_TEST_MYSQL_URL") else {
+            return;
+        };
+        // Arrange
+        let options: sqlx::mysql::MySqlConnectOptions = url.parse().unwrap();
+        let url = tauri::Url::parse(&url).unwrap();
+        let target = (url.host_str().unwrap().to_string(), url.port().unwrap_or(3306));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (silence, silent) = tokio::sync::watch::channel(0u32);
+        let proxy = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let (target, mut silent) = (target.clone(), silent.clone());
+                silent.mark_unchanged();
+                tokio::spawn(async move {
+                    let mut server = tokio::net::TcpStream::connect(target).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                        _ = silent.changed() => std::future::pending::<()>().await,
+                    }
+                });
+            }
+        });
+        let server: ServerConfig = serde_yaml::from_str(&format!(
+            "{{name: conn, engine: mysql, host: 127.0.0.1, port: {port}, user: {}, password: {}}}",
+            url.username(),
+            url.password().unwrap_or("")
+        ))
+        .unwrap();
+        let manager = Arc::new(DbManager::default());
+        let cancels = Arc::new(CancelRegistry::default());
+        let run = |sql: &'static str| {
+            let (manager, server, cancels) = (manager.clone(), server.clone(), cancels.clone());
+            async move {
+                manager
+                    .with_pool(&server, PasswordRetry::BeforeStatement, |pool| {
+                        let cancels = cancels.clone();
+                        async move {
+                            run_query_cancellable(
+                                &pool, &cancels, "conn", sql, 10, None, ReadonlyGuard::Off, false,
+                            )
+                            .await
+                        }
+                    })
+                    .await
+            }
+        };
+        let admin = sqlx::MySqlPool::connect_with(options).await.unwrap();
+        let sleeping = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM information_schema.processlist \
+                 WHERE info LIKE 'SELECT SLEEP(61)%'",
+            )
+            .fetch_one(&admin)
+            .await
+            .unwrap()
+        };
+
+        // Act / Assert: a running query is stopped on the server as well
+        let slow = tokio::spawn(run("SELECT SLEEP(61)"));
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        assert_eq!(sleeping().await, 1);
+        let force = || manager.force_reconnect(&server, 0, cancels.stop_all("conn"));
+        assert!(soon("the reconnect", force()).await.unwrap());
+        assert!(soon("the query", slow).await.unwrap().is_err());
+        soon("the KILL QUERY", async {
+            while sleeping().await > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(soon("a query", run("SELECT 1")).await.is_ok());
+
+        // Act / Assert: the open connections go silent, and a query hangs on them
+        // (first let the query's connection go back to the pool, or the next query opens a new one)
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        silence.send_modify(|n| *n += 1);
+        let hung = tokio::spawn(run("SELECT 2"));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!hung.is_finished());
+        assert!(soon("the reconnect", force()).await.unwrap());
+        assert!(soon("the hung query", hung).await.unwrap().is_err());
+        assert!(soon("a query", run("SELECT 3")).await.is_ok());
+        proxy.abort();
+    }
+
+    /// Copy / Export and the AI chat register under a key derived from the connection's name
+    #[tokio::test]
+    async fn test_stop_all_covers_derived_keys_of_the_connection_only() {
+        let cancels = CancelRegistry::default();
+        let register = |key: &str| {
+            cancels.register(key, CancelTarget::Sqlite, Arc::new(AtomicBool::new(false)))
+        };
+        let (own, export, other) =
+            (register("a"), register("a\u{1}full-fetch"), register("ab"));
+
+        cancels.stop_all("a").await;
+
+        assert!(own.was_cancelled());
+        assert!(export.was_cancelled());
+        assert!(!other.was_cancelled());
     }
 
     /// A connection that is still connecting (here: a server that accepts TCP but
@@ -4875,8 +5394,8 @@ mod tests {
         .unwrap();
         let manager = Arc::new(DbManager::default());
         // Stand in for another caller that is connecting
-        let lock = manager.connect_lock("queued");
-        let held = lock.lock().await;
+        let session = manager.session("queued");
+        let held = session.connecting.lock().await;
         let queued = {
             let manager = manager.clone();
             tokio::spawn(async move { manager.get_pool(&server).await.map(|_| ()) })

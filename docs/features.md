@@ -158,7 +158,8 @@ Copy and Export fetch all the rows again when the statement only reads, so they 
 ![The result of a query marked with -- 📝 written back into the file as a block comment under it](images/run-and-log.png)
 
 Put `-- 📝 <label>` on the line above a statement. When you run it, the result is written into the same file as a
-block comment under the statement. Run it again and the block is replaced. Add `out=<name>.tsv` to the label to
+block comment under the statement. Run it again and the block is replaced. If the statement fails, the error message
+is written there instead. Add `out=<name>.tsv` to the label to
 write a large result to a file next to the query file instead.
 
 This is how an AI agent that cannot reach your database gets real numbers: it writes the marked query, you look at

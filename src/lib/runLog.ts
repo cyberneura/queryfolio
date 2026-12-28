@@ -1,5 +1,5 @@
 import type { QueryResult, RunLogFile } from "$lib/api";
-import { toTsvCapped } from "$lib/export";
+import { toTsvCapped } from "./export.ts";
 
 /// Marker placed at the start of a written-back log block (U+1F5D2 + variation selector).
 /// Existing blocks are detected with U+1F5D2 without the selector, so they are still found even if the selector is removed by hand
@@ -37,6 +37,10 @@ export const RUN_LOG_FETCH_MAX_ROWS = 20_000;
 /// Upper limit on the number of characters per cell of the TSV to write back.
 /// The total limit alone cannot prevent a single huge row (number of columns x long TEXT)
 const MAX_CELL_CHARS = 2_000;
+
+/// Upper limit on the characters of an error message to write back (a driver may quote the
+/// statement or a value in it)
+const MAX_ERROR_CHARS = 10_000;
 
 /// Maximum length of the log label (the part of the marker line after 📝).
 /// If the whole one-line comment became the heading it would be hard to read, so it is truncated
@@ -106,6 +110,33 @@ export const runLogFileBody = (
   }
   if (file.truncated) {
     lines.push("(the result itself was truncated)");
+  }
+  return lines.join("\n");
+};
+
+/// The log body of a run that failed. The first line tells it apart from a result, whose first
+/// line is the column header. output is the file named by `out=`: it still holds the rows of an
+/// earlier run (or does not exist), so the body says that this run did not write it.
+///
+/// statementRan: only the output file failed. That gets a first line of its own, because a reader
+/// who takes it for a failed statement would run an INSERT twice
+export const runLogErrorBody = (
+  error: string,
+  output: string | null,
+  statementRan = false,
+): string => {
+  const message = error.replace(/\r\n?/g, "\n").trim();
+  const lines = statementRan
+    ? ["(output error)", "The statement ran, but its output file could not be written:"]
+    : ["(error)"];
+  if (message.length > MAX_ERROR_CHARS) {
+    // Half of a surrogate pair at the cut would make the file impossible to save as UTF-8
+    lines.push(`${message.slice(0, MAX_ERROR_CHARS).replace(/[\uD800-\uDBFF]$/, "")}…`);
+  } else {
+    lines.push(message);
+  }
+  if (output !== null) {
+    lines.push(`(${output} was not written)`);
   }
   return lines.join("\n");
 };

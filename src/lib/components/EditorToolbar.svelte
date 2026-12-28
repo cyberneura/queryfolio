@@ -127,8 +127,13 @@
     if (!connection) {
       return;
     }
-    // These engines keep SQL-started transactions on one session.
-    if (/^(duckdb|mssql|sqlserver)$/i.test(engine ?? "")) {
+    // Reconnecting waits for nothing, so ask only when it can lose uncommitted changes: a manual
+    // transaction, or an engine that keeps SQL-started transactions on one session.
+    if (
+      appStore.transactionOf(connection) !== null ||
+      appStore.isTransactionPending(connection) ||
+      /^(duckdb|mssql|sqlserver)$/i.test(engine ?? "")
+    ) {
       const confirmed = await ask(
         "Reconnecting ends this database session and rolls back any uncommitted changes.",
         { title: "Reconnect", kind: "warning", okLabel: "Reconnect", cancelLabel: "Cancel" },

@@ -10,6 +10,7 @@
     formatRunLogTimestamp,
     parseRunLogLabel,
     runLogBody,
+    runLogErrorBody,
     runLogFileBody,
   } from "$lib/runLog";
   import type { RunLogChoice, RunLogOutcome, RunTarget } from "$lib/runLog";
@@ -317,6 +318,8 @@
     // execution, the result for the pre-switch schema would stay in the file while neither the tab
     // nor the SQL changed, and a later reader would take it for a result of the current schema
     const schema = appStore.activeSchema;
+    // Coming back to the same database is a switch too: the run may have used the other one
+    const schemaSwitches = appStore.schemaSwitchesOf(appStore.selectedConnection);
     // Also remember the connection used for the run (when writing to a tab that has become
     // inactive, check that the tab has not moved to a different connection)
     const connection = appStore.selectedConnection;
@@ -351,10 +354,28 @@
     if (!ran) {
       return;
     }
-    const { result, logFetch } = ran;
     // The heading uses the time when the execution finished. If the confirmation dialog below were
     // left open, it would become the approval time, so take it before waiting
     const executedAt = formatRunLogTimestamp(new Date());
+    const source = { tabId, connection, target, schemaSwitches };
+    // A failure replaces the previous block too: an old result left under the statement would be
+    // read as the result of this run
+    const writeError = (error: string, expectedSchema: string | null, statementRan = false) =>
+      writeRunLogBlock(source, expectedSchema, (label) =>
+        formatRunLogBlock(
+          parseRunLogLabel(label).label,
+          executedAt,
+          runLogErrorBody(error, output, statementRan),
+        ),
+      );
+    if ("error" in ran) {
+      await writeError(ran.error, schema);
+      return;
+    }
+    const { result, logFetch } = ran;
+    // `\c` / `USE` is itself a switch by execution, so the schema that statement switched to
+    // is considered "unchanged" (this result belongs to the post-switch schema)
+    const expectedSchema = result.switched_schema ?? schema;
     let logged = result;
     let writtenFile: RunLogFile | null = null;
     switch (logFetch.kind) {
@@ -373,6 +394,11 @@
           toast.error(`Could not fetch every row — ${output} was not written.`, {
             description: logFetch.error,
           });
+          await writeError(
+            `Could not fetch every row: ${logFetch.error}`,
+            expectedSchema,
+            true,
+          );
           return;
         }
         toast.warning("Could not fetch every row — logging the rows shown.", {
@@ -380,9 +406,6 @@
         });
         break;
     }
-    // `\c` / `USE` is itself a switch by execution, so the schema that statement switched to
-    // is considered "unchanged" (this result belongs to the post-switch schema)
-    const expectedSchema = result.switched_schema ?? schema;
     let buildBlock: (label: string) => string;
     // A statement without a result set (INSERT etc.) has nothing to put in a file: its affected
     // row count goes inline as usual
@@ -398,7 +421,10 @@
       // re-fetch wrote has been checked by the backend already
       let file = writtenFile;
       if (file === null) {
-        if ((await appStore.currentSchemaOf(connection)) !== expectedSchema) {
+        if (
+          (await appStore.currentSchemaOf(connection)) !== expectedSchema ||
+          appStore.schemaSwitchesOf(connection) !== schemaSwitches
+        ) {
           toast.warning(
             `The database changed while the query was running — ${output} was not written.`,
           );
@@ -407,9 +433,9 @@
         try {
           file = await writeRunLogOutput(connection, output, logged);
         } catch (e) {
-          toast.error(`Could not write the log file ${output}`, {
-            description: e instanceof Error ? e.message : String(e),
-          });
+          const message = e instanceof Error ? e.message : String(e);
+          toast.error(`Could not write the log file ${output}`, { description: message });
+          await writeError(message, expectedSchema, true);
           return;
         }
       }
@@ -447,11 +473,28 @@
           runLogBody(logged, maxRows),
         );
     }
+    await writeRunLogBlock(source, expectedSchema, buildBlock);
+  }
+
+  /// Write a Run and Log block below the statement that was run, and tell the user when it could
+  /// not be written. expectedSchema: the active schema the run belongs to
+  async function writeRunLogBlock(
+    source: {
+      tabId: number | null;
+      connection: string | null;
+      target: RunTarget;
+      schemaSwitches: number;
+    },
+    expectedSchema: string | null,
+    buildBlock: (label: string) => string,
+  ) {
+    const { tabId, connection, target } = source;
     // If the user moved to another tab during execution, write directly into that tab's body
     // (CYBERNEURA-DEV-858). The matching conditions are the same as the editor path, and if the
     // user returns to the tab while waiting, "active" is returned and it is written via the editor path
-    let outcome: RunLogOutcome | "active" = "active";
-    if (tabId !== null && connection !== null && appStore.activeEditorTabId !== tabId) {
+    let outcome: RunLogOutcome | "active" =
+      appStore.schemaSwitchesOf(connection) === source.schemaSwitches ? "active" : "stale";
+    if (outcome === "active" && tabId !== null && connection !== null && appStore.activeEditorTabId !== tabId) {
       outcome = await appStore.writeRunLogToInactiveTab(
         tabId,
         connection,
