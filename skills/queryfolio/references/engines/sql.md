@@ -169,7 +169,8 @@ copy, kept in the file so the next reader (or an AI agent) sees the query and
 its output together.
 
 Running the same statement again rewrites that one block instead of stacking a
-new one, so the file holds the latest result and nothing older. The marker has
+new one, so the file holds the latest result and nothing older. If the statement
+fails, the block holds `(error)` and the error message instead. The marker has
 to be the first thing in the comment (`-- 📝 …`), and it has to sit in the run
 of line comments directly above the statement — further comment lines may
 follow it, but a blank line in between detaches it.

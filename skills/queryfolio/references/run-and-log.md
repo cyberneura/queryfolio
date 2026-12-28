@@ -76,13 +76,28 @@ SELECT * FROM orders WHERE created_at >= '2026-10-01';
 - `out=…` is removed from the heading. Re-running overwrites the file and replaces the block.
 - The file is written when the run finishes, even if the write-back below the statement is then
   skipped (see the next section). It is **not** written — the previous file stays — when the
-  second run fails or is cancelled, or the active database changed during the run.
+  second run fails or is cancelled, or the active database changed during the run. A failure
+  is written below the statement as an `(output error)` block.
 - A statement without a result set (INSERT etc.) writes no file, only `(N rows affected)`.
 
 ## How the write-back behaves
 
 - **Re-running replaces the existing `/* 🗒️ … */` block** — there is never more than one.
   Notes added inside the block are lost on the next run.
+- **A run that failed is written back too**, in place of the previous result: the first line of
+  the body is `(error)`, then the message shown in the app (from the database, a connection
+  failure, or a Queryfolio guard such as Read-only), up to 10,000 characters:
+
+  ```sql
+  /* 🗒️ Orders per day, last 7 days 2026-08-16 14:03:21
+  (error)
+  Database error: error returned from database: 1146 (42S02): Table 'shop.order' doesn't exist
+  */
+  ```
+
+  With `out=`, `(<file name> was not written)` follows: a file of that name holds the rows of an
+  earlier run. A first line of `(output error)` instead means that **the statement itself ran** and
+  only its file failed (a bad name, the second run): do not run an INSERT / UPDATE again for it. A run the user cancelled writes nothing, so the previous block stays.
 - Conversely, **do not delete existing log blocks when you edit a file**. They are recorded
   results; remove them only when you say you are doing so.
 - `*/` and `/*` inside the result are mangled into `* /` and `/ *` (an unescaped `*/` would

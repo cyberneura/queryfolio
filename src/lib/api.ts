@@ -236,6 +236,13 @@ export const cancelQuery = (connection: string) =>
 
 /// The string returned by the backend's AppError::Cancelled (for detecting cancellation)
 export const CANCELLED_ERROR_MESSAGE = "Query cancelled";
+/// The user's Reconnect ended the run (AppError::ConnectionReset in the backend)
+export const CONNECTION_RESET_ERROR_MESSAGE =
+  "The connection was reset by Reconnect. A statement already sent may or may not have completed.";
+
+/// Whether the run was stopped by the user rather than failed
+export const isStoppedByUser = (message: string): boolean =>
+  message === CANCELLED_ERROR_MESSAGE || message === CONNECTION_RESET_ERROR_MESSAGE;
 
 /// Returns the reason if it is a dangerous statement (UPDATE/DELETE without WHERE, DROP/TRUNCATE)
 /// that the backend would run (allow_dangerous_statements, or the marker above the statement),

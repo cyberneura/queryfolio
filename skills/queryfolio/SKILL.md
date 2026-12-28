@@ -87,6 +87,7 @@ d	count
 - For a large result add `out=<name>.tsv` (or `.csv` / `.json`) to the label: the rows go to
   that file next to the query file, and the block only names it.
 - Running again replaces the block. Do not delete existing blocks, and do not break their `*/`.
+- When the statement failed, the first line of the block is `(error)` and the error message follows.
 - A block that ends in a line such as `(the query was limited to N rows)` is not the complete
   result. See [references/run-and-log.md](references/run-and-log.md).
 - The result stays in the file in plain text, and you (and your AI provider) see it. Select only

@@ -34,7 +34,11 @@ There is no save shortcut to remember: query files are saved automatically.
 ## Running queries
 
 - The dot above the editor shows the selected connection's status. Click it to see the status
-  and choose **Reconnect**. When a query is cancelled, Queryfolio tests the connection and
+  and choose **Reconnect**. It works at any time: it ends everything running on the connection
+  (queries, exports, a connection attempt that hangs), drops the session and the SSH tunnel and
+  connects again. A statement that was writing may or may not have completed. It asks first when
+  an open manual transaction would be rolled back, and always on DuckDB and SQL Server, where a
+  transaction started in SQL may be open. When a query is cancelled, Queryfolio tests the connection and
   reconnects if needed. Cancelling the first connection attempt leaves it stopped so a new login
   prompt does not immediately appear. Engines that open connections per request show
   **Last seen connected** after a successful connection.
