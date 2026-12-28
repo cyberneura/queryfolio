@@ -9,6 +9,8 @@
     lineNumbers,
     drawSelection,
     highlightActiveLineGutter,
+    highlightSpecialChars,
+    highlightWhitespace,
   } from "@codemirror/view";
   import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
   import { search, searchKeymap } from "@codemirror/search";
@@ -82,6 +84,11 @@
     ".cm-scroller": {
       fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, monospace",
     },
+    // Whitespace marks: visible, but fainter than the text
+    ".cm-highlightSpace": {
+      backgroundImage: "radial-gradient(circle at 50% 55%, #71717a 15%, transparent 20%)",
+    },
+    ".cm-highlightTab": { opacity: "0.7" },
     // Match the search panel (Cmd+F) to the modal's color scheme.
     // Left as default, the light form parts would float on top of the dark editor.
     ".cm-panels": { backgroundColor: "#18181b", color: "#e4e4e7" },
@@ -173,6 +180,22 @@
           lineNumbers(),
           highlightActiveLineGutter(),
           drawSelection(),
+          highlightWhitespace(),
+          // highlightWhitespace marks only ASCII spaces and tabs. YAML does not take the others
+          // (no-break, full-width, ...) for indentation or separators, and they look the same
+          highlightSpecialChars({
+            addSpecialChars: /[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g,
+            render: (code, _description, placeholder) => {
+              const label = `Character U+${code.toString(16).toUpperCase().padStart(4, "0")}`;
+              const mark = document.createElement("span");
+              mark.className = "cm-specialChar";
+              // As wide as the character it stands for
+              mark.textContent = code === 0x3000 ? "\u25a1" : placeholder;
+              mark.title = label;
+              mark.setAttribute("aria-label", label);
+              return mark;
+            },
+          }),
           history(),
           // Show the search panel at the top of the editor (at the bottom it would sit next to the footer buttons and be confusing)
           search({ top: true }),
