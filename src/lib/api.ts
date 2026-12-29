@@ -186,6 +186,9 @@ export const runQuery = (
   onPhase?: QueryPhaseListener,
   /// Re-run: refused (AppError::SchemaChanged) when the active database is not this one
   rerun?: { expectedSchema: string | null },
+  /// A run shown in a result tab, labelled with this database: refused the same way when
+  /// another one is active (switched while the run was getting a connection, CYBERNEURA-DEV-1718)
+  display?: { expectedSchema: string | null },
 ) =>
   invokeWithQueryPhase<QueryResult>("run_query", {
     connection,
@@ -197,6 +200,7 @@ export const runQuery = (
     transaction: transaction ?? null,
     fullFetch: fullFetch ?? null,
     rerun: rerun ?? null,
+    display: display ?? null,
   }, onPhase);
 
 /// Start a manual transaction on the connection (CYBERNEURA-DEV-1398) and return its id. The

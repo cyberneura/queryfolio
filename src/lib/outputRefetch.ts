@@ -9,7 +9,7 @@
 
 /// The backend's AppError::SchemaChanged
 export const SCHEMA_CHANGED_ERROR_MESSAGE =
-  "The active database changed after the query ran, so it was not run again.";
+  "The active database changed, so the statement was not run.";
 
 /// Whether a re-fetch error is the backend refusing it because the active database changed
 export const isSchemaChangedError = (message: string): boolean =>

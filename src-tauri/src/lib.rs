@@ -618,6 +618,9 @@ async fn run_query(
     full_fetch: Option<Refetch>,
     // Re-run of a result tab (CYBERNEURA-DEV-1658): see QueryMode::Rerun
     rerun: Option<Refetch>,
+    // The database the screen showed when the run started (CYBERNEURA-DEV-1718): see
+    // QueryMode::Display. Omitted = not checked
+    display: Option<Refetch>,
     // The id of the manual transaction the frontend believes is open on the connection
     // (CYBERNEURA-DEV-1398). When it is no longer the open one, nothing runs (see run_query_in_mode)
     transaction: Option<u64>,
@@ -628,7 +631,9 @@ async fn run_query(
     } else if apply_default_limit.unwrap_or(true) {
         match rerun {
             Some(Refetch { expected_schema }) => QueryMode::Rerun { expected_schema },
-            None => QueryMode::Display,
+            None => QueryMode::Display {
+                expected_schema: display.map(|d| d.expected_schema),
+            },
         }
     } else if let Some(Refetch { expected_schema }) = full_fetch {
         QueryMode::FullFetch { expected_schema }
@@ -677,8 +682,14 @@ struct Refetch {
 #[derive(Clone, PartialEq, Eq)]
 enum QueryMode {
     /// The run shown in the result table: default_limit applies, and it is registered as the
-    /// connection's running query (what Cancel stops)
-    Display,
+    /// connection's running query (what Cancel stops). With expected_schema (the database the
+    /// screen showed when the run started; the outer None = not given), refused when another
+    /// database is active (CYBERNEURA-DEV-1718): the result tab is labelled with that database,
+    /// so a switch while connecting would put another database's rows under its name, and cell
+    /// edits made on them would be applied to it
+    Display {
+        expected_schema: Option<Option<String>>,
+    },
     /// Re-run of a result tab: like Display, but refused when the active schema is no longer
     /// expected_schema. The frontend asks when the database differs from the result's; this
     /// catches a switch between that check and the run (the statement may be a write)
@@ -712,11 +723,47 @@ impl QueryMode {
     /// same database: refused when the active schema changed after the displayed run. The same
     /// goes for a re-run and the database it was asked for
     fn check_schema(&self, schema: &Option<String>) -> Result<(), AppError> {
+        match self.expected_schema() {
+            Some(expected_schema) => check_expected_schema(schema, expected_schema),
+            None => Ok(()),
+        }
+    }
+
+    /// The check before the run. A displayed `\c <db>` / `USE <db>` is not checked: it does
+    /// not read the database it starts from, and it has to stay usable to get back in step
+    /// when the screen shows another database than the active one
+    fn check_schema_before_run(
+        &self,
+        schema: &Option<String>,
+        switches_database: bool,
+    ) -> Result<(), AppError> {
+        if switches_database && matches!(self, QueryMode::Display { .. }) {
+            return Ok(());
+        }
+        self.check_schema(schema)
+    }
+
+    /// The database the run was asked for, if it was (None = not checked)
+    fn expected_schema(&self) -> Option<&Option<String>> {
         match self {
             QueryMode::LogRefetch { expected_schema }
             | QueryMode::FullFetch { expected_schema }
-            | QueryMode::Rerun { expected_schema } => check_expected_schema(schema, expected_schema),
-            QueryMode::Display => Ok(()),
+            | QueryMode::Rerun { expected_schema } => Some(expected_schema),
+            QueryMode::Display { expected_schema } => expected_schema.as_ref(),
+        }
+    }
+
+    /// Whether the pool in hand belongs to another database than the one asked for. The
+    /// active schema alone misses a switch away and back while the pool was being fetched:
+    /// it reads as unchanged while the pool is the other database's (same as apply_statements).
+    /// Only the engines DbPool::is_of_another_database can judge, and only when a database was
+    /// asked for (see there)
+    fn check_pool(&self, pool: &DbPool) -> Result<(), AppError> {
+        match self.expected_schema() {
+            Some(expected) if pool.is_of_another_database(expected.as_deref()) => {
+                Err(AppError::SchemaChanged)
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -750,7 +797,8 @@ async fn run_query_in_mode(
 ) -> Result<QueryResult, AppError> {
     // Row handling is separated between the display for the result table (apply_default_limit)
     // and the fetch of all rows (Copy / Export, Run and Log)
-    let apply_default_limit = matches!(mode, QueryMode::Display | QueryMode::Rerun { .. });
+    let apply_default_limit =
+        matches!(mode, QueryMode::Display { .. } | QueryMode::Rerun { .. });
     // Only executions the frontend shows as running are registered.
     // Registered before anything can wait, so that cancel_query reaches this run even while it
     // is still getting a connection
@@ -774,7 +822,14 @@ async fn run_query_in_mode(
         };
         // Compared in the form the frontend knows (get_active_schema): Redis without a database
         // in the config is "0" there
-        mode.check_schema(&db::resolve_active_schema(&server.engine, schema.as_deref()))?;
+        let switches_database = db::parse_engine(&server.engine)
+            .ok()
+            .and_then(|engine| meta_commands::translate(engine, &sql).ok().flatten())
+            .is_some_and(|command| matches!(command, meta_commands::MetaCommand::Connect(_)));
+        mode.check_schema_before_run(
+            &db::resolve_active_schema(&server.engine, schema.as_deref()),
+            switches_database,
+        )?;
         Ok((server, schema, default_limit))
     })
     .await;
@@ -891,6 +946,12 @@ async fn run_query_in_mode(
         let (cancels, connection, sql) = (&state.query_cancels, &cancel_key, &sql);
         let allow_dangerous = server.allow_dangerous_statements;
         if let Some(tx) = &transaction {
+            // The transaction's session is fixed to the database it began on; checked again
+            // here because the database can be switched (and a transaction begun on the new
+            // one) between the first check and taking the transaction
+            mode.check_schema(&current_active_schema(state, &server).await)?;
+            // And the session itself: taken on another database, which was then switched back
+            mode.check_pool(tx.pool())?;
             let work = db::run_query_in_transaction(
                 tx,
                 cancels,
@@ -910,6 +971,7 @@ async fn run_query_in_mode(
                 // Again now that the pool is in hand: the database can be switched while
                 // connecting, and the pool is then one of the new database
                 mode.check_schema(&current_active_schema(state, server_ref).await)?;
+                mode.check_pool(&pool)?;
                 db::run_query_cancellable(
                     &pool,
                     cancels,
@@ -4326,7 +4388,67 @@ mod refetch_schema_tests {
         let unselected = QueryMode::FullFetch { expected_schema: None };
         assert!(unselected.check_schema(&None).is_ok());
         assert!(unselected.check_schema(&shown).is_err());
-        // The displayed run itself is not a re-fetch
-        assert!(QueryMode::Display.check_schema(&other).is_ok());
+        // A displayed run that did not say which database it was for is not checked
+        assert!(QueryMode::Display { expected_schema: None }.check_schema(&other).is_ok());
+    }
+
+    /// A displayed run is refused when the database is no longer the one the screen showed
+    /// when it started (CYBERNEURA-DEV-1718: switched while the run was getting a connection)
+    #[test]
+    fn displayed_run_is_refused_on_another_database() {
+        let shown = Some("app".to_string());
+        let other = Some("other".to_string());
+        let display = QueryMode::Display { expected_schema: Some(shown.clone()) };
+        assert!(display.check_schema(&shown).is_ok());
+        assert!(matches!(display.check_schema(&other), Err(AppError::SchemaChanged)));
+        assert!(display.check_schema(&None).is_err());
+        let unselected = QueryMode::Display { expected_schema: Some(None) };
+        assert!(unselected.check_schema(&None).is_ok());
+        assert!(unselected.check_schema(&shown).is_err());
+    }
+
+    /// Switched away and back while the pool was being fetched, the active schema matches but
+    /// the pool in hand is the other database's: every mode that names a database refuses it
+    #[tokio::test]
+    async fn a_pool_of_another_database_is_refused() {
+        use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
+        let pool_of = |database: &str| {
+            DbPool::MySql(
+                MySqlPoolOptions::new().connect_lazy_with(MySqlConnectOptions::new().database(database)),
+            )
+        };
+        let shown = Some("app".to_string());
+        for mode in [
+            QueryMode::Display { expected_schema: Some(shown.clone()) },
+            QueryMode::Rerun { expected_schema: shown.clone() },
+            QueryMode::FullFetch { expected_schema: shown.clone() },
+            QueryMode::LogRefetch { expected_schema: shown.clone() },
+        ] {
+            assert!(mode.check_pool(&pool_of("app")).is_ok());
+            assert!(matches!(mode.check_pool(&pool_of("other")), Err(AppError::SchemaChanged)));
+        }
+        // Not checked when the run did not name a database
+        let unchecked = QueryMode::Display { expected_schema: None };
+        assert!(unchecked.check_pool(&pool_of("other")).is_ok());
+    }
+
+    /// A displayed `\c <db>` / `USE <db>` is not refused for the database it starts from,
+    /// so the screen can get back in step with the active database; everything else is
+    #[test]
+    fn a_displayed_database_switch_is_not_checked_before_it_runs() {
+        let shown = Some("app".to_string());
+        let other = Some("other".to_string());
+        let display = QueryMode::Display { expected_schema: Some(shown.clone()) };
+        assert!(display.check_schema_before_run(&other, true).is_ok());
+        assert!(display.check_schema_before_run(&other, false).is_err());
+        assert!(display.check_schema_before_run(&shown, false).is_ok());
+        // A re-run or a re-fetch of a `\c` is still tied to its database
+        for mode in [
+            QueryMode::Rerun { expected_schema: shown.clone() },
+            QueryMode::FullFetch { expected_schema: shown.clone() },
+            QueryMode::LogRefetch { expected_schema: shown.clone() },
+        ] {
+            assert!(mode.check_schema_before_run(&other, true).is_err());
+        }
     }
 }

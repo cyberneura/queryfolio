@@ -56,11 +56,16 @@ pub enum DbPool {
 }
 
 impl DbPool {
-    /// Whether the pool connects to another database than `schema`. The connection's active
-    /// schema does not answer this: switched away and back while a pool was being fetched, it
-    /// reads as unchanged while the pool in hand is the other database's (CYBERNEURA-DEV-1692).
-    /// Only the engines that switch databases with a pool per database (MySQL / PostgreSQL) can
-    /// tell; `schema` = None (none selected) is not judged, as a switch cannot lead back to it
+    /// Whether the pool connects to another database than `schema` (the active schema in the
+    /// form `resolve_active_schema` gives). The connection's active schema does not answer
+    /// this: switched away and back while a pool was being fetched, it reads as unchanged while
+    /// the pool in hand is the other database's (CYBERNEURA-DEV-1692 / 1718).
+    /// Judged for the engines that switch databases (`\c` / `USE` / the database selector) by
+    /// rebuilding the pool: MySQL / PostgreSQL / SQL Server by the database name the pool was
+    /// opened with, Redis by its database number. The others either have no database to switch
+    /// (Elasticsearch / DynamoDB) or open the file the schema names (SQLite / DuckDB) and are
+    /// not judged. `schema` = None (none selected) is not judged either, as a switch cannot
+    /// lead back to it
     pub fn is_of_another_database(&self, schema: Option<&str>) -> bool {
         let Some(schema) = schema else {
             return false;
@@ -68,6 +73,15 @@ impl DbPool {
         match self {
             DbPool::MySql(pool) => pool.connect_options().get_database() != Some(schema),
             DbPool::Postgres(pool) => pool.connect_options().get_database() != Some(schema),
+            // The handle keeps the name as it was sent to the server: trimmed, and none for an
+            // empty or blank `schema` (the login's default database)
+            DbPool::MsSql(handle) => {
+                handle.database() != Some(schema.trim()).filter(|s| !s.is_empty())
+            }
+            DbPool::Redis(client) => {
+                schema.trim().parse::<i64>().ok()
+                    != Some(client.get_connection_info().redis_settings().db())
+            }
             _ => false,
         }
     }
@@ -1266,6 +1280,14 @@ pub struct ManualTransaction {
     pool: DbPool,
     /// The session's id for cancelling, read before BEGIN (begin_manual)
     session: Option<i64>,
+}
+
+impl ManualTransaction {
+    /// The pool the transaction's connection was taken from (it tells the database the
+    /// session is on: DbPool::is_of_another_database)
+    pub fn pool(&self) -> &DbPool {
+        &self.pool
+    }
 }
 
 /// Engines with manual transactions: the pooled sqlx engines. SQL Server and DuckDB already
@@ -4450,6 +4472,19 @@ mod tests {
         }
         // Connected without a database, before one was selected
         assert!(mysql(MySqlConnectOptions::new()).is_of_another_database(Some("app")));
+
+        // Redis: the database number of the client
+        let redis_db = |db: i64| {
+            use redis::IntoConnectionInfo;
+            let info = "redis://127.0.0.1:6379/"
+                .into_connection_info()
+                .unwrap()
+                .set_redis_settings(redis::RedisConnectionInfo::default().set_db(db));
+            DbPool::Redis(redis::Client::open(info).unwrap())
+        };
+        assert!(!redis_db(3).is_of_another_database(Some("3")));
+        assert!(redis_db(3).is_of_another_database(Some("0")));
+        assert!(!redis_db(0).is_of_another_database(Some("0")));
     }
 
     #[test]

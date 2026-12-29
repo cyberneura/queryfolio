@@ -100,6 +100,16 @@ type MsSqlClient = Client<Compat<TcpStream>>;
 pub struct MsSqlHandle {
     config: Arc<Config>,
     client: Arc<tokio::sync::Mutex<Option<MsSqlClient>>>,
+    /// The database the config names (None = the login's default). tiberius's Config has no
+    /// getter for it, and DbPool::is_of_another_database needs it
+    database: Option<String>,
+}
+
+impl MsSqlHandle {
+    /// The database the connection was opened on (None = the login's default database)
+    pub fn database(&self) -> Option<&str> {
+        self.database.as_deref()
+    }
 }
 
 // Config holds the password, so Debug is not derived; only the name is shown
@@ -107,6 +117,15 @@ impl std::fmt::Debug for MsSqlHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MsSqlHandle")
     }
+}
+
+/// The database the settings name, trimmed (None = the login's default)
+fn configured_database(server: &ServerConfig) -> Option<&str> {
+    server
+        .schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// Builds a tiberius Config from the settings (does not connect).
@@ -127,12 +146,7 @@ fn build_config(server: &ServerConfig, host: &str, port: u16) -> Result<Config, 
     let mut config = Config::new();
     config.host(host);
     config.port(port);
-    if let Some(database) = server
-        .schema
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(database) = configured_database(server) {
         config.database(database);
     }
     config.authentication(AuthMethod::sql_server(
@@ -214,6 +228,7 @@ pub async fn connect(
     Ok(MsSqlHandle {
         config: Arc::new(config),
         client: Arc::new(tokio::sync::Mutex::new(Some(client))),
+        database: configured_database(server).map(str::to_string),
     })
 }
 
@@ -1122,6 +1137,21 @@ mod tests {
 
     fn server(yaml: &str) -> ServerConfig {
         serde_yaml::from_str(yaml).unwrap()
+    }
+
+    /// The handle remembers the database the way it was sent: trimmed, none when blank
+    /// (DbPool::is_of_another_database compares the active schema with it)
+    #[test]
+    fn test_configured_database_is_trimmed_and_blank_is_none() {
+        let named = server("{name: x, engine: mssql, schema: ' Sales '}");
+        assert_eq!(configured_database(&named), Some("Sales"));
+        for yaml in [
+            "{name: x, engine: mssql}",
+            "{name: x, engine: mssql, schema: ''}",
+            "{name: x, engine: mssql, schema: '  '}",
+        ] {
+            assert_eq!(configured_database(&server(yaml)), None, "{yaml}");
+        }
     }
 
     #[test]
