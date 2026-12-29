@@ -2651,14 +2651,18 @@ const reconnect = async (connection: string, mode: api.ReconnectMode = "manual")
 const recoverAfterCancellation = (connection: string, phase: api.QueryPhase | null) =>
   reconnect(connection, phase === "connecting" ? "cancelled_while_connecting" : "after_cancellation");
 
-/// Why a batch cannot start on the connection right now (null = it can). Checked synchronously
-/// right before executeBatchInTab marks the tab running, so nothing can slip in between
-const batchStartBlocker = (connection: string): string | null => {
+/// Why a batch / Submit cannot start on the connection right now (null = it can). Checked
+/// synchronously right before executeBatchInTab marks the tab running (Submit: before it
+/// registers in applyingConnections), so nothing can slip in between. retry = what to do again
+const batchStartBlocker = (
+  connection: string,
+  retry = "Run the statements again",
+): string | null => {
   if (reloadsInProgress > 0) {
-    return "The config is reloading. Run the statements again once it finishes.";
+    return `The config is reloading. ${retry} once it finishes.`;
   }
   if (schemaSwitchingConnections.has(connection)) {
-    return "The database is being switched. Run the statements again once it finishes.";
+    return `The database is being switched. ${retry} once it finishes.`;
   }
   return null;
 };
@@ -3960,6 +3964,9 @@ const rerunTab = async (id: number, afterSubmit = false) => {
   await executeTab(tab, undefined, { expectedSchema: schema });
 };
 
+const SUBMIT_SCHEMA_CHANGED_WARNING =
+  "The active schema changed since these edits were made. Cancel them and re-run the query.";
+
 /// Apply the result grid's pending changes (DELETE / UPDATE / INSERT) in one transaction.
 /// Applied only when "the active connection and Writable ON" (also suppressed in the UI, but guarded here too to
 /// prevent mistaken application on another connection's tab and wasted round trips). On success,
@@ -3983,9 +3990,13 @@ const submitCellEdits = async (
   // Do not apply if the tab's execution-time schema differs from the current active schema
   // (the UI's canEditActiveConnection suppresses only new edits, so guard on the Submit side too).
   if (tab.schema !== activeSchema) {
-    toast.warning(
-      "The active schema changed since these edits were made. Cancel them and re-run the query.",
-    );
+    toast.warning(SUBMIT_SCHEMA_CHANGED_WARNING);
+    return false;
+  }
+  // activeSchema still names the old database until the switch in flight answers
+  const blocker = batchStartBlocker(tab.connection, "Submit the changes again");
+  if (blocker) {
+    toast.warning(blocker);
     return false;
   }
   // Do not apply if running on the same connection (a query or another apply)
@@ -3996,7 +4007,7 @@ const submitCellEdits = async (
     );
     return false;
   }
-  const connection = tab.connection;
+  const { connection, schema } = tab;
   // While applying, register the connection as "running" to suppress parallel execution and double Submit
   applyingConnections = new Set(applyingConnections).add(connection);
   let affected: number;
@@ -4005,8 +4016,14 @@ const submitCellEdits = async (
       connection,
       statements,
       effectiveWritable(connection),
+      schema,
     );
   } catch (e) {
+    // Nothing was applied, and the pending changes stay in the grid
+    if (isSchemaChangedError(toErrorMessage(e))) {
+      toast.warning(SUBMIT_SCHEMA_CHANGED_WARNING);
+      return false;
+    }
     toast.error("Failed to apply the changes", {
       description: toErrorMessage(e),
     });

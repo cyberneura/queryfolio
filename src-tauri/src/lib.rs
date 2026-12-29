@@ -715,14 +715,28 @@ impl QueryMode {
         match self {
             QueryMode::LogRefetch { expected_schema }
             | QueryMode::FullFetch { expected_schema }
-            | QueryMode::Rerun { expected_schema }
-                if schema != expected_schema =>
-            {
-                Err(AppError::SchemaChanged)
-            }
-            _ => Ok(()),
+            | QueryMode::Rerun { expected_schema } => check_expected_schema(schema, expected_schema),
+            QueryMode::Display => Ok(()),
         }
     }
+}
+
+/// Refuses a run asked for one database (None = none selected) when another one is active
+fn check_expected_schema(
+    active: &Option<String>,
+    expected: &Option<String>,
+) -> Result<(), AppError> {
+    if active == expected {
+        Ok(())
+    } else {
+        Err(AppError::SchemaChanged)
+    }
+}
+
+/// The active schema of a connection, in the form the frontend knows (get_active_schema)
+async fn current_active_schema(state: &AppState, server: &ServerConfig) -> Option<String> {
+    let schema = state.db.schema_override(&server.name).await;
+    db::resolve_active_schema(&server.engine, schema.as_deref().or(server.schema.as_deref()))
 }
 
 async fn run_query_in_mode(
@@ -895,11 +909,7 @@ async fn run_query_in_mode(
             .with_pool(&server, db::PasswordRetry::BeforeStatement, |pool: DbPool| async move {
                 // Again now that the pool is in hand: the database can be switched while
                 // connecting, and the pool is then one of the new database
-                let schema = state.db.schema_override(&server_ref.name).await;
-                mode.check_schema(&db::resolve_active_schema(
-                    &server_ref.engine,
-                    schema.as_deref().or(server_ref.schema.as_deref()),
-                ))?;
+                mode.check_schema(&current_active_schema(state, server_ref).await)?;
                 db::run_query_cancellable(
                     &pool,
                     cancels,
@@ -1930,12 +1940,26 @@ async fn get_foreign_keys(
 /// Applies the pending changes of the result grid (UPDATE / DELETE / INSERT) in one transaction.
 /// The resolution of writable is the same as run_query (config readonly takes precedence, then the switch).
 /// Returns the total number of affected rows.
+/// The statements do not name the database, so they are refused with AppError::SchemaChanged,
+/// running none of them, when the active schema is no longer `expected_schema`, the one the
+/// edited result came from (CYBERNEURA-DEV-1692).
 #[tauri::command]
 async fn run_statements(
     state: tauri::State<'_, AppState>,
     connection: String,
     statements: Vec<String>,
     writable: Option<bool>,
+    expected_schema: Option<String>,
+) -> Result<u64, AppError> {
+    apply_statements(&state, connection, statements, writable, expected_schema).await
+}
+
+async fn apply_statements(
+    state: &AppState,
+    connection: String,
+    statements: Vec<String>,
+    writable: Option<bool>,
+    expected_schema: Option<String>,
 ) -> Result<u64, AppError> {
     let server = state.find_server(&connection).await?;
     // Cell edits apply in their own transaction on another pooled connection: they would
@@ -1953,9 +1977,19 @@ async fn run_statements(
         db::ReadonlyGuard::Switch
     };
     let (statements, allow_dangerous) = (&statements, server.allow_dangerous_statements);
+    let (server_ref, expected_schema) = (&server, &expected_schema);
+    // Before connecting: a mismatch known now does not need a connection
+    check_expected_schema(&current_active_schema(state, server_ref).await, expected_schema)?;
     state
         .db
         .with_pool(&server, db::PasswordRetry::BeforeStatement, |pool| async move {
+            // Again now that the pool is in hand (same as run_query_in_mode): the database can be
+            // switched while connecting
+            check_expected_schema(&current_active_schema(state, server_ref).await, expected_schema)?;
+            // Switched away and back meanwhile, the active schema matches but the pool does not
+            if pool.is_of_another_database(expected_schema.as_deref()) {
+                return Err(AppError::SchemaChanged);
+            }
             db::run_statements(&pool, statements, readonly_guard, allow_dangerous).await
         })
         .await
@@ -4180,6 +4214,91 @@ mod cancel_tests {
             Some("previous")
         );
         accept.abort();
+    }
+}
+
+#[cfg(test)]
+mod apply_statements_tests {
+    use super::*;
+
+    async fn name_of_row_1(server: &ServerConfig) -> String {
+        let db = DbManager::default();
+        let DbPool::Sqlite(pool) = db.get_pool(server).await.unwrap() else {
+            panic!("not a SQLite pool");
+        };
+        sqlx::query_scalar("SELECT name FROM t WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    }
+
+    /// Submit after the database was switched must not write to the same-named table of the
+    /// new database (CYBERNEURA-DEV-1692)
+    #[tokio::test]
+    async fn pending_changes_are_applied_only_to_the_expected_schema() {
+        // Arrange: two databases with the same table
+        let dir = tempfile::tempdir().unwrap();
+        let mut servers = Vec::new();
+        for file in ["edited.db", "other.db"] {
+            let path = dir.path().join(file);
+            std::fs::File::create(&path).unwrap();
+            let server: ServerConfig = serde_yaml::from_str(&format!(
+                "{{name: grid, engine: sqlite, schema: {}}}",
+                serde_json::to_string(&path.to_string_lossy()).unwrap()
+            ))
+            .unwrap();
+            let db = DbManager::default();
+            let DbPool::Sqlite(pool) = db.get_pool(&server).await.unwrap() else {
+                panic!("not a SQLite pool");
+            };
+            sqlx::raw_sql("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'old')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            servers.push(server);
+        }
+        let (edited, other) = (servers[0].clone(), servers[1].clone());
+        let state = AppState::default();
+        *state.servers.lock().await = Some(vec![edited.clone()]);
+        let submit = |expected: Option<String>| {
+            apply_statements(
+                &state,
+                "grid".into(),
+                vec!["UPDATE t SET name = 'new' WHERE id = 1".into()],
+                Some(true),
+                expected,
+            )
+        };
+
+        // Act / Assert: the active database is not the one the result came from
+        state
+            .db
+            .set_schema_override("grid", other.schema.clone().unwrap())
+            .await
+            .unwrap();
+        for expected in [edited.schema.clone(), None] {
+            let err = submit(expected).await.unwrap_err();
+            assert!(matches!(err, AppError::SchemaChanged));
+        }
+        assert_eq!(name_of_row_1(&edited).await, "old");
+        assert_eq!(name_of_row_1(&other).await, "old");
+
+        // Back on the database the result came from
+        state
+            .db
+            .set_schema_override("grid", edited.schema.clone().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(submit(edited.schema.clone()).await.unwrap(), 1);
+        assert_eq!(name_of_row_1(&edited).await, "new");
+        assert_eq!(name_of_row_1(&other).await, "old");
+    }
+
+    #[test]
+    fn no_database_selected_on_both_sides_is_a_match() {
+        assert!(check_expected_schema(&None, &None).is_ok());
+        assert!(check_expected_schema(&Some("app".into()), &None).is_err());
+        assert!(check_expected_schema(&None, &Some("app".into())).is_err());
     }
 }
 
