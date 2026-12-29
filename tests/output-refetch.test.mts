@@ -36,3 +36,18 @@ test("the Copy / Export re-fetch passes the result tab's database to the backend
   assert.doesNotMatch(body.slice(body.indexOf("await")), /tab\./);
   assert.match(body, /isSchemaChangedError/);
 });
+
+// CYBERNEURA-DEV-1692: Submit must not write to the database being switched to
+
+test("Submit passes the result tab's database and refuses while a switch is in flight", () => {
+  const store = readSource("../src/lib/stores/app.svelte.ts");
+  const start = store.indexOf("const submitCellEdits");
+  const body = store.slice(start, store.indexOf("\n};", start));
+  const call = body.indexOf("api.runStatements(");
+  assert.match(
+    body.slice(0, call),
+    /const blocker = batchStartBlocker\(tab\.connection, [^)]*\);\n  if \(blocker\) \{\n    toast\.warning\(blocker\);\n    return false;/,
+  );
+  assert.match(body.slice(call, body.indexOf(");", body.indexOf("schema,", call))), /schema,/);
+  assert.match(body.slice(call), /isSchemaChangedError/);
+});

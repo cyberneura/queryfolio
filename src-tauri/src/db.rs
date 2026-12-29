@@ -55,6 +55,24 @@ pub enum DbPool {
     MsSql(crate::engines::mssql::MsSqlHandle),
 }
 
+impl DbPool {
+    /// Whether the pool connects to another database than `schema`. The connection's active
+    /// schema does not answer this: switched away and back while a pool was being fetched, it
+    /// reads as unchanged while the pool in hand is the other database's (CYBERNEURA-DEV-1692).
+    /// Only the engines that switch databases with a pool per database (MySQL / PostgreSQL) can
+    /// tell; `schema` = None (none selected) is not judged, as a switch cannot lead back to it
+    pub fn is_of_another_database(&self, schema: Option<&str>) -> bool {
+        let Some(schema) = schema else {
+            return false;
+        };
+        match self {
+            DbPool::MySql(pool) => pool.connect_options().get_database() != Some(schema),
+            DbPool::Postgres(pool) => pool.connect_options().get_database() != Some(schema),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionStatus {
@@ -4413,6 +4431,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_pool_knows_the_database_it_connects_to() {
+        let mysql = |options: MySqlConnectOptions| {
+            DbPool::MySql(MySqlPoolOptions::new().connect_lazy_with(options))
+        };
+        let postgres = |options: PgConnectOptions| {
+            DbPool::Postgres(PgPoolOptions::new().connect_lazy_with(options))
+        };
+        for pool in [
+            mysql(MySqlConnectOptions::new().database("app")),
+            postgres(PgConnectOptions::new().database("app")),
+        ] {
+            assert!(!pool.is_of_another_database(Some("app")));
+            assert!(pool.is_of_another_database(Some("other")));
+            assert!(!pool.is_of_another_database(None));
+        }
+        // Connected without a database, before one was selected
+        assert!(mysql(MySqlConnectOptions::new()).is_of_another_database(Some("app")));
+    }
 
     #[test]
     fn test_leading_keyword() {

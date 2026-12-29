@@ -545,14 +545,17 @@ export interface ForeignKeyInfo {
 export const getForeignKeys = (connection: string, table: string) =>
   invoke<ForeignKeyInfo[]>("get_foreign_keys", { connection, table });
 
-/// Apply the result-grid cell edits as a group of UPDATEs in a single transaction.
-/// writable means the same as in runQuery (unspecified / false is read-only).
-/// Returns the total number of affected rows.
+/// Apply the result grid's pending changes (UPDATE / DELETE / INSERT) in a single transaction.
+/// writable means the same as in runQuery (false is read-only).
+/// Returns the total number of affected rows. Refused with SCHEMA_CHANGED_ERROR_MESSAGE
+/// (outputRefetch.ts), applying nothing, when the active schema is not expectedSchema.
 export const runStatements = (
   connection: string,
   statements: string[],
-  writable?: boolean,
-) => invoke<number>("run_statements", { connection, statements, writable });
+  writable: boolean,
+  expectedSchema: string | null,
+) =>
+  invoke<number>("run_statements", { connection, statements, writable, expectedSchema });
 
 /// Coding agent settings (corresponds to agent::AgentInfo in the backend)
 export interface AgentInfo {
