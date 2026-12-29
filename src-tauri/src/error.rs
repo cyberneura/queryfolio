@@ -48,10 +48,11 @@ pub enum AppError {
     #[error("The manual transaction on this connection is no longer open (it was rolled back). Statement was not executed.")]
     TransactionEnded,
 
-    /// A re-fetch of a displayed result (Copy / Export, Run and Log) found that the active
-    /// database changed after the displayed run, and ran nothing. The frontend matches this
-    /// string to fall back to the displayed result
-    #[error("The active database changed after the query ran, so it was not run again.")]
+    /// A run tied to a database found another one active, and ran nothing: a re-fetch of a
+    /// displayed result (Copy / Export, Run and Log), a re-run, a Submit of the grid's pending
+    /// changes, or a displayed run whose database was switched while it was getting a
+    /// connection (CYBERNEURA-DEV-1718). The frontend matches this string (outputRefetch.ts)
+    #[error("The active database changed, so the statement was not run.")]
     SchemaChanged,
 
     /// The query was aborted by a user cancel request.

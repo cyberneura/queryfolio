@@ -2750,7 +2750,10 @@ const prepareTargetTab = (newTab = false): ResultTab | null => {
 /// run depends on (the Run and Log re-fetch) keeps the connection marked as running and can be
 /// stopped by Cancel. It must handle its own errors (a throw would be taken for a query failure)
 ///
-/// rerun: the database a re-run was agreed to run on (the backend refuses any other)
+/// rerun: the database a re-run was agreed to run on (the backend refuses any other). Any other
+/// run is tied to `tab.schema` the same way (CYBERNEURA-DEV-1718): the tab is labelled with that
+/// database, and a switch while the run is getting a connection would otherwise put another
+/// database's rows under its name — cell edits made on them would then be submitted to it
 ///
 /// onError receives the message when the run failed (not when it was cancelled or its tab was
 /// discarded)
@@ -2792,6 +2795,7 @@ const executeTab = async (
       undefined,
       setPhase,
       rerun,
+      rerun ? undefined : { expectedSchema: tab.schema },
     );
     if (afterRun) {
       await afterRun(result, setPhase);
@@ -2825,6 +2829,12 @@ const executeTab = async (
   tab.cancelMessage = cancelMessage;
   if (error !== null) {
     onError?.(error);
+    // A displayed run refused because another database is active: the screen may be the one
+    // out of step (switches that overlapped). Take the backend's value, or every run from
+    // this screen would be refused the same way
+    if (!rerun && isSchemaChangedError(error)) {
+      void resyncActiveSchema(tab.connection);
+    }
   }
   reportFinishedRun(
     tab.id,
@@ -2895,6 +2905,38 @@ const revealNotifiedTab = () => {
 /// Reflect a schema switch via `\c` into the frontend state.
 /// The schema browser subscribes to changes of activeSchema so it follows automatically, and
 /// the SQL completion schema map is re-fetched here.
+/// Align the shown database with the backend's active one, after a run was refused because
+/// they differ. Left alone while a switch of the connection is in flight (it sets the value
+/// itself when it ends) or when another connection is selected by then
+const resyncActiveSchema = async (connection: string) => {
+  if (schemaSwitchingConnections.has(connection) || selectedConnection !== connection) {
+    return;
+  }
+  // A switch that completes while the backend is being asked changes the value; the answer
+  // is then older than the screen and is dropped
+  const shown = activeSchema;
+  let schema: string | null;
+  try {
+    // The backend's value is final (null = no database), unlike the config's default
+    schema = await api.getActiveSchema(connection);
+  } catch {
+    return;
+  }
+  if (
+    selectedConnection !== connection ||
+    schemaSwitchingConnections.has(connection) ||
+    activeSchema !== shown ||
+    activeSchema === schema
+  ) {
+    return;
+  }
+  activeSchema = schema;
+  // Same as a switch: the chat's system prompt and the completion candidates follow the database
+  clearChat();
+  void loadSchemaMap();
+  toast.warning(`The active database is ${schema ?? "(none)"}. Run the statement again.`);
+};
+
 const applySwitchedSchema = (connection: string, schema: string) => {
   // If we moved to another connection during execution, do not apply that schema display to the new connection
   if (selectedConnection !== connection || activeSchema === schema) {
@@ -3214,6 +3256,8 @@ const runQueryInTab = async (
   }
   // The transaction the run was asked for (checked again after the awaits)
   const transaction = transactionOf(connection);
+  // Likewise the database: the statement was written and confirmed against this one
+  const schema = activeSchema;
   // Save unsaved tabs best-effort (a failure does not stop execution. The SQL is the in-memory value)
   await flushPendingSave();
   // Dangerous statements (UPDATE/DELETE without WHERE, DROP/TRUNCATE) are confirmed before execution even on
@@ -3236,6 +3280,12 @@ const runQueryInTab = async (
   if (transactionChangedSince(connection, transaction)) {
     return null;
   }
+  // The database was switched, or is being switched, during the awaits: not run on another
+  // database than the one it was confirmed for (CYBERNEURA-DEV-1718)
+  if (activeSchema !== schema || schemaSwitchingConnections.has(connection)) {
+    toast.warning("The database was switched while the run was being prepared. Run it again.");
+    return null;
+  }
   errorMessage = null;
   const tab = prepareTargetTab(newTab);
   if (!tab) {
@@ -3244,7 +3294,6 @@ const runQueryInTab = async (
   tab.sql = sql;
   tab.connection = connection;
   tab.batch = null;
-  const schema = activeSchema;
   tab.schema = schema;
   return await executeTab(
     tab,
