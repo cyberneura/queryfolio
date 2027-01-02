@@ -123,6 +123,13 @@ string unless **raw** is checked.
   not in the `INSERT`, so the database fills it in; at least one value is needed. **Preview** shows the statements, **Submit**
   runs them in one transaction. A tab with pending changes (amber dot) is not reused by the next run;
   closing it, re-running it or quitting asks before the changes are discarded.
+- Double-click a cell, or click **Edit cell** next to **Copy raw** in its inspector, to edit it with
+  CodeMirror. Spaces, tabs and line endings are visible in both the preview and the editor. Enter
+  inserts a line, Tab inserts a tab character, Cmd/Ctrl+Enter (or **Stage**) stages the change, and Esc cancels the
+  open edit. **Preview SQL** and **Save** use all pending changes of the result and the same transaction
+  as **Submit**. The preview shows raw whitespace by default; **Show pretty** formats JSON on request.
+  SQL containing carriage returns must be saved with **Save** / **Submit** because the SQL editor normalizes line endings.
+  Primary keys and other non-editable cells remain read-only.
 - The arrow in a foreign key cell opens the referenced row (MySQL / PostgreSQL / SQLite).
 - Pin a result tab to keep it; otherwise the next run reuses it.
 - **Re-run** runs the tab's SQL on the connection's current database. If that is not the one the result came

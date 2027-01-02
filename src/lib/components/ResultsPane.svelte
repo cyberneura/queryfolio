@@ -1103,8 +1103,11 @@
     if (!row || selectedCell.colIndex >= result.columns.length) {
       return null;
     }
+    const pending = pendingEdit(selectedCell.rowIndex, selectedCell.colIndex);
     return {
-      value: row[selectedCell.colIndex],
+      value: pending ? pending.input : row[selectedCell.colIndex],
+      colIndex: selectedCell.colIndex,
+      originalRowIndex: selectedCell.rowIndex,
       column: result.columns[selectedCell.colIndex],
       // The inspector shows the row number as seen on screen (the display position when sorted)
       rowIndex: rowToDisplay.get(selectedCell.rowIndex) ?? selectedCell.rowIndex,
@@ -1126,6 +1129,26 @@
       return;
     }
     selectedCell = { tabId: activeTab.id, rowIndex, colIndex };
+  };
+
+  // Opening the inspector changes the grid width. Wait briefly for a second click so
+  // the target does not move between the two clicks of a double-click.
+  let inspectClickTimer: ReturnType<typeof setTimeout> | undefined;
+  onDestroy(() => clearTimeout(inspectClickTimer));
+  const queueCellClick = (rowIndex: number, colIndex: number, detail: number) => {
+    clearTimeout(inspectClickTimer);
+    if (detail > 1) return;
+    if (detail === 0 || dragMoved) {
+      onCellClick(rowIndex, colIndex);
+      return;
+    }
+    const tab = activeTab;
+    const executedAt = tab?.executedAt;
+    inspectClickTimer = setTimeout(() => {
+      if (activeTab?.id === tab?.id && activeTab?.executedAt === executedAt) {
+        onCellClick(rowIndex, colIndex);
+      }
+    }, 400);
   };
 
   // Cell click. If the previous action was a drag selection, suppress opening/closing the inspector
@@ -1495,13 +1518,11 @@
   // tabId -> rows added by Duplicate row / Add row, shown after the fetched rows
   let addedRows = $state(new Map<number, AddedRow[]>());
   let nextAddedRowId = 1;
-  // The cell being edited inline (one). readonly = true means a non-editable cell is
-  // opened in a read-only input (for selecting/copying the full text; nothing is written)
+  // One cell is edited in the inspector, shared by double-click and Edit cell.
   let editingCell = $state<{
     tabId: number;
     rowIndex: number;
     colIndex: number;
-    readonly: boolean;
   } | null>(null);
   let editingValue = $state("");
   // Whether the user typed into the open cell. A cell set to NULL opens empty, and only typing
@@ -1574,7 +1595,7 @@
     const counts = new Map<number, number>();
     for (const tab of appStore.resultTabs) {
       let typing: string | null = null;
-      if (ec && !ec.readonly && ec.tabId === tab.id && tab.result) {
+      if (ec && ec.tabId === tab.id && tab.result) {
         const original = tab.result.rows[ec.rowIndex]?.[ec.colIndex];
         if (editingTouched && isChangedInput(original)) {
           typing = `${ec.rowIndex}:${tab.result.columns[ec.colIndex]}`;
@@ -1764,16 +1785,14 @@
 
   const beginCellEdit = (rowIndex: number, colIndex: number) => {
     if (!activeTab?.result) return;
-    if (!isCellEditable(rowIndex, colIndex)) {
-      // Open a non-editable cell in a read-only input to make it easy to select and copy the full text
-      editingCell = { tabId: activeTab.id, rowIndex, colIndex, readonly: true };
-      editingValue = cellText(activeTab.result.rows[rowIndex][colIndex]);
-      return;
-    }
+    clearTimeout(inspectClickTimer);
+    commitCellEdit();
+    selectedCell = { tabId: activeTab.id, rowIndex, colIndex };
+    if (!isCellEditable(rowIndex, colIndex)) return;
     const col = activeTab.result.columns[colIndex];
     const existing = activePending?.get(`${rowIndex}:${col}`);
     const original = activeTab.result.rows[rowIndex][colIndex];
-    editingCell = { tabId: activeTab.id, rowIndex, colIndex, readonly: false };
+    editingCell = { tabId: activeTab.id, rowIndex, colIndex };
     editingValue = editText(existing ? existing.input : original);
     editingTouched = false;
   };
@@ -1790,8 +1809,7 @@
   const commitCellEdit = () => {
     const ec = editingCell;
     const tab = ec ? appStore.resultTabs.find((t) => t.id === ec.tabId) : null;
-    // The read-only view is just closed and not registered as a pending edit
-    if (!ec || ec.readonly || !tab || !tab.result) {
+    if (!ec || !tab || !tab.result) {
       editingCell = null;
       return;
     }
@@ -1900,37 +1918,19 @@
     pendingEdits = new Map(pendingEdits);
   };
 
-  // When the row being edited leaves the virtualization render range, commit it on the spot.
-  // Committing relies on the input's blur, but **blur does not fire when the focused element is
-  // removed from the DOM**, so if a row is scrolled out of range and another cell is then edited,
-  // editingValue is overwritten and the input is silently lost
+  // Scrolling the virtual grid does not close the inspector. Changing its cell or tab
+  // stages the previous value against its original result tab.
   $effect(() => {
     const ec = editingCell;
-    if (!ec) {
-      return;
+    if (ec && (ec.tabId !== activeTab?.id ||
+      selectedCell?.tabId !== ec.tabId || selectedCell.rowIndex !== ec.rowIndex ||
+      selectedCell.colIndex !== ec.colIndex)) {
+      untrack(commitCellEdit);
     }
-    // If switched to another tab, the input also disappears from the DOM, so commit likewise
-    // (commitCellEdit pushes to the tab of editingCell.tabId, so it is correct even after the switch)
-    // editingCell.rowIndex is the original index; the render window is in display positions
-    const displayIndex = rowToDisplay.get(ec.rowIndex) ?? -1;
-    if (
-      ec.tabId !== activeTab?.id ||
-      displayIndex < rowWindow.start ||
-      displayIndex >= rowWindow.end
-    ) {
-      commitCellEdit();
+    if (ec && !canEditActiveConnection && ec.tabId === activeTab?.id) {
+      untrack(commitCellEdit);
     }
   });
-
-  const onEditKeydown = (e: KeyboardEvent) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      commitCellEdit();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      cancelCellEdit();
-    }
-  };
 
   const dropRowChanges = (tabId: number) => {
     if (deletedRows.has(tabId)) {
@@ -2212,6 +2212,12 @@
     const stmts = activeStatementsOrWarn();
     if (stmts.length === 0) return;
     const text = stmts.map((s) => `${s};`).join("\n");
+    // The SQL editor normalizes CRLF to LF. Do not silently change a cell literal
+    // when handing it off; direct Submit preserves the raw value.
+    if (text.includes("\r")) {
+      toast.warning("These changes contain carriage returns. Use Submit or Save to preserve them.");
+      return;
+    }
     if (appStore.insertSqlSnippet(text)) {
       clearPending();
       previewStatements = null;
@@ -3123,7 +3129,7 @@
                   {@const fk = pending?.input === null ? null : foreignKeyOf(colIndex, value)}
                   <!-- Click opens the cell inspector, drag does rectangular selection,
                        double-click edits (non-editable cells get a read-only view).
-                       For truncate, the button/input is laid over the whole cell -->
+                       The inspector edits without changing the virtual grid row height -->
                   <td
                     class="relative border-b border-r border-zinc-800 p-0 {pending
                       ? 'bg-amber-900/40'
@@ -3131,116 +3137,82 @@
                         ? ''
                         : cellBgClass(rowIndex, displayIndex, colIndex)}"
                   >
-                    {#if isEditingCell(rowIndex, colIndex)}
-                      {#if editingCell?.readonly}
-                        <!-- Read-only view: opens with the full text selected, only copying is possible.
-                             input strips newlines through value sanitizing, so use a textarea -->
-                        <!-- svelte-ignore a11y_autofocus -->
-                        <textarea
-                          class="block w-full resize-none bg-zinc-950 px-2 py-0.5 font-mono text-xs text-zinc-200 ring-1 ring-sky-500 outline-none"
-                          data-annotate="input-result-cell-view-{displayIndex}-{colIndex}"
-                          value={editingValue}
-                          rows="1"
-                          readonly
-                          autofocus
-                          onfocus={(e) => e.currentTarget.select()}
-                          onkeydown={onEditKeydown}
-                          onblur={cancelCellEdit}
-                        ></textarea>
-                      {:else}
-                        <!-- svelte-ignore a11y_autofocus -->
-                        <input
-                          class="block w-full bg-zinc-950 px-2 py-0.5 font-mono text-xs text-amber-100 ring-1 ring-amber-500 outline-none"
-                          data-annotate="input-result-cell-{displayIndex}-{colIndex}"
-                          bind:value={editingValue}
-                          placeholder={!editingTouched &&
-                          pendingEdit(rowIndex, colIndex)?.input === null
-                            ? "NULL"
-                            : ""}
-                          autofocus
-                          oninput={() => (editingTouched = true)}
-                          onkeydown={onEditKeydown}
-                          onblur={commitCellEdit}
-                        />
-                      {/if}
-                    {:else}
+                    <button
+                      class="block w-full truncate px-2 py-0.5 text-left {fk
+                        ? 'pr-5'
+                        : ''} {editable
+                        ? 'cursor-cell'
+                        : 'cursor-pointer'} {pending
+                        ? pending.input === null
+                          ? 'italic text-amber-200/70'
+                          : 'text-amber-200'
+                        : deleted
+                          ? 'text-red-300/80 line-through'
+                          : value === null
+                            ? 'italic text-zinc-600'
+                            : 'text-zinc-200'}"
+                      title={editable
+                        ? "Double-click to edit"
+                        : cellText(value)}
+                      data-annotate="button-result-cell-{displayIndex}-{colIndex}"
+                      onpointerdown={(e) =>
+                        beginSelect("cell", displayIndex, colIndex, e)}
+                      onpointerenter={(e) =>
+                        extendSelect("cell", displayIndex, colIndex, e)}
+                      onclick={(e) => {
+                        // Cmd+click (Ctrl+click) on a foreign key cell follows it
+                        if (fk && (e.metaKey || e.ctrlKey)) {
+                          followForeignKey(fk, value);
+                          return;
+                        }
+                        queueCellClick(rowIndex, colIndex, e.detail);
+                      }}
+                      ondblclick={() => beginCellEdit(rowIndex, colIndex)}
+                      oncontextmenu={(e) => openContextMenu(e, { rowIndex, colIndex })}
+                    >
+                      {pending ? (pending.input ?? "NULL") : cellText(value)}
+                    </button>
+                    {#if fk}
+                      <!-- Follow the foreign key: the referenced row in a new result tab.
+                           Left of the copy icon of the active cell -->
                       <button
-                        class="block w-full truncate px-2 py-0.5 text-left {fk
-                          ? 'pr-5'
-                          : ''} {editable
-                          ? 'cursor-cell'
-                          : 'cursor-pointer'} {pending
-                          ? pending.input === null
-                            ? 'italic text-amber-200/70'
-                            : 'text-amber-200'
-                          : deleted
-                            ? 'text-red-300/80 line-through'
-                            : value === null
-                              ? 'italic text-zinc-600'
-                              : 'text-zinc-200'}"
-                        title={editable
-                          ? "Double-click to edit"
-                          : cellText(value)}
-                        data-annotate="button-result-cell-{displayIndex}-{colIndex}"
-                        onpointerdown={(e) =>
-                          beginSelect("cell", displayIndex, colIndex, e)}
-                        onpointerenter={(e) =>
-                          extendSelect("cell", displayIndex, colIndex, e)}
-                        onclick={(e) => {
-                          // Cmd+click (Ctrl+click) on a foreign key cell follows it
-                          if (fk && (e.metaKey || e.ctrlKey)) {
-                            followForeignKey(fk, value);
-                            return;
-                          }
-                          onCellClick(rowIndex, colIndex);
-                        }}
-                        ondblclick={() => beginCellEdit(rowIndex, colIndex)}
-                        oncontextmenu={(e) => openContextMenu(e, { rowIndex, colIndex })}
+                        class="absolute top-1/2 -translate-y-1/2 rounded px-0.5 text-zinc-500 hover:bg-zinc-700 hover:text-sky-300 {isSelectedCell(
+                          rowIndex,
+                          colIndex,
+                        )
+                          ? 'right-6'
+                          : 'right-0.5'}"
+                        title="Open the referenced row: {fk.ref_schema
+                          ? `${fk.ref_schema}.`
+                          : ''}{fk.ref_table}.{fk.ref_column} = {cellText(value)} (new result tab; Cmd+click the cell does the same)"
+                        aria-label="Open the referenced row in {fk.ref_table}"
+                        data-annotate="button-follow-fk-{displayIndex}-{colIndex}"
+                        onclick={() => followForeignKey(fk, value)}
                       >
-                        {pending ? (pending.input ?? "NULL") : cellText(value)}
+                        <i class="bi bi-box-arrow-up-right text-[0.65rem]" aria-hidden="true"></i>
                       </button>
-                      {#if fk}
-                        <!-- Follow the foreign key: the referenced row in a new result tab.
-                             Left of the copy icon of the active cell -->
-                        <button
-                          class="absolute top-1/2 -translate-y-1/2 rounded px-0.5 text-zinc-500 hover:bg-zinc-700 hover:text-sky-300 {isSelectedCell(
-                            rowIndex,
-                            colIndex,
-                          )
-                            ? 'right-6'
-                            : 'right-0.5'}"
-                          title="Open the referenced row: {fk.ref_schema
-                            ? `${fk.ref_schema}.`
-                            : ''}{fk.ref_table}.{fk.ref_column} = {cellText(value)} (new result tab; Cmd+click the cell does the same)"
-                          aria-label="Open the referenced row in {fk.ref_table}"
-                          data-annotate="button-follow-fk-{displayIndex}-{colIndex}"
-                          onclick={() => followForeignKey(fk, value)}
-                        >
-                          <i class="bi bi-box-arrow-up-right text-[0.65rem]" aria-hidden="true"></i>
-                        </button>
-                      {/if}
-                      {#if isSelectedCell(rowIndex, colIndex)}
-                        {@const copied =
-                          copiedCellKey === `${rowIndex}:${colIndex}`}
-                        <!-- Copy icon of the active cell. Nesting a button is
-                             invalid, so it is overlaid directly under the td -->
-                        <button
-                          class="absolute top-1/2 right-0.5 -translate-y-1/2 rounded bg-zinc-800/90 px-1 {copied
-                            ? 'text-emerald-400'
-                            : 'text-zinc-400 hover:text-zinc-100'}"
-                          title="Copy this cell value"
-                          aria-label="Copy this cell value"
-                          data-annotate="button-copy-cell-{displayIndex}-{colIndex}"
-                          onclick={() => copyCellValue(rowIndex, colIndex)}
-                        >
-                          <i
-                            class="bi {copied
-                              ? 'bi-clipboard-check'
-                              : 'bi-clipboard'}"
-                            aria-hidden="true"
-                          ></i>
-                        </button>
-                      {/if}
+                    {/if}
+                    {#if isSelectedCell(rowIndex, colIndex)}
+                      {@const copied =
+                        copiedCellKey === `${rowIndex}:${colIndex}`}
+                      <!-- Copy icon of the active cell. Nesting a button is
+                           invalid, so it is overlaid directly under the td -->
+                      <button
+                        class="absolute top-1/2 right-0.5 -translate-y-1/2 rounded bg-zinc-800/90 px-1 {copied
+                          ? 'text-emerald-400'
+                          : 'text-zinc-400 hover:text-zinc-100'}"
+                        title="Copy this cell value"
+                        aria-label="Copy this cell value"
+                        data-annotate="button-copy-cell-{displayIndex}-{colIndex}"
+                        onclick={() => copyCellValue(rowIndex, colIndex)}
+                      >
+                        <i
+                          class="bi {copied
+                            ? 'bi-clipboard-check'
+                            : 'bi-clipboard'}"
+                          aria-hidden="true"
+                        ></i>
+                      </button>
                     {/if}
                   </td>
                 {/each}
@@ -3361,12 +3333,24 @@
 
     <!-- Cell inspector (shown only while a cell is selected) -->
     {#if inspectedCell}
-      <CellInspector
-        value={inspectedCell.value}
-        column={inspectedCell.column}
-        rowIndex={inspectedCell.rowIndex}
-        onclose={() => (selectedCell = null)}
-      />
+      {#key `${activeTab?.id}:${inspectedCell.originalRowIndex}:${inspectedCell.colIndex}`}
+        <CellInspector
+          value={inspectedCell.value}
+          column={inspectedCell.column}
+          rowIndex={inspectedCell.rowIndex}
+          editable={isCellEditable(inspectedCell.originalRowIndex, inspectedCell.colIndex)}
+          editing={isEditingCell(inspectedCell.originalRowIndex, inspectedCell.colIndex)}
+          editValue={editingValue}
+          busy={submitDisabled}
+          onedit={() => beginCellEdit(inspectedCell.originalRowIndex, inspectedCell.colIndex)}
+          onchange={(value) => { editingValue = value; editingTouched = true; }}
+          onstage={commitCellEdit}
+          oncancel={cancelCellEdit}
+          onpreview={openPreview}
+          onsave={submitEdits}
+          onclose={() => { commitCellEdit(); selectedCell = null; }}
+        />
+      {/key}
     {/if}
   </div>
 </div>
