@@ -6,6 +6,9 @@ import {
   buildInsertStatements,
   buildPendingStatements,
   duplicateRow,
+  emptyRow,
+  isAddedCellDefault,
+  isBooleanType,
   editsOutsideDeletedRows,
   isAddedCellNull,
   isBinaryDisplayValue,
@@ -347,4 +350,89 @@ test("a duplicated row inserts NULL for a cell set to NULL, and shows it apart f
       [added([1, "base64:AAE="], { name: null })], new Set(["name"])),
     { ok: true, statements: ["INSERT INTO `t` (`name`) VALUES (NULL)"] },
   );
+});
+
+// ---- Empty rows (Add row, CYBERNEURA-DEV-1765) ----
+
+const empty = (inputs: Record<string, string | null> = {}): AddedRow => ({
+  ...emptyRow(1),
+  inputs: new Map(Object.entries(inputs)),
+});
+const insertOf = (engine: "mysql" | "postgres" | "sqlite", row: AddedRow) =>
+  buildInsertStatements(engine, "users", ["id"], new Set(columns), columns, [row]);
+
+test("an empty row inserts only the columns that got a value", () => {
+  assert.deepEqual(insertOf("postgres", empty({ name: "dave" })), {
+    ok: true,
+    statements: [`INSERT INTO "users" ("name") VALUES ('dave')`],
+  });
+  assert.deepEqual(insertOf("mysql", empty({ id: "9", score: "1.5" })), {
+    ok: true,
+    statements: ["INSERT INTO `users` (`id`, `score`) VALUES ('9', '1.5')"],
+  });
+});
+
+test("an empty row writes an emptied cell as '' and a cell set to NULL as NULL", () => {
+  const row = empty({ name: "", score: null });
+  assert.deepEqual(insertOf("sqlite", row), {
+    ok: true,
+    statements: [`INSERT OR ABORT INTO "users" ("name", "score") VALUES ('', NULL)`],
+  });
+  assert.equal(isAddedCellNull(row, "name", 1, ["id"]), false);
+  assert.equal(isAddedCellNull(row, "score", 2, ["id"]), true);
+  assert.equal(isAddedCellDefault(row, "name", ["id"]), false);
+  assert.equal(isAddedCellDefault(row, "score", ["id"]), false);
+});
+
+test("an untouched cell of an empty row is the default, not NULL", () => {
+  const row = empty({ name: "x" });
+  assert.equal(isAddedCellDefault(row, "score", ["id"]), true);
+  assert.equal(isAddedCellNull(row, "score", 2, ["id"]), false);
+  assert.equal(addedCellText(row, "score", 2, ["id"]), "");
+  assert.equal(isAddedCellDefault(row, "id", ["id"]), true);
+  // A duplicated row keeps writing its copied values, NULL included
+  assert.equal(isAddedCellDefault(added(rows[1]), "score", ["id"]), false);
+});
+
+test("an empty row without any value is refused with what to do", () => {
+  for (const row of [empty(), empty({ id: " " })]) {
+    const built = insertOf("postgres", row);
+    assert.equal(built.ok, false);
+    assert.match(built.ok ? "" : built.reason, /no value in any column/);
+  }
+});
+
+test("an empty row can be added to a result without rows", () => {
+  assert.deepEqual(
+    buildPendingStatements({
+      engine: "sqlite",
+      table: "users",
+      pkColumns: ["id"],
+      editableColumns: new Set(["name", "score"]),
+      columns,
+      rows: [],
+      edits: [],
+      deleted: new Set(),
+      added: [empty({ name: "first" })],
+    }),
+    { ok: true, statements: [`INSERT OR ABORT INTO "users" ("name") VALUES ('first')`] },
+  );
+});
+
+test("a boolean typed into an empty row is a boolean literal, not text", () => {
+  assert.deepEqual(
+    ["boolean", "BOOL", "tinyint(1)", "tinyint(4)", "TEXT", ""].map(isBooleanType),
+    [true, true, true, false, false, false],
+  );
+  const build = (engine: "mysql" | "postgres" | "sqlite", text: string) =>
+    buildInsertStatements(engine, "t", ["id"], new Set(["id", "ok"]), ["id", "ok"],
+      [empty({ ok: text })], new Set(), new Set(["ok"]));
+  assert.deepEqual(build("sqlite", "true"), {
+    ok: true,
+    statements: [`INSERT OR ABORT INTO "t" ("ok") VALUES (1)`],
+  });
+  assert.deepEqual(build("postgres", "f"), {
+    ok: true,
+    statements: [`INSERT INTO "t" ("ok") VALUES (FALSE)`],
+  });
 });

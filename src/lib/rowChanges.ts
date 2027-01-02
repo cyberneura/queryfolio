@@ -1,5 +1,5 @@
 /**
- * Row deletions and duplicated rows in the result grid (CYBERNEURA-DEV-1478).
+ * Row deletions, duplicated rows and empty new rows in the result grid (CYBERNEURA-DEV-1478).
  *
  * They join the cell edits of editableResult.ts as pending changes: nothing runs until Submit,
  * and Preview / Edit show the generated SQL first. The same conditions as cell editing apply
@@ -11,6 +11,8 @@
  * - A duplicated row copies the values of its source row, with the primary key columns empty.
  *   An empty primary key column is left out of the INSERT (auto-increment / default fills it);
  *   any column can be typed into before Submit.
+ * - An empty row (Add row, CYBERNEURA-DEV-1765) has no source row. A column nobody touched is
+ *   left out of the INSERT, so the database fills in its default; it needs at least one value.
  *
  * The statements run in the order DELETE → UPDATE → INSERT, so a duplicated row can take
  * over a unique value of a row deleted in the same Submit.
@@ -28,7 +30,7 @@ import {
 } from "./editableResult.ts";
 import { insertLiteral } from "./insertStatements.ts";
 
-/// Most rows Duplicate row keeps pending per result. Added rows are rendered outside the
+/// Most rows Duplicate row and Add row keep pending per result. Added rows are rendered outside the
 /// virtualized grid (one input per column), so the count is bounded.
 export const MAX_ADDED_ROWS = 100;
 
@@ -40,12 +42,13 @@ export function isBinaryDisplayValue(value: unknown): boolean {
   return typeof value === "string" && value.startsWith("base64:");
 }
 
-/// A pending row made by Duplicate row. `source` is the copied row (the original values, kept
-/// as type hints for typed input), `inputs` the values typed into its cells (or set to NULL) by
+/// A pending row made by Duplicate row or Add row. `source` is the copied row (the original
+/// values, kept as type hints for typed input), or null for a row that started empty. `inputs`
+/// are the values typed into its cells (or set to NULL) by
 /// column name.
 export interface AddedRow {
   id: number;
-  source: readonly unknown[];
+  source: readonly unknown[] | null;
   inputs: ReadonlyMap<string, CellInput>;
 }
 
@@ -72,8 +75,9 @@ export function buildDeleteStatements(
     );
 }
 
-/// The text shown in a cell of a duplicated row: the typed value, otherwise the copied value
-/// (empty for primary key columns, which start empty, and for NULL: see isAddedCellNull).
+/// The text shown in a cell of an added row: the typed value, otherwise the copied value
+/// (empty for primary key columns, which start empty, for an empty row, and for NULL: see
+/// isAddedCellDefault / isAddedCellNull).
 export function addedCellText(
   row: AddedRow,
   column: string,
@@ -83,13 +87,25 @@ export function addedCellText(
   const typed = row.inputs.get(column);
   if (typed !== undefined) return typed ?? "";
   if (pkColumns.includes(column)) return "";
-  const v = row.source[colIndex];
+  const v = row.source?.[colIndex];
   if (v === null || v === undefined) return "";
   return typeof v === "object" ? JSON.stringify(v) : String(v);
 }
 
-/// Whether a cell of a duplicated row will be inserted as NULL: set to NULL, or a copied NULL
-/// (an empty text is '' instead). Not for primary key columns: an empty one is left out
+/// Whether a cell of an added row is left out of the INSERT, so that the database fills it in:
+/// a primary key column without a value, or a column of an empty row that nobody touched.
+export function isAddedCellDefault(
+  row: AddedRow,
+  column: string,
+  pkColumns: readonly string[],
+): boolean {
+  const typed = row.inputs.get(column);
+  if (pkColumns.includes(column)) return typed == null || typed.trim() === "";
+  return row.source === null && typed === undefined;
+}
+
+/// Whether a cell of an added row will be inserted as NULL: set to NULL, or a copied NULL
+/// (an empty text is '' instead). Not for a cell that is left out (isAddedCellDefault)
 export function isAddedCellNull(
   row: AddedRow,
   column: string,
@@ -98,7 +114,8 @@ export function isAddedCellNull(
 ): boolean {
   if (pkColumns.includes(column)) return false;
   const typed = row.inputs.get(column);
-  return typed !== undefined ? typed === null : row.source[colIndex] == null;
+  if (typed !== undefined) return typed === null;
+  return row.source !== null && row.source[colIndex] == null;
 }
 
 /// A duplicated row of `source`. The primary key columns start empty (left out of the INSERT).
@@ -106,9 +123,14 @@ export function duplicateRow(id: number, source: readonly unknown[]): AddedRow {
   return { id, source: [...source], inputs: new Map() };
 }
 
-/// INSERT statements for the duplicated rows. Only the columns that cell editing treats as
+/// An empty row: every column is left to the database until a value is typed (or set to NULL).
+export function emptyRow(id: number): AddedRow {
+  return { id, source: null, inputs: new Map() };
+}
+
+/// INSERT statements for the added rows. Only the columns that cell editing treats as
 /// real table columns are written (`insertableColumns` = primary key + editable columns).
-/// A primary key column with nothing typed (or only spaces) is left out; a typed value uses the
+/// A cell that is left to the database (isAddedCellDefault) is left out; a typed value uses the
 /// typed-input rules of cell editing, an untouched value is written like the SQL INSERT copy
 /// format. Refused like that format: a NUL character, and an array cell on PostgreSQL.
 export function buildInsertStatements(
@@ -121,23 +143,27 @@ export function buildInsertStatements(
   /// Binary columns (QueryResult.binary_columns: BYTEA, MySQL binary types, SQLite BLOB): their copied values are
   /// text that only looks like the bytes, so they are not inserted unless typed
   binaryColumns: ReadonlySet<string> = new Set(),
+  /// Boolean columns. The type hint for what is typed into an empty row, which has no copied
+  /// value to take it from: SQLite would store the text 'true' as it is
+  booleanColumns: ReadonlySet<string> = new Set(),
 ): BuiltStatements {
   const qualifiedTable = quoteQualified(engine, table);
   const statements: string[] = [];
   for (const row of added) {
+    const what = row.source === null ? "The new row" : "The duplicated row";
     const names: string[] = [];
     const values: string[] = [];
     for (let c = 0; c < columns.length; c++) {
       const column = columns[c];
       if (!insertableColumns.has(column)) continue;
       const typed = row.inputs.get(column);
-      const isPk = pkColumns.includes(column);
-      if (isPk && (typed == null || typed.trim() === "")) continue;
-      const value = typed !== undefined ? typed : row.source[c];
+      if (isAddedCellDefault(row, column, pkColumns)) continue;
+      const value = typed !== undefined ? typed : row.source?.[c];
+      const typeHint = row.source !== null ? row.source[c] : booleanColumns.has(column) ? false : null;
       if (typeof value === "string" && value.includes("\u0000")) {
         return {
           ok: false,
-          reason: `The duplicated row cannot be inserted: the column "${column}" contains a NUL character, which an SQL string literal cannot hold`,
+          reason: `${what} cannot be inserted: the column "${column}" contains a NUL character, which an SQL string literal cannot hold`,
         };
       }
       if (typed === undefined && engine === "postgres" && Array.isArray(value)) {
@@ -161,14 +187,17 @@ export function buildInsertStatements(
       names.push(quoteIdent(engine, column));
       values.push(
         typed !== undefined
-          ? literalFromInput(engine, row.source[c], typed)
+          ? literalFromInput(engine, typeHint, typed)
           : insertLiteral(engine, value),
       );
     }
     if (names.length === 0) {
       return {
         ok: false,
-        reason: "The duplicated row has no column to insert",
+        reason:
+          row.source === null
+            ? "The new row has no value in any column. Type a value into it, or remove the row with the + at its left end"
+            : "The duplicated row has no column to insert",
       };
     }
     // SQLite: a table's `UNIQUE ... ON CONFLICT REPLACE` would make a plain INSERT delete the
@@ -181,6 +210,11 @@ export function buildInsertStatements(
   }
   return { ok: true, statements };
 }
+
+/// Whether a declared column type (ColumnInfo.data_type) holds booleans: BOOL / BOOLEAN, and
+/// MySQL's TINYINT(1), which the backend shows as true / false.
+export const isBooleanType = (dataType: string): boolean =>
+  /^(bool(ean)?|tinyint\(1\))$/i.test(dataType.trim());
 
 /// The cell edits that still apply: edits of a row marked for deletion are dropped.
 export function editsOutsideDeletedRows(
@@ -203,6 +237,8 @@ export interface PendingChanges {
   added: readonly AddedRow[];
   /// Binary columns (QueryResult.binary_columns: BYTEA, MySQL binary types, SQLite BLOB)
   binaryColumns?: ReadonlySet<string>;
+  /// Boolean columns of the table (isBooleanType)
+  booleanColumns?: ReadonlySet<string>;
   /// Columns whose shown value cannot name a row (QueryResult.key_unsafe_columns)
   keyUnsafeColumns?: ReadonlySet<string>;
 }
@@ -266,6 +302,7 @@ export function buildPendingStatements(p: PendingChanges): BuiltStatements {
     p.columns,
     p.added,
     p.binaryColumns,
+    p.booleanColumns,
   );
   if (!inserts.ok) return inserts;
   return { ok: true, statements: [...deletes, ...updates, ...inserts.statements] };
