@@ -45,6 +45,7 @@ import {
   type SessionTab,
 } from "$lib/sessionTabs";
 import { saveBeforeLeaving } from "$lib/leave";
+import type { TabEditorState } from "$lib/editor/tabState";
 import { batchRunReport, singleRunReport, type FinishedQuery } from "$lib/queryNotify";
 
 const AUTO_SAVE_DELAY_MS = 1000;
@@ -258,6 +259,10 @@ let batchErrorPrompts = $state<{
 let nextTabId = 1;
 // Sequence number for editor tab IDs
 let nextEditorTabId = 1;
+/// Undo history, selection and scroll position of the tabs that are not shown, by tab id
+/// (CYBERNEURA-DEV-1764). Handed over by SqlEditor when it is taken down, and dropped with the
+/// tab (`dropEditorStatesOfClosedTabs`). Kept in memory only
+const editorStates = new Map<number, TabEditorState>();
 /// Remember the editor tab ID last active for each connection and restore it when returning to the connection
 const lastActiveTabByConnection = new Map<string, number>();
 
@@ -656,6 +661,7 @@ const reloadConnectionsUnguarded = async (): Promise<boolean> => {
   // generation so that its old response cannot commit later and revive a stale connection
   connectionContextGeneration++;
   editorTabs = [];
+  dropEditorStatesOfClosedTabs();
   activeEditorTabId = null;
   lastActiveTabByConnection.clear();
   tabMruOrder = [];
@@ -833,6 +839,25 @@ const saveAllDirtyTabs = async (): Promise<boolean> => {
   }
   return ok;
 };
+
+const dropEditorStatesOfClosedTabs = () => {
+  for (const id of editorStates.keys()) {
+    if (!editorTabs.some((t) => t.id === id)) {
+      editorStates.delete(id);
+    }
+  }
+};
+
+/// Remember the editor state of a tab whose editor goes away. That also happens when the tab is
+/// closed, after it has left the list: there is nothing to keep (nor to serialize) then
+const keepEditorState = (tabId: number, capture: () => TabEditorState) => {
+  if (editorTabs.some((t) => t.id === tabId)) {
+    editorStates.set(tabId, capture());
+  }
+};
+
+const editorStateOf = (tabId: number): TabEditorState | null =>
+  editorStates.get(tabId) ?? null;
 
 /// Save every edited tab because the app is about to quit or restart, and return the names of the
 /// files whose edits could not be saved (leave.rs asks about them)
@@ -1357,6 +1382,9 @@ const selectFile = async (fileName: string) => {
         existing.conflicted = false;
         cancelPendingSaveFor(existing.id);
         conflictNotified.delete(existing.id);
+        // Its undo history leads back to the discarded edits, which an undo would then save
+        // over the file
+        editorStates.delete(existing.id);
         toast.info(`Reloaded "${fileName}" (discarded unsaved edits)`);
       }
     }
@@ -1710,6 +1738,7 @@ const removeEditorTab = async (id: number, save: boolean) => {
     return;
   }
   editorTabs = editorTabs.filter((t) => t.id !== id);
+  dropEditorStatesOfClosedTabs();
   tabMruOrder = forgetMru(tabMruOrder, id);
   // If a tab is closed during cycling (with Ctrl held), the order snapshot is left
   // with a vanished ID. Proceeding as is would select a nonexistent tab and waste one step,
@@ -4670,6 +4699,8 @@ export default {
   copyFilePath,
   saveCurrentFile,
   saveAllBeforeLeaving,
+  keepEditorState,
+  editorStateOf,
   discardActiveFileConflict,
   overwriteActiveFileConflict,
   updateEditorContent,

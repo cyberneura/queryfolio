@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { EditorState, Compartment, StateEffect } from "@codemirror/state";
   import {
     EditorView,
@@ -12,7 +12,13 @@
     highlightActiveLineGutter,
   } from "@codemirror/view";
   import type { DecorationSet } from "@codemirror/view";
-  import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+  import {
+    defaultKeymap,
+    history,
+    historyKeymap,
+    indentWithTab,
+    isolateHistory,
+  } from "@codemirror/commands";
   import { search, searchKeymap } from "@codemirror/search";
   import {
     ensureSyntaxTree,
@@ -40,8 +46,17 @@
   import { hasDangerousMarkerAbove } from "$lib/dangerousMarker";
   import { findRunLogLabel, planRunLogWrite } from "$lib/runLog";
   import type { RunLogOutcome, RunTarget } from "$lib/runLog";
+  import {
+    captureTabState,
+    minimalChange,
+    restoreTabState,
+    toEditorText,
+  } from "$lib/editor/tabState";
+  import appStore from "$lib/stores/app.svelte";
 
   interface Props {
+    /// The editor tab shown. The component is rebuilt when it changes
+    tabId: number | null;
     content: string;
     engine: string | null;
     /// Editor language (capabilities.editor_language). null is treated as "sql"
@@ -63,6 +78,7 @@
   }
 
   let {
+    tabId,
     content,
     engine,
     editorLanguage,
@@ -86,6 +102,12 @@
 
   let editorElement: HTMLDivElement;
   let view: EditorView | null = null;
+  /// The tab this editor was made for: when the component is destroyed by a tab switch, the prop
+  /// already names the next one
+  const ownTabId = untrack(() => tabId);
+  /// The scroll position, kept up to date because it cannot be read any more in onDestroy (the
+  /// element has left the page by then). null = never scrolled
+  let scrollPosition: StateEffect<unknown> | null = null;
   const languageCompartment = new Compartment();
 
   /// How long a multi-statement run may block to finish parsing the document before splitting it
@@ -714,60 +736,78 @@
   ]);
 
   onMount(() => {
-    view = new EditorView({
-      state: EditorState.create({
-        doc: content,
-        extensions: [
-          lineNumbers(),
-          highlightActiveLineGutter(),
-          drawSelection(),
-          history(),
-          autocompletion(),
-          // Show the search panel at the top of the editor (aligned with ConfigEditorModal)
-          search({ top: true }),
-          // VSCode-compatible multi-cursor / multiple selections (Alt+click, Shift+Alt+drag,
-          // Mod-l). Mod-d / Mod-Shift-l are in the searchKeymap below
-          vscodeMultiSelection,
-          // Evaluate Mod-Enter before defaultKeymap
-          runKeymap,
-          // Put searchKeymap before defaultKeymap. Escape is in both, and
-          // while the search panel is open we want "close the panel" to win
-          // (if there is no panel to close it returns false and falls through to defaultKeymap's
-          // simplifySelection)
-          keymap.of(searchKeymap),
-          keymap.of([
-            ...defaultKeymap,
-            ...historyKeymap,
-            ...completionKeymap,
-            // While completion candidates are shown, Tab confirms the candidate (same as VSCode). Added because completionKeymap
-            // confirms only with Enter. With no candidates, acceptCompletion
-            // returns false and the next indentWithTab indents
-            { key: "Tab", run: acceptCompletion },
-            indentWithTab,
-          ]),
-          languageCompartment.of(
-            languageExtension(editorLanguage, engine, schemaMap),
-          ),
-          oneDark,
-          syntaxHighlighting(brightHighlightStyle),
-          editorTheme,
-          statementHighlight,
-          EditorView.updateListener.of((update) => {
-            if (update.docChanged) {
-              onChange(update.state.doc.toString());
-            }
-            // Notify of selection changes (including shifts caused by document changes)
-            if (update.selectionSet || update.docChanged) {
-              emitSelectionChange(update.state);
-            }
-          }),
-        ],
-      }),
+    const restored = restoreTabState(
+      ownTabId === null ? null : appStore.editorStateOf(ownTabId),
+      content,
+      [
+        lineNumbers(),
+        highlightActiveLineGutter(),
+        drawSelection(),
+        history(),
+        autocompletion(),
+        // Show the search panel at the top of the editor (aligned with ConfigEditorModal)
+        search({ top: true }),
+        // VSCode-compatible multi-cursor / multiple selections (Alt+click, Shift+Alt+drag,
+        // Mod-l). Mod-d / Mod-Shift-l are in the searchKeymap below
+        vscodeMultiSelection,
+        // Evaluate Mod-Enter before defaultKeymap
+        runKeymap,
+        // Put searchKeymap before defaultKeymap. Escape is in both, and
+        // while the search panel is open we want "close the panel" to win
+        // (if there is no panel to close it returns false and falls through to defaultKeymap's
+        // simplifySelection)
+        keymap.of(searchKeymap),
+        keymap.of([
+          ...defaultKeymap,
+          ...historyKeymap,
+          ...completionKeymap,
+          // While completion candidates are shown, Tab confirms the candidate (same as VSCode). Added because completionKeymap
+          // confirms only with Enter. With no candidates, acceptCompletion
+          // returns false and the next indentWithTab indents
+          { key: "Tab", run: acceptCompletion },
+          indentWithTab,
+        ]),
+        languageCompartment.of(
+          languageExtension(editorLanguage, engine, schemaMap),
+        ),
+        oneDark,
+        syntaxHighlighting(brightHighlightStyle),
+        editorTheme,
+        statementHighlight,
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged) {
+            scrollPosition = scrollPosition?.map(update.changes) ?? null;
+            onChange(update.state.doc.toString());
+          }
+          // Notify of selection changes (including shifts caused by document changes)
+          if (update.selectionSet || update.docChanged) {
+            emitSelectionChange(update.state);
+          }
+        }),
+      ],
+    );
+    const editorView = new EditorView({
+      state: restored.state,
+      scrollTo: restored.scroll ?? undefined,
       parent: editorElement,
     });
+    view = editorView;
+    scrollPosition = restored.scroll;
+    editorView.scrollDOM.addEventListener(
+      "scroll",
+      () => {
+        scrollPosition = editorView.scrollSnapshot();
+      },
+      { passive: true },
+    );
+    emitSelectionChange(editorView.state);
   });
 
   onDestroy(() => {
+    if (view && ownTabId !== null) {
+      const { state } = view;
+      appStore.keepEditorState(ownTabId, () => captureTabState(state, scrollPosition));
+    }
     view?.destroy();
     view = null;
   });
@@ -780,9 +820,14 @@
     }
     const currentDoc = view.state.doc.toString();
     if (nextContent !== currentDoc) {
-      view.dispatch({
-        changes: { from: 0, to: currentDoc.length, insert: nextContent },
-      });
+      const change = minimalChange(currentDoc, toEditorText(nextContent));
+      if (change) {
+        // An undo step of its own, not merged with what was typed just before (as in tabState.ts)
+        view.dispatch({ changes: change, annotations: isolateHistory.of("full") });
+      } else {
+        // Only the line breaks differ (a CRLF file): the editor's text is what gets saved
+        onChange(currentDoc);
+      }
     }
   });
 

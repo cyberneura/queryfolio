@@ -587,8 +587,10 @@
   // only the tab can switch while selectedFile (the file name) stays the same, so depending on
   // selectedFile would leave a stale snapshot that gets wrongly applied to the new tab
   $effect(() => {
-    void appStore.activeEditorTabId;
-    hasMultilineSelection = false;
+    // An editor that is shown reports its own (restored) selection when it is set up
+    if (appStore.activeEditorTabId === null) {
+      hasMultilineSelection = false;
+    }
     showReplacePane = false;
     replaceSnapshot = null;
   });
@@ -1069,10 +1071,12 @@
             <div class="flex h-full min-h-0">
               <div class="min-w-0 flex-1">
                 <!-- Rebuild the editor on tab switch so the undo history and
-                     cursor are not mixed between tabs -->
+                     cursor are not mixed between tabs. Each tab's own are kept by the store
+                     while it is not shown -->
                 {#key appStore.activeEditorTabId}
                   <SqlEditor
                     bind:this={editor}
+                    tabId={appStore.activeEditorTabId}
                     content={appStore.editorContent}
                     engine={selectedEngine}
                     editorLanguage={selectedCapabilities?.editor_language ?? null}
