@@ -228,6 +228,10 @@ export const listTransactions = () => invoke<OpenTransaction[]>("list_transactio
 export const setPendingChangeCount = (count: number) =>
   invoke<void>("set_pending_change_count", { count });
 
+/// Answer the backend's `save-before-leaving` request `id` with the files that could not be saved
+export const answerLeaveRequest = (id: number, unsaved: string[]) =>
+  invoke<void>("answer_leave_request", { id, unsaved });
+
 /// The start of the backend's AppError::TransactionEnded: run_query was given a transaction id
 /// that is no longer open, and ran nothing
 export const TRANSACTION_ENDED_ERROR_PREFIX =

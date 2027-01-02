@@ -2,7 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { toast } from "svelte-sonner";
-  import { ensureConfigFile, frontendReady, writeRunLogOutput } from "$lib/api";
+  import { answerLeaveRequest, ensureConfigFile, frontendReady, writeRunLogOutput } from "$lib/api";
   import type { OpenTarget, RunLogFile } from "$lib/api";
   import {
     RUN_LOG_CONFIRM_ROWS,
@@ -841,12 +841,21 @@
       },
     );
 
+    // The app is about to quit or restart (leave.rs): save the query files and answer with those
+    // that could not be saved
+    const unlistenLeavePromise = listen<number>("save-before-leaving", async (event) => {
+      const unsaved = await appStore.saveAllBeforeLeaving();
+      await answerLeaveRequest(event.payload, unsaved);
+    });
+
     void (async () => {
       // Calling frontend_ready makes the backend set ready=true and switch to sending events directly.
       // Before that, wait until the open-query-file / -error listeners are actually installed (the
       // listen Promise resolves); otherwise a request arriving in between would be dropped.
       await unlistenOpenFilePromise;
       await unlistenOpenFileErrPromise;
+      // From then on the backend also waits for this page's answer before quitting
+      await unlistenLeavePromise;
       try {
         const createdPath = await ensureConfigFile();
         if (createdPath) {
@@ -908,6 +917,7 @@
       void unlistenCloseTabPromise.then((unlisten) => unlisten());
       void unlistenOpenFilePromise.then((unlisten) => unlisten());
       void unlistenOpenFileErrPromise.then((unlisten) => unlisten());
+      void unlistenLeavePromise.then((unlisten) => unlisten());
     };
   });
 </script>

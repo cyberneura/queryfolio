@@ -2,10 +2,10 @@
 //!
 //! - ⌘Q shows a "Quit Queryfolio?" sheet on the main window. Quit, or a second ⌘Q, quits.
 //! - Choosing `Quit Queryfolio` in the menu with the mouse quits without this sheet.
-//! - With a manual transaction open or pending changes in the result grid, ⌘Q shows their confirmation
-//!   ([`crate::hold_exit_for_transactions`]) instead, so the two are never shown one after the
-//!   other. A ⌘Q while that confirmation is up is swallowed: quitting there loses work,
-//!   which only its own button does.
+//! - The query files are saved first. When that fails, a manual transaction is open or the result
+//!   grid has pending changes, ⌘Q shows the confirmation of [`crate::leave`] instead, so the two are
+//!   never shown one after the other. A ⌘Q while that confirmation is up is swallowed: quitting
+//!   there loses work, which only its own button does.
 //!
 //! The Dock's Quit, logging out and shutting down go through `terminate:` and are not affected.
 
@@ -18,14 +18,15 @@ use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSWindow};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
+use crate::leave;
+
 /// kVK_ANSI_Q: the Q position, which is Q in the QWERTY layer that non-Latin layouts switch to
 /// while ⌘ is held
 const KEY_CODE_Q: u16 = 12;
 
-/// Quits unless open manual transactions have to be confirmed first (then their confirmation is
-/// shown, or already showing, and decides).
+/// Saves and quits (see `leave::hold_exit`)
 fn quit_now(app: &AppHandle) {
-    if !crate::hold_exit_for_transactions(app) {
+    if !leave::hold_exit(app) {
         app.exit(0);
     }
 }
@@ -52,13 +53,18 @@ pub fn watch_command_q(app: &AppHandle) {
             if main_window_has_sheet(&app) {
                 quit_now(&app);
             }
-        } else if crate::hold_exit_for_transactions(&app) {
-            // The transaction confirmation is the question this time (shown now or already up)
-        } else if !main_window_has_sheet(&app) {
-            // A sheet that is already up (a file picker, a save dialog) would hide this one
-            // behind it, and a second ⌘Q would then quit without the question ever being seen
-            asking.store(true, Ordering::Release);
-            ask(&app, asking.clone());
+        } else if !leave::in_progress(&app) {
+            let asking = asking.clone();
+            leave::quit_or(&app, move |app| {
+                // A sheet that is already up (a file picker, a save dialog) would hide this one
+                // behind it, and a second ⌘Q would then quit without the question ever being seen
+                if !leave::in_progress(app)
+                    && !main_window_has_sheet(app)
+                    && !asking.swap(true, Ordering::AcqRel)
+                {
+                    ask(app, asking);
+                }
+            });
         }
         null_mut()
     });
@@ -124,9 +130,9 @@ fn ask(app: &AppHandle, asking: Arc<AtomicBool>) {
     let app = app.clone();
     dialog.show(move |quit| {
         // After Quit, `asking` stays set while the app exits, so a ⌘Q on the way does not open
-        // the sheet again. It is cleared when the app stays open: on Cancel, and when open
-        // transactions hold the exit (their confirmation then swallows ⌘Q itself)
-        if !quit || crate::hold_exit_for_transactions(&app) {
+        // the sheet again. It is cleared on Cancel, and while leave.rs saves and asks (which
+        // then swallows ⌘Q itself)
+        if !quit || leave::hold_exit(&app) {
             asking.store(false, Ordering::Release);
         } else {
             app.exit(0);

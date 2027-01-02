@@ -13,6 +13,7 @@ mod engines;
 pub mod exec_disclaimed;
 mod history;
 mod history_stats;
+mod leave;
 mod meta_commands;
 mod notify;
 mod process_list;
@@ -91,10 +92,11 @@ struct AppState {
     /// Changes of the result grid waiting for Submit, as last reported by the frontend
     /// (CYBERNEURA-DEV-1657)
     pending_changes: std::sync::atomic::AtomicU32,
-    /// Quitting with open manual transactions (CYBERNEURA-DEV-1398) or pending changes: set once
-    /// the user chose to give them up and quit, so the exit that follows is not held again
+    /// Set once nothing is left to save or the user chose to give it up (leave.rs), so the exit
+    /// that follows is not held again
     exit_confirmed: std::sync::atomic::AtomicBool,
-    /// The quit confirmation is showing (a second Cmd+Q / close does not open another)
+    /// Quitting is being prepared (leave.rs): the query files are being saved, or a confirmation
+    /// is showing. A second Cmd+Q / close does not start another
     exit_prompt_open: std::sync::atomic::AtomicBool,
     /// The newest query file search id seen (numbered by the frontend). A search runs only
     /// while it is the newest, so a new search or `cancel_query_file_search` stops the older one.
@@ -3184,7 +3186,7 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
     // Next to them (update.rs)
     let update_item = update::menu_item(app)?;
     // Quit / Exit as an app item rather than the predefined one, so that it asks first when a
-    // manual transaction is open (hold_exit_for_transactions; CYBERNEURA-DEV-1398)
+    // manual transaction is open or a query file is not saved (leave.rs)
     let quit_label = if cfg!(target_os = "macos") {
         format!("Quit {}", app.package_info().name)
     } else {
@@ -3662,10 +3664,10 @@ pub fn run() {
         // installed before that, so it is passed here
         .menu(build_menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            // Quit goes through the confirmation of hold_exit_for_transactions (the predefined Quit
+            // Quit goes through leave::hold_exit (the predefined Quit
             // terminates the app without ExitRequested on macOS)
             "quit_app" => {
-                if !hold_exit_for_transactions(app) {
+                if !leave::hold_exit(app) {
                     app.exit(0);
                 }
             }
@@ -3726,6 +3728,7 @@ pub fn run() {
         })
         .manage(AppState::with_config(preflight_config))
         .manage(agent_process::AgentState::default())
+        .manage(leave::LeaveState::default())
         .setup(|app| {
             use tauri::Manager;
             // ⌘Q asks before quitting (quit.rs). setup runs on the main thread, as the monitor needs
@@ -3846,15 +3849,16 @@ pub fn run() {
             end_transaction,
             list_transactions,
             set_pending_change_count,
+            leave::answer_leave_request,
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| match event {
-            // Quitting (Cmd+Q, closing the last window) with an open manual transaction or
-            // pending changes in the result grid asks first. code: None = asked by the user /
-            // the OS; app.exit() (Some) is not held
+            // Quitting (Cmd+Q, closing the last window) saves the query files first, and asks when
+            // that fails, a manual transaction is open or the result grid has pending changes
+            // (leave.rs). code: None = asked by the user / the OS; app.exit() (Some) is not held
             tauri::RunEvent::ExitRequested { code: None, api, .. } => {
-                if hold_exit_for_transactions(app) {
+                if leave::hold_exit(app) {
                     api.prevent_exit();
                 }
             }
@@ -3863,7 +3867,7 @@ pub fn run() {
                 event: tauri::WindowEvent::CloseRequested { api, .. },
                 ..
             } if label == "main" => {
-                if hold_exit_for_transactions(app) {
+                if leave::hold_exit(app) {
                     api.prevent_close();
                 }
             }
@@ -3876,195 +3880,6 @@ pub fn run() {
             }
             _ => {}
         });
-}
-
-/// Why an update must not restart the app now, or None. Restarting drops the connections, which
-/// rolls open manual transactions back, and the pending changes of the result grid, without the
-/// confirmation that quitting shows
-async fn transactions_blocking_update(app: &tauri::AppHandle) -> Option<String> {
-    use std::sync::atomic::Ordering;
-    use tauri::Manager;
-    let state = app.state::<AppState>();
-    if state.exit_confirmed.load(Ordering::SeqCst) || state.exit_prompt_open.load(Ordering::SeqCst)
-    {
-        return Some(
-            "Queryfolio is quitting, or asking whether to quit. Choose Check for Updates… again \
-             if it stays open."
-                .into(),
-        );
-    }
-    let open = state.db.open_transactions().await;
-    if !open.is_empty() {
-        let names: Vec<String> = open.into_iter().map(|(name, _)| name).collect();
-        return Some(format!(
-            "A manual transaction is open on: {}. Commit or roll it back from the editor toolbar, \
-             then choose Check for Updates… again.",
-            names.join(", ")
-        ));
-    }
-    if state.db.transaction_ending() {
-        return Some(
-            "A COMMIT or ROLLBACK is still running. Choose Check for Updates… again once it has \
-             finished."
-                .into(),
-        );
-    }
-    let pending = state.pending_changes.load(Ordering::SeqCst);
-    if pending > 0 {
-        return Some(format!(
-            "{} in the results pane. Submit or cancel them, then choose Check for Updates… again.",
-            pending_changes_phrase(pending)
-        ));
-    }
-    None
-}
-
-/// "1 change is waiting for Submit" / "3 changes are waiting for Submit"
-fn pending_changes_phrase(count: u32) -> String {
-    if count == 1 {
-        "1 change is waiting for Submit".into()
-    } else {
-        format!("{count} changes are waiting for Submit")
-    }
-}
-
-/// Text and quit button of the quit confirmation for the connections with an open manual
-/// transaction and the number of pending changes in the result grid (at least one of them)
-fn quit_question(open: &[String], pending: u32) -> (String, &'static str) {
-    let mut parts = Vec::new();
-    if !open.is_empty() {
-        parts.push(format!(
-            "A manual transaction is open on: {}.\n\nQuitting rolls it back. Commit it from \
-             the editor toolbar first to keep the changes.",
-            open.join(", ")
-        ));
-    }
-    if pending > 0 {
-        parts.push(format!(
-            "{} in the results pane.\n\nQuitting discards them.",
-            pending_changes_phrase(pending)
-        ));
-    }
-    let button = if open.is_empty() {
-        "Discard and Quit"
-    } else {
-        "Roll Back and Quit"
-    };
-    (parts.join("\n\n"), button)
-}
-
-/// Whether quitting has to wait because manual transactions are open (CYBERNEURA-DEV-1398) or
-/// changes of the result grid have not been submitted (CYBERNEURA-DEV-1657).
-/// When it does, shows the confirmation (`quit_question`): its button rolls every transaction
-/// back, gives up the pending changes and quits, Cancel keeps the app (and the transactions)
-/// open. Rolling back is the only way out: a commit nobody looked at is not something to do on
-/// the way out. If the confirmation cannot be shown the app stays open, and if the process dies
-/// anyway the server rolls back when the connections drop.
-///
-/// Also holds, without a dialog, for the moment an update replaces the installed app (update.rs)
-fn hold_exit_for_transactions(app: &tauri::AppHandle) -> bool {
-    use std::sync::atomic::Ordering;
-    use tauri::Manager;
-    if update::installing(app) {
-        return true;
-    }
-    let state = app.state::<AppState>();
-    if state.exit_confirmed.load(Ordering::SeqCst) {
-        return false;
-    }
-    let open = tauri::async_runtime::block_on(state.db.open_transactions());
-    let ending = state.db.transaction_ending();
-    let pending = state.pending_changes.load(Ordering::SeqCst);
-    if open.is_empty() && !ending && pending == 0 {
-        return false;
-    }
-    if state.exit_prompt_open.swap(true, Ordering::SeqCst) {
-        return true;
-    }
-    if open.is_empty() && ending {
-        // A COMMIT / ROLLBACK in flight: let it finish, so its outcome is shown
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-            let dialog_app = app.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                dialog_app
-                    .dialog()
-                    .message(
-                        "A COMMIT or ROLLBACK is still running. Quit again once it has finished.",
-                    )
-                    .title("Quit Queryfolio")
-                    .kind(MessageDialogKind::Info)
-                    .buttons(MessageDialogButtons::Ok)
-                    .blocking_show_with_result()
-            })
-            .await;
-            app.state::<AppState>().exit_prompt_open.store(false, Ordering::SeqCst);
-        });
-        return true;
-    }
-    let names: Vec<String> = open.into_iter().map(|(name, _)| name).collect();
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        use tauri_plugin_dialog::{
-            DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
-        };
-        let (text, quit_button) = quit_question(&names, pending);
-        let dialog_app = app.clone();
-        let choice = tauri::async_runtime::spawn_blocking(move || {
-            dialog_app
-                .dialog()
-                .message(text)
-                .title("Quit Queryfolio")
-                .kind(MessageDialogKind::Warning)
-                .buttons(MessageDialogButtons::OkCancelCustom(
-                    quit_button.into(),
-                    "Cancel".into(),
-                ))
-                .blocking_show_with_result()
-        })
-        .await
-        .unwrap_or_default();
-        let state = app.state::<AppState>();
-        let quit = matches!(&choice, MessageDialogResult::Custom(label) if label == quit_button);
-        if quit {
-            // Before the transactions are taken out: an update that finishes its download now
-            // must see either them or this (transactions_blocking_update), or it would start
-            // replacing the app while this quits. A second quit during the rollback then quits at
-            // once, and the server rolls back when the connections drop
-            state.exit_confirmed.store(true, Ordering::SeqCst);
-        }
-        state.exit_prompt_open.store(false, Ordering::SeqCst);
-        if quit {
-            state.db.rollback_all_transactions().await;
-            app.exit(0);
-        }
-    });
-    true
-}
-
-#[cfg(test)]
-mod quit_question_tests {
-    use super::quit_question;
-
-    #[test]
-    fn test_quit_question_names_what_is_lost() {
-        let open = vec!["shop".to_string(), "log".to_string()];
-        let (text, button) = quit_question(&open, 0);
-        assert!(text.contains("open on: shop, log."), "{text}");
-        assert!(!text.contains("Submit"), "{text}");
-        assert_eq!(button, "Roll Back and Quit");
-
-        let (text, button) = quit_question(&[], 1);
-        assert!(text.starts_with("1 change is waiting for Submit"), "{text}");
-        assert!(!text.contains("transaction"), "{text}");
-        assert_eq!(button, "Discard and Quit");
-
-        let (text, button) = quit_question(&open, 3);
-        assert!(text.contains("open on: shop, log."), "{text}");
-        assert!(text.contains("3 changes are waiting for Submit"), "{text}");
-        assert_eq!(button, "Roll Back and Quit");
-    }
 }
 
 #[cfg(test)]
