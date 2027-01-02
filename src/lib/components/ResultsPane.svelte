@@ -44,6 +44,9 @@
     addedCellText,
     buildPendingStatements,
     duplicateRow,
+    emptyRow,
+    isAddedCellDefault,
+    isBooleanType,
     isAddedCellNull,
     isBinaryDisplayValue,
     MAX_ADDED_ROWS,
@@ -1058,7 +1061,7 @@
     e.preventDefault();
     // Keep the menu inside the window (a row at the bottom / right edge)
     const MENU_WIDTH = 180;
-    const MENU_HEIGHT = 140;
+    const MENU_HEIGHT = 170;
     contextMenu = {
       x: Math.max(0, Math.min(e.clientX, window.innerWidth - MENU_WIDTH)),
       y: Math.max(0, Math.min(e.clientY, window.innerHeight - MENU_HEIGHT)),
@@ -1480,6 +1483,7 @@
     table: string;
     pkColumns: string[];
     editableColumns: Set<string>;
+    booleanColumns: Set<string>;
   }
 
   // Cached per tabId. Value null = judged not editable, no key = not yet judged.
@@ -1488,7 +1492,7 @@
   let pendingEdits = $state(new Map<number, Map<string, CellEdit>>());
   // tabId -> original row indexes marked for deletion (CYBERNEURA-DEV-1478)
   let deletedRows = $state(new Map<number, Set<number>>());
-  // tabId -> rows added by Duplicate row, shown after the fetched rows
+  // tabId -> rows added by Duplicate row / Add row, shown after the fetched rows
   let addedRows = $state(new Map<number, AddedRow[]>());
   let nextAddedRowId = 1;
   // The cell being edited inline (one). readonly = true means a non-editable cell is
@@ -1665,7 +1669,14 @@
             result.columns.filter((c) => colNames.has(c) && !pk.includes(c)),
           );
           if (editable.size > 0) {
-            ctx = { table, pkColumns: pk, editableColumns: editable };
+            ctx = {
+              table,
+              pkColumns: pk,
+              editableColumns: editable,
+              booleanColumns: new Set(
+                cols.filter((c) => isBooleanType(c.data_type)).map((c) => c.name),
+              ),
+            };
           }
         }
       } catch {
@@ -1959,7 +1970,7 @@
     });
   });
 
-  // ------- Row deletions and duplicated rows (CYBERNEURA-DEV-1478) -------
+  // ------- Row deletions and added rows (CYBERNEURA-DEV-1478 / 1765) -------
   // Pending like the cell edits: marked rows / added rows are turned into DELETE / INSERT
   // only by Preview / Edit / Submit. Offered where cell editing is (the same edit context).
 
@@ -2025,22 +2036,18 @@
     deletedRows = new Map(deletedRows);
   };
 
-  const duplicateRows = (rows: number[]) => {
-    const tab = activeTab;
-    const result = tab?.result;
-    if (!tab || !result || !rowChangesAllowed || rows.length === 0) return;
-    const list = [...(addedRows.get(tab.id) ?? [])];
-    if (list.length + rows.length > MAX_ADDED_ROWS) {
-      toast.warning(
-        `Up to ${MAX_ADDED_ROWS} new rows can be pending at once. Submit or cancel the ones you have first.`,
-      );
-      return;
-    }
-    for (const r of rows) {
-      const source = result.rows[r];
-      if (source) list.push(duplicateRow(nextAddedRowId++, source));
-    }
-    addedRows.set(tab.id, list);
+  /// Whether `count` more rows can be pending (tells when not)
+  const canAddRows = (tab: ResultTab, count: number): boolean => {
+    if ((addedRows.get(tab.id)?.length ?? 0) + count <= MAX_ADDED_ROWS) return true;
+    toast.warning(
+      `Up to ${MAX_ADDED_ROWS} new rows can be pending at once. Submit or cancel the ones you have first.`,
+    );
+    return false;
+  };
+
+  /// Adds pending rows after the ones there are
+  const appendAddedRows = (tab: ResultTab, rows: AddedRow[]) => {
+    addedRows.set(tab.id, [...(addedRows.get(tab.id) ?? []), ...rows]);
     addedRows = new Map(addedRows);
     // Show the new rows (they follow the fetched rows)
     requestAnimationFrame(() => {
@@ -2048,7 +2055,39 @@
     });
   };
 
-  const setAddedCell = (id: number, column: string, input: CellInput) => {
+  const duplicateRows = (rows: number[]) => {
+    const tab = activeTab;
+    const result = tab?.result;
+    if (!tab || !result || !rowChangesAllowed || rows.length === 0) return;
+    if (!canAddRows(tab, rows.length)) return;
+    appendAddedRows(
+      tab,
+      rows
+        .filter((r) => result.rows[r])
+        .map((r) => duplicateRow(nextAddedRowId++, result.rows[r])),
+    );
+  };
+
+  /// Add row: an empty row, with the focus in its first cell after the primary key (which the
+  /// database usually fills in)
+  const addEmptyRow = () => {
+    const tab = activeTab;
+    const ctx = activeEditContext;
+    if (!tab?.result || !ctx || !rowChangesAllowed || !canAddRows(tab, 1)) return;
+    const row = emptyRow(nextAddedRowId++);
+    appendAddedRows(tab, [row]);
+    const colIndex = tab.result.columns.findIndex((c) => ctx.editableColumns.has(c));
+    requestAnimationFrame(() => {
+      gridEl
+        ?.querySelector<HTMLInputElement>(
+          `input[data-added-row="${row.id}"][data-added-col="${colIndex}"]`,
+        )
+        ?.focus();
+    });
+  };
+
+  /// `undefined` takes the value back: a cell of an empty row is left to the database again
+  const setAddedCell = (id: number, column: string, input: CellInput | undefined) => {
     const tab = activeTab;
     if (!tab) return;
     const list = addedRows.get(tab.id);
@@ -2058,7 +2097,8 @@
       list.map((row) => {
         if (row.id !== id) return row;
         const inputs = new Map(row.inputs);
-        inputs.set(column, input);
+        if (input === undefined) inputs.delete(column);
+        else inputs.set(column, input);
         return { ...row, inputs };
       }),
     );
@@ -2123,6 +2163,7 @@
       binaryColumns: new Set(
         (tab.result.binary_columns ?? []).map((i) => tab.result!.columns[i]),
       ),
+      booleanColumns: ctx.booleanColumns,
       keyUnsafeColumns: new Set(
         (tab.result.key_unsafe_columns ?? []).map((i) => tab.result!.columns[i]),
       ),
@@ -2584,6 +2625,18 @@
             {:else}
               <i class="bi bi-stars" aria-hidden="true"></i> Analyze with AI
             {/if}
+          </button>
+        {/if}
+        {#if rowChangesAllowed}
+          <!-- Add an empty row (a pending INSERT), also to a result without rows -->
+          <button
+            class="rounded border border-zinc-700 px-1.5 py-0.5 hover:bg-zinc-700 hover:text-zinc-200"
+            title="Add an empty row to {activeEditContext?.table} (nothing is sent until Submit)"
+            aria-label="Add row"
+            data-annotate="button-add-row"
+            onclick={addEmptyRow}
+          >
+            <i class="bi bi-plus-lg" aria-hidden="true"></i>
           </button>
         {/if}
         {#if activeTab.result && activeTab.result.columns.length > 0 && !activePlanTree}
@@ -3202,7 +3255,7 @@
                 ></td>
               </tr>
             {/if}
-            <!-- Rows added by Duplicate row (pending INSERTs). Not part of the fetched rows,
+            <!-- Rows added by Duplicate row / Add row (pending INSERTs). Not part of the fetched rows,
                  so outside the virtualized window, sort and filter -->
             {#each activeAdded as added, addedIndex (added.id)}
               <tr class="bg-emerald-950/50" data-annotate="row-result-added-{addedIndex}">
@@ -3220,6 +3273,7 @@
                 </td>
                 {#each result.columns as column, colIndex (colIndex)}
                   {@const isPk = activeEditContext?.pkColumns.includes(column) ?? false}
+                  {@const leftOut = isAddedCellDefault(added, column, activeEditContext?.pkColumns ?? [])}
                   {@const insertable =
                     isPk || (activeEditContext?.editableColumns.has(column) ?? false)}
                   <td class="border-b border-r border-zinc-800 p-0">
@@ -3227,14 +3281,18 @@
                       <input
                         class="block w-full bg-transparent px-2 py-0.5 font-mono text-xs text-emerald-100 outline-none placeholder:text-emerald-700 placeholder:italic focus:bg-zinc-950 focus:ring-1 focus:ring-emerald-500"
                         value={addedCellText(added, column, colIndex, activeEditContext?.pkColumns ?? [])}
-                        placeholder={isPk
+                        placeholder={leftOut
                           ? "(default)"
                           : isAddedCellNull(added, column, colIndex, activeEditContext?.pkColumns ?? [])
                             ? "NULL"
                             : ""}
                         title={isPk
                           ? "Primary key: leave empty to let the database fill it (auto-increment / default)"
-                          : "Value of the new row"}
+                          : leftOut
+                            ? "Left out of the INSERT: the database uses the column's default. Type a value, or right-click > Set to NULL"
+                            : "Value of the new row"}
+                        data-added-row={added.id}
+                        data-added-col={colIndex}
                         data-annotate="input-added-cell-{addedIndex}-{colIndex}"
                         readonly={editsFrozen}
                         oninput={(e) => setAddedCell(added.id, column, e.currentTarget.value)}
@@ -3333,6 +3391,7 @@
   >
     {#if "added" in contextMenu}
       {@const { id, column } = contextMenu.added}
+      {@const menuRow = activeAdded.find((r) => r.id === id)}
       <button
         class="block w-full px-3 py-1 text-left hover:bg-zinc-700 hover:text-zinc-100"
         role="menuitem"
@@ -3344,6 +3403,19 @@
       >
         Set to NULL
       </button>
+      {#if menuRow?.source === null && menuRow.inputs.has(column)}
+        <button
+          class="block w-full px-3 py-1 text-left hover:bg-zinc-700 hover:text-zinc-100"
+          role="menuitem"
+          data-annotate="menu-result-added-use-default"
+          onclick={() => {
+            if (rowChangesAllowed) setAddedCell(id, column, undefined);
+            contextMenu = null;
+          }}
+        >
+          Use the column's default
+        </button>
+      {/if}
     {:else}
       {@const { rowIndex } = contextMenu}
       <button
@@ -3404,6 +3476,17 @@
           }}
         >
           Duplicate {plural} <span class="ml-2 text-zinc-500">⌘D</span>
+        </button>
+        <button
+          class="block w-full px-3 py-1 text-left hover:bg-zinc-700 hover:text-zinc-100"
+          role="menuitem"
+          data-annotate="menu-result-add-row"
+          onclick={() => {
+            addEmptyRow();
+            contextMenu = null;
+          }}
+        >
+          Add row
         </button>
       {/if}
     {/if}

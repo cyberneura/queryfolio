@@ -11,7 +11,7 @@ database.
 - [Your queries are plain .sql files](#your-queries-are-plain-sql-files)
 - [Fill in values with :name](#fill-in-values-with-name)
 - [Try changes in a transaction, then Commit or Rollback](#try-changes-in-a-transaction-then-commit-or-rollback)
-- [Edit, delete and duplicate rows, and see the SQL first](#edit-delete-and-duplicate-rows-and-see-the-sql-first)
+- [Edit, add, delete and duplicate rows, and see the SQL first](#edit-add-delete-and-duplicate-rows-and-see-the-sql-first)
 - [Follow a foreign key from a cell](#follow-a-foreign-key-from-a-cell)
 - [See one row as a list](#see-one-row-as-a-list)
 - [Copy a result as a Markdown table or INSERT statements](#copy-a-result-as-a-markdown-table-or-insert-statements)
@@ -107,11 +107,12 @@ every statement you run on that connection runs in it. You can `UPDATE`, check t
 click **Commit** or **Rollback**. Other sessions do not see the changes until you commit. Closing the last tab or
 quitting while a transaction is open asks first, and rolls back by default.
 
-## Edit, delete and duplicate rows, and see the SQL first
+## Edit, add, delete and duplicate rows, and see the SQL first
 
 When a result comes from a `SELECT` on one table that includes the primary key (MySQL, PostgreSQL, SQLite), you can
 change it in the grid with Writable on: type into a cell, press Delete to mark rows for deletion, or press Cmd+D to
-add a copy of a row. Right-click a cell or a selection > **Set to NULL** writes NULL; emptying a cell writes an
+add a copy of a row. The **+** button above the result adds an empty row, also when the table has no rows yet:
+columns you do not touch show `(default)` and are left to the database. Right-click a cell or a selection > **Set to NULL** writes NULL; emptying a cell writes an
 empty string. Nothing is sent yet. **Preview** shows the `UPDATE`, `DELETE` and `INSERT` statements, **Edit**
 puts them in the editor, and **Submit** runs them all in one transaction. If a deletion would remove more than one
 row, the whole Submit is rolled back.

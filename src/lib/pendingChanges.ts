@@ -11,7 +11,7 @@ export interface PendingChangeState {
   edits: ReadonlyMap<string, unknown> | undefined;
   /// Number of rows marked for deletion
   deleted: number;
-  /// Number of rows added by Duplicate row
+  /// Number of rows added by Duplicate row or Add row
   added: number;
   /// Key of the cell whose input is open with text that differs from the fetched value, or null.
   /// It joins `edits` only when the input closes, but losing it is losing a change all the same

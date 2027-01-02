@@ -12,6 +12,9 @@ help, settings. The panes can be resized by dragging their borders.
 - **Processes** (MySQL / PostgreSQL) lists running queries and lock waits; right-click a row to cancel
   a query or kill a connection (needs Writable on).
 - The tabs of the last session come back at the next launch.
+- Each tab keeps its undo history, selection and scroll position while another one is shown (until it is closed).
+- Edited files are saved automatically, also when the app is quit. If one cannot be saved (an error, or it was
+  changed on disk meanwhile), quitting asks first and names it.
 
 ## Shortcuts
 
@@ -113,9 +116,11 @@ string unless **raw** is checked.
 - Click the arrow in a column header to sort, Cmd+F to filter. Both work on the fetched rows only.
 - Copy / Export as TSV, CSV, JSON, Markdown or SQL `INSERT` (`INSERT`: MySQL / PostgreSQL / SQLite, from a
   `SELECT` on one table).
-- **Edit cells, delete and duplicate rows** (MySQL / PostgreSQL / SQLite, Writable on): the result must come
+- **Edit cells, add, delete and duplicate rows** (MySQL / PostgreSQL / SQLite, Writable on): the result must come
   from a `SELECT` on one table that includes the primary key. Right-click a cell or a selection > **Set to NULL**
-  for NULL (an emptied cell is `''`, typed `NULL` is text). **Preview** shows the statements, **Submit**
+  for NULL (an emptied cell is `''`, typed `NULL` is text). The **+** above the result (or right-click a row >
+  **Add row**) adds an empty row, also to a table without rows: a column left untouched shows `(default)` and is
+  not in the `INSERT`, so the database fills it in; at least one value is needed. **Preview** shows the statements, **Submit**
   runs them in one transaction. A tab with pending changes (amber dot) is not reused by the next run;
   closing it, re-running it or quitting asks before the changes are discarded.
 - The arrow in a foreign key cell opens the referenced row (MySQL / PostgreSQL / SQLite).
