@@ -44,6 +44,7 @@ import {
   restoreEnabled,
   type SessionTab,
 } from "$lib/sessionTabs";
+import { saveBeforeLeaving } from "$lib/leave";
 import { batchRunReport, singleRunReport, type FinishedQuery } from "$lib/queryNotify";
 
 const AUTO_SAVE_DELAY_MS = 1000;
@@ -831,6 +832,17 @@ const saveAllDirtyTabs = async (): Promise<boolean> => {
     }
   }
   return ok;
+};
+
+/// Save every edited tab because the app is about to quit or restart, and return the names of the
+/// files whose edits could not be saved (leave.rs asks about them)
+const saveAllBeforeLeaving = (): Promise<string[]> => {
+  if (autoSaveTimer) {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+  }
+  autoSavePendingTabId = null;
+  return saveBeforeLeaving(() => editorTabs, saveEditorTab);
 };
 
 /// Load the file list, schema and completion map of the given connection and switch the connection
@@ -1897,9 +1909,32 @@ const copyFilePath = async (fileName: string): Promise<boolean> => {
 // force=true: the user's explicit overwrite (Overwrite button). The intent is to replace the disk content
 //   with the local content whatever it is, so write without checking.
 //   (The auto-merge write-back does not use force but the CAS with expectedBase=disk directly.)
-const saveEditorTab = async (
+//
+// Saves of one tab run one after the other: two at once could both pass the check, and the older
+// content could then be written last.
+const saveEditorTab = (
   tab: EditorTab,
   opts: { force?: boolean } = {},
+): Promise<boolean> => {
+  const running = savesInFlight.get(tab.id);
+  const save = running
+    ? running.then(() => saveEditorTabNow(tab, opts))
+    : saveEditorTabNow(tab, opts);
+  savesInFlight.set(tab.id, save);
+  void save.then(() => {
+    if (savesInFlight.get(tab.id) === save) {
+      savesInFlight.delete(tab.id);
+    }
+  });
+  return save;
+};
+
+/// Never rejects (a failure is reported through errorMessage)
+const savesInFlight = new Map<number, Promise<boolean>>();
+
+const saveEditorTabNow = async (
+  tab: EditorTab,
+  opts: { force?: boolean },
 ): Promise<boolean> => {
   // If edited further during the write, that stale save completion must not
   // clear the dirty of the new edit (prevents lost updates). Remember the saved content and clear dirty on completion
@@ -4634,6 +4669,7 @@ export default {
   moveFileToConnection,
   copyFilePath,
   saveCurrentFile,
+  saveAllBeforeLeaving,
   discardActiveFileConflict,
   overwriteActiveFileConflict,
   updateEditorContent,

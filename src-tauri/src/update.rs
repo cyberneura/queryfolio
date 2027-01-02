@@ -158,6 +158,7 @@ async fn run(app: &AppHandle) -> Result<(), String> {
             if queued.is_ok() {
                 let _ = wait.recv_timeout(Duration::from_secs(2));
             }
+            crate::leave::save_files_blocking(&handle);
             crate::agent_process::stop_all_and_wait(&handle);
         })
         .build()
@@ -205,7 +206,7 @@ async fn run(app: &AppHandle) -> Result<(), String> {
     if !install {
         return Ok(());
     }
-    if refuse_for_transactions(app).await {
+    if refuse_to_leave(app).await {
         return Ok(());
     }
 
@@ -237,7 +238,7 @@ async fn run(app: &AppHandle) -> Result<(), String> {
     state.installing.store(true, Ordering::Release);
     // A transaction may have been begun during the download. Restarting drops its connection,
     // which rolls it back, so nothing is installed while one is open
-    if let Some(reason) = crate::transactions_blocking_update(app).await {
+    if let Some(reason) = crate::leave::blocking_update(app).await {
         state.installing.store(false, Ordering::Release);
         refuse(app, reason).await;
         return Ok(());
@@ -252,13 +253,15 @@ async fn run(app: &AppHandle) -> Result<(), String> {
     installed.map_err(|e| format!("Could not install Queryfolio {version}: {e}"))?;
 
     // The few moments between the check above and here are enough to begin one too. app.exit
-    // is not held by the quit confirmation, so ask here instead of rolling it back unasked
-    if crate::transactions_blocking_update(app).await.is_some() {
+    // is not held by the quit confirmation, so ask here instead of rolling it back unasked. What
+    // was typed while installing is saved here
+    if crate::leave::blocking_update(app).await.is_some() {
         message(
             app,
             format!(
-                "Queryfolio {version} is installed, but a manual transaction was begun or a result was edited in the \
-                 meantime, so Queryfolio did not restart. The new version starts the next time you open Queryfolio."
+                "Queryfolio {version} is installed, but in the meantime a manual transaction was begun, a \
+                 result was edited or a query file could not be saved, so Queryfolio did not restart. \
+                 The new version starts the next time you open Queryfolio."
             ),
         )
         .title("Restart Queryfolio to finish the update")
@@ -271,10 +274,9 @@ async fn run(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Shows why the update has to wait when manual transactions are open (or a COMMIT / ROLLBACK is
-/// still running). Restarting would roll them back without the confirmation that quitting shows.
-async fn refuse_for_transactions(app: &AppHandle) -> bool {
-    let Some(reason) = crate::transactions_blocking_update(app).await else {
+/// Shows why the update has to wait when restarting would lose something (leave.rs)
+async fn refuse_to_leave(app: &AppHandle) -> bool {
+    let Some(reason) = crate::leave::blocking_update(app).await else {
         return false;
     };
     refuse(app, reason).await;
